@@ -14,7 +14,7 @@ class DummySafeTool(BaseTool):
     def schema(self) -> dict: return {}
     @property
     def permission(self) -> PermissionLevel: return PermissionLevel.SAFE
-    def execute(self, **kwargs):
+    def execute(self, context, **kwargs):
         return "success"
 
 class DummyConfirmTool(BaseTool):
@@ -26,7 +26,7 @@ class DummyConfirmTool(BaseTool):
     def schema(self) -> dict: return {}
     @property
     def permission(self) -> PermissionLevel: return PermissionLevel.CONFIRM_REQUIRED
-    def execute(self, **kwargs):
+    def execute(self, context, **kwargs):
         return "confirmed_success"
 
 class DummyProhibitedTool(BaseTool):
@@ -38,7 +38,7 @@ class DummyProhibitedTool(BaseTool):
     def schema(self) -> dict: return {}
     @property
     def permission(self) -> PermissionLevel: return PermissionLevel.PROHIBITED
-    def execute(self, **kwargs):
+    def execute(self, context, **kwargs):
         return "hacked"
 
 class DummyFailingTool(BaseTool):
@@ -50,7 +50,7 @@ class DummyFailingTool(BaseTool):
     def schema(self) -> dict: return {}
     @property
     def permission(self) -> PermissionLevel: return PermissionLevel.SAFE
-    def execute(self, **kwargs):
+    def execute(self, context, **kwargs):
         raise ValueError("Intentional crash")
 
 def test_tool_registration():
@@ -78,15 +78,15 @@ def test_safe_execution():
     
     result = registry.execute_tool("dummy_safe", "{}")
     data = json.loads(result)
-    assert "result" in data
-    assert data["result"] == "success"
+    assert "status" in data and data["status"] == "success"
+    assert data["data"] == "success"
 
 def test_unknown_tool_execution():
     registry = ToolRegistry()
     result = registry.execute_tool("unknown", "{}")
     data = json.loads(result)
     assert "error" in data
-    assert "not found" in data["error"].lower()
+    assert data["error"] == "not_found"
 
 def test_prohibited_tool_execution():
     registry = ToolRegistry()
@@ -94,7 +94,7 @@ def test_prohibited_tool_execution():
     result = registry.execute_tool("dummy_prohibited", "{}")
     data = json.loads(result)
     assert "error" in data
-    assert "denied" in data["error"].lower()
+    assert "denied" in data["message"].lower()
 
 def test_confirm_required_tool_execution():
     registry = ToolRegistry()
@@ -109,8 +109,8 @@ def test_confirm_required_tool_execution():
     registry.require_confirmation = False
     result2 = registry.execute_tool("dummy_confirm", "{}")
     data2 = json.loads(result2)
-    assert "result" in data2
-    assert data2["result"] == "confirmed_success"
+    assert "status" in data2 and data2["status"] == "success"
+    assert data2["data"] == "confirmed_success"
 
 def test_failing_tool_execution():
     registry = ToolRegistry()
@@ -118,7 +118,7 @@ def test_failing_tool_execution():
     result = registry.execute_tool("dummy_fail", "{}")
     data = json.loads(result)
     assert "error" in data
-    assert "intentional crash" in data["error"].lower()
+    assert "intentional crash" in data["message"].lower()
 
 def test_invalid_json_arguments():
     registry = ToolRegistry()
@@ -126,14 +126,15 @@ def test_invalid_json_arguments():
     result = registry.execute_tool("dummy_safe", "invalid { json")
     data = json.loads(result)
     assert "error" in data
-    assert "invalid json" in data["error"].lower()
+    assert "invalid json" in data["message"].lower()
 
 def test_system_diagnostics_tool():
     tool = SystemDiagnosticsTool()
     assert tool.name == "system_diagnostics"
     assert tool.permission == PermissionLevel.SAFE
     
-    result = tool.execute()
+    from backend.tools.execution import ExecutionContext
+    result = tool.execute(context=ExecutionContext(tool_call_id="1", is_confirmed=False))
     assert isinstance(result, dict)
     assert "platform" in result
     assert result["status"] == "operational"
@@ -147,7 +148,7 @@ class DummyPrivilegedTool(BaseTool):
     def schema(self) -> dict: return {}
     @property
     def permission(self) -> PermissionLevel: return PermissionLevel.PRIVILEGED
-    def execute(self, **kwargs):
+    def execute(self, context, **kwargs):
         return "hacked_root"
 
 class DummyUnknownPermissionTool(BaseTool):
@@ -159,7 +160,7 @@ class DummyUnknownPermissionTool(BaseTool):
     def schema(self) -> dict: return {}
     @property
     def permission(self) -> str: return "made_up_level"
-    def execute(self, **kwargs):
+    def execute(self, context, **kwargs):
         return "should_not_execute"
 
 class DummyMissingPermissionTool(BaseTool):
@@ -171,7 +172,7 @@ class DummyMissingPermissionTool(BaseTool):
     def schema(self) -> dict: return {}
     @property
     def permission(self): return None
-    def execute(self, **kwargs):
+    def execute(self, context, **kwargs):
         return "should_not_execute"
 
 def test_privileged_tool_execution():
@@ -180,8 +181,8 @@ def test_privileged_tool_execution():
     result = registry.execute_tool("dummy_privileged", "{}")
     data = json.loads(result)
     assert "error" in data
-    assert "denied" in data["error"].lower()
-    assert "privileged" in data["error"].lower()
+    assert "denied" in data["message"].lower()
+    assert "privileged" in data["message"].lower()
 
 def test_unknown_permission_execution():
     registry = ToolRegistry()
@@ -189,7 +190,7 @@ def test_unknown_permission_execution():
     result = registry.execute_tool("dummy_unknown_perm", "{}")
     data = json.loads(result)
     assert "error" in data
-    assert "unknown or invalid" in data["error"].lower()
+    assert "unknown or invalid" in data["message"].lower()
 
 def test_missing_permission_execution():
     registry = ToolRegistry()
@@ -197,4 +198,4 @@ def test_missing_permission_execution():
     result = registry.execute_tool("dummy_missing_perm", "{}")
     data = json.loads(result)
     assert "error" in data
-    assert "unknown or invalid" in data["error"].lower()
+    assert "unknown or invalid" in data["message"].lower()

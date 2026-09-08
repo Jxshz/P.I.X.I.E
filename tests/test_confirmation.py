@@ -7,6 +7,7 @@ from backend.agent.core import AgentCore
 from backend.tools.base import BaseTool
 from backend.tools.permissions import PermissionLevel
 from backend.tools.registry import ConfirmationRequiredException
+from backend.tools.execution import ExecutionContext
 from backend.agent.core import PendingConfirmation
 from backend.main import ConfirmRequest
 
@@ -19,7 +20,7 @@ class DummyConfirmTool(BaseTool):
     def permission(self) -> PermissionLevel: return PermissionLevel.CONFIRM_REQUIRED
     @property
     def schema(self) -> dict: return {"type": "object", "properties": {"msg": {"type": "string"}}}
-    def execute(self, msg: str = ""):
+    def execute(self, context: ExecutionContext, msg: str = ""):
         return f"Executed: {msg}"
 
 class DummySafeTool(BaseTool):
@@ -31,8 +32,9 @@ class DummySafeTool(BaseTool):
     def permission(self) -> PermissionLevel: return PermissionLevel.SAFE
     @property
     def schema(self) -> dict: return {"type": "object", "properties": {"msg": {"type": "string"}}}
-    def execute(self, msg: str = ""):
+    def execute(self, context: ExecutionContext, msg: str = ""):
         return f"Safe executed: {msg}"
+
 
 @pytest.fixture
 def agent():

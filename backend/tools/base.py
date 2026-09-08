@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from typing import Any, Dict
 from backend.tools.permissions import PermissionLevel
+from backend.tools.execution import ExecutionContext
 
 class BaseTool(ABC):
     """
@@ -32,8 +33,13 @@ class BaseTool(ABC):
         """The permission level required to execute this tool."""
         pass
 
+    @property
+    def timeout_seconds(self) -> int:
+        """Default timeout boundary for the tool."""
+        return 30
+
     @abstractmethod
-    def execute(self, **kwargs) -> Any:
+    def execute(self, context: ExecutionContext, **kwargs) -> Any:
         """
         The isolated execution logic.
         Must raise exceptions on failure, which will be caught by the registry.

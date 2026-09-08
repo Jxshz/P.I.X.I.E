@@ -1,8 +1,10 @@
 import os
 import json
-from typing import Dict, Any, List
+import concurrent.futures
+from typing import Dict, Any, List, Optional
 from backend.tools.base import BaseTool
 from backend.tools.permissions import PermissionLevel
+from backend.tools.execution import ExecutionContext, ActionExecutionError, ActionTimeoutError
 
 class ToolExecutionError(Exception):
     """Raised when a tool fails to execute safely."""
@@ -54,16 +56,16 @@ class ToolRegistry:
             })
         return schemas
         
-    def execute_tool(self, name: str, arguments_json: str, tool_call_id: str = "test_call", is_confirmed: bool = False) -> str:
+    def execute_tool(self, name: str, arguments_json: str, tool_call_id: str = "test_call", is_confirmed: bool = False, session_id: Optional[str] = None) -> str:
         """
         Safely executes a tool by name.
         Catches exceptions and validates permissions.
-        Returns the result as a string suitable for passing back to the LLM.
+        Returns the result as a structured JSON string suitable for passing back to the LLM.
         """
         try:
             tool = self.get_tool(name)
         except KeyError:
-            return json.dumps({"error": f"Tool '{name}' not found or not permitted."})
+            return json.dumps({"status": "error", "error": "not_found", "message": f"Tool '{name}' not found or not permitted."})
             
         # 1. Permission Check
         if tool.permission == PermissionLevel.SAFE:
@@ -72,22 +74,40 @@ class ToolRegistry:
             if self.require_confirmation and not is_confirmed:
                 raise ConfirmationRequiredException(tool_call_id, name, arguments_json)
         elif tool.permission == PermissionLevel.PRIVILEGED:
-            return json.dumps({"error": "Execution denied: Missing privileged access."})
+            return json.dumps({"status": "error", "error": "permission_denied", "message": "Execution denied: Missing privileged access."})
         elif tool.permission == PermissionLevel.PROHIBITED:
-            return json.dumps({"error": "Execution denied: This tool is currently prohibited."})
+            return json.dumps({"status": "error", "error": "permission_denied", "message": "Execution denied: This tool is currently prohibited."})
         else:
-            return json.dumps({"error": "Execution denied: Unknown or invalid permission level."})
+            return json.dumps({"status": "error", "error": "permission_denied", "message": "Execution denied: Unknown or invalid permission level."})
             
         # 2. Parse arguments
         try:
             kwargs = json.loads(arguments_json) if arguments_json else {}
         except json.JSONDecodeError:
-            return json.dumps({"error": "Invalid JSON arguments provided."})
+            return json.dumps({"status": "error", "error": "invalid_arguments", "message": "Invalid JSON arguments provided."})
             
         # 3. Execution Wrapper
+        context = ExecutionContext(
+            tool_call_id=tool_call_id,
+            is_confirmed=is_confirmed,
+            session_id=session_id
+        )
+
+        timeout_sec = tool.timeout_seconds if hasattr(tool, 'timeout_seconds') else 30
+
+        def _run():
+            return tool.execute(context=context, **kwargs)
+
         try:
-            result = tool.execute(**kwargs)
-            return json.dumps({"result": result})
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(_run)
+                result = future.result(timeout=timeout_sec)
+                return json.dumps({"status": "success", "data": result})
+        except concurrent.futures.TimeoutError:
+            context.cancel_event.set()  # Signal cancellation to tool
+            return json.dumps({"status": "error", "error": "timeout", "message": f"Tool execution exceeded {timeout_sec}s timeout."})
+        except ActionExecutionError as e:
+            return json.dumps({"status": "error", "error": e.code, "message": e.message})
         except Exception as e:
             # Safe failure: catch everything and return as an error string
-            return json.dumps({"error": f"Tool execution failed: {str(e)}"})
+            return json.dumps({"status": "error", "error": "internal_error", "message": f"Tool execution failed: {str(e)}"})

@@ -272,7 +272,8 @@ class AgentCore:
                     name=pending.tool_name,
                     arguments_json=pending.arguments_json,
                     tool_call_id=pending.tool_call_id,
-                    is_confirmed=True
+                    is_confirmed=True,
+                    session_id=self.session_id
                 )
             else:
                 tool_result_str = json.dumps({"error": "Execution aborted: User rejected the confirmation."})
@@ -460,7 +461,7 @@ class AgentCore:
                         continue
 
                     try:
-                        tool_result_str = self.tool_registry.execute_tool(name, arguments, tool_call_id=tc.id)
+                        tool_result_str = self.tool_registry.execute_tool(name, arguments, tool_call_id=tc.id, session_id=self.session_id)
                         self.conversation_history.append({
                             "role": "tool",
                             "tool_call_id": tc.id,

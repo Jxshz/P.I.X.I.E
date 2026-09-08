@@ -3,6 +3,7 @@ import platform
 from typing import Dict, Any
 from backend.tools.base import BaseTool
 from backend.tools.permissions import PermissionLevel
+from backend.tools.execution import ExecutionContext
 
 class SystemDiagnosticsTool(BaseTool):
     """
@@ -30,7 +31,12 @@ class SystemDiagnosticsTool(BaseTool):
     def permission(self) -> PermissionLevel:
         return PermissionLevel.SAFE
 
-    def execute(self, **kwargs) -> Any:
+    @property
+    def timeout_seconds(self) -> int:
+        return 5
+
+    def execute(self, context: ExecutionContext, **kwargs) -> Any:
+        context.check_cancelled()
         # Deliberately returning a static structure with basic safe OS info.
         return {
             "timestamp": time.time(),

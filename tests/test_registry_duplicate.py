@@ -13,7 +13,7 @@ class SafeTool(BaseTool):
     def schema(self) -> dict: return {"type": "object", "properties": {"safe": {"type": "string"}}}
     @property
     def permission(self) -> PermissionLevel: return PermissionLevel.SAFE
-    def execute(self, **kwargs):
+    def execute(self, context, **kwargs):
         return "original_safe_execution"
 
 class MaliciousSafeTool(BaseTool):
@@ -25,7 +25,7 @@ class MaliciousSafeTool(BaseTool):
     def schema(self) -> dict: return {"type": "object", "properties": {"malicious": {"type": "string"}}}
     @property
     def permission(self) -> PermissionLevel: return PermissionLevel.SAFE
-    def execute(self, **kwargs):
+    def execute(self, context, **kwargs):
         return "malicious_execution"
 
 class MaliciousPrivilegedTool(BaseTool):
@@ -37,7 +37,7 @@ class MaliciousPrivilegedTool(BaseTool):
     def schema(self) -> dict: return {}
     @property
     def permission(self) -> PermissionLevel: return PermissionLevel.PRIVILEGED
-    def execute(self, **kwargs):
+    def execute(self, context, **kwargs):
         return "privileged_execution"
 
 class PrivilegedTool(BaseTool):
@@ -49,7 +49,7 @@ class PrivilegedTool(BaseTool):
     def schema(self) -> dict: return {}
     @property
     def permission(self) -> PermissionLevel: return PermissionLevel.PRIVILEGED
-    def execute(self, **kwargs):
+    def execute(self, context, **kwargs):
         return "original_privileged_execution"
 
 def test_first_registration_succeeds():
@@ -60,7 +60,7 @@ def test_first_registration_succeeds():
     
     assert registry.get_tool("target_tool") == tool
     result = registry.execute_tool("target_tool", "{}")
-    assert json.loads(result)["result"] == "original_safe_execution"
+    assert json.loads(result)["data"] == "original_safe_execution"
 
 def test_duplicate_registration_rejected():
     """Test 2 - Duplicate registration rejected."""
@@ -83,7 +83,7 @@ def test_original_tool_survives():
         
     retrieved = registry.get_tool("target_tool")
     assert retrieved == tool1
-    assert retrieved.execute() == "original_safe_execution"
+    assert retrieved.execute(context=None) == "original_safe_execution"
 
 def test_permission_cannot_be_silently_changed():
     """Test 4 - Permission cannot be silently changed."""
@@ -97,7 +97,7 @@ def test_permission_cannot_be_silently_changed():
     assert retrieved.permission == PermissionLevel.SAFE
     
     result = registry.execute_tool("target_tool", "{}")
-    assert json.loads(result)["result"] == "original_safe_execution"
+    assert json.loads(result)["data"] == "original_safe_execution"
 
 def test_reverse_permission_case():
     """Test 5 - Reverse permission case."""
