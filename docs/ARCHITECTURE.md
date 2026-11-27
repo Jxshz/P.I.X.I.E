@@ -26,7 +26,16 @@ A rigid permission middleware will sit between the Agent Core and the Tool Syste
 - **Persistent/Long-term Memory**: A local vector database (or similar persistence layer) to recall past facts, user preferences, and workflow history.
 
 ## Integrations
-Integrations (e.g., Gmail, Calendar) will reside in their own isolated modules using official SDKs and OAuth2, completely abstracted from the reasoning core.
+Integrations (e.g., Gmail) will reside in their own isolated modules using official SDKs and OAuth2, completely abstracted from the reasoning core.
+For Phase 9.4 specifically, macOS native Calendar and Reminders integrations are explicitly permitted using local macOS integration mechanisms (e.g., EventKit or internal strict JXA wrappers). These wrappers must remain tightly bound internal implementation details of typed tools and must not expose arbitrary script execution to the Agent Core.
 
 ## Future iPhone Architecture
 The iPhone companion will act as a lightweight client interacting securely with the macOS backend (or a cloud-hosted variant) via encrypted WebSockets or push notifications. Processing will primarily remain on the main system to preserve battery and leverage desktop capabilities.
+
+## Multi-Step Orchestration (Phase 9.5)
+P.I.X.I.E. supports a bounded sequential DAG-based `ActionPlan` containing up to 10 typed steps.
+- **Orchestration Boundaries**: The orchestrator is strictly a coordinator. It must forward all execution to the `ToolRegistry` and cannot bypass permission checks, execute arbitrary JXA/AppleScript, load dynamic modules, or write to the SQLite memory.
+- **Confirmation Model**: Plans do not provide blanket authorization. Every mutation step within a plan is evaluated independently and must pass through `PermissionLevel.CONFIRM_REQUIRED`. A SAFE read does not implicitly authorize a subsequent mutation.
+- **Data Flow**: Step outputs flow between steps purely as structured data (strings, arrays, objects). They must never be executed via `eval()`, `exec()`, or as arbitrary shell/JXA commands.
+- **Failure & Lifecycle**: The orchestrator enforces strict partial-failure semantics. If a step fails, its dependents are skipped. There are no automatic retries, no automatic rollbacks, and no recursive/nested plans.
+- **Execution States**: Supported states include PENDING, RUNNING, WAITING_CONFIRMATION, SUCCESS, FAILED, SKIPPED, CANCELLED, and TIMED_OUT.

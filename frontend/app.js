@@ -4,7 +4,69 @@ const sendBtn = document.getElementById('send-btn');
 const micBtn = document.getElementById('mic-btn');
 const statusSpan = document.getElementById('agent-status');
 
-const API_BASE = 'http://127.0.0.1:8000';
+const API_BASE = (window.location.protocol.startsWith('http') && window.location.port !== '8081')
+    ? window.location.origin
+    : 'http://127.0.0.1:8000';
+
+const API_TOKEN_STORAGE_KEY = 'pixie_api_token';
+let authPromptDismissed = false;
+let pendingAuthPrompt = null;
+
+function getStoredApiToken() {
+    try {
+        return (localStorage.getItem(API_TOKEN_STORAGE_KEY) || '').trim();
+    } catch (e) {
+        return '';
+    }
+}
+
+function setStoredApiToken(token) {
+    try {
+        if (token) {
+            localStorage.setItem(API_TOKEN_STORAGE_KEY, token.trim());
+        } else {
+            localStorage.removeItem(API_TOKEN_STORAGE_KEY);
+        }
+    } catch (e) {
+        // Ignore storage errors
+    }
+}
+
+async function apiFetch(url, options = {}, allowPrompt = true) {
+    const headers = new Headers(options.headers || {});
+    const token = getStoredApiToken();
+    if (token && !headers.has('Authorization')) {
+        headers.set('Authorization', `Bearer ${token}`);
+    }
+
+    const response = await fetch(url, { ...options, headers });
+    if (response.status === 401 && allowPrompt && !authPromptDismissed) {
+        if (token) {
+            setStoredApiToken('');
+        }
+        if (!pendingAuthPrompt) {
+            pendingAuthPrompt = Promise.resolve().then(() => {
+                const entered = window.prompt('P.I.X.I.E. API token required:');
+                if (entered && entered.trim()) {
+                    authPromptDismissed = false;
+                    setStoredApiToken(entered.trim());
+                    return entered.trim();
+                }
+                authPromptDismissed = true;
+                return null;
+            }).finally(() => {
+                pendingAuthPrompt = null;
+            });
+        }
+        const newToken = await pendingAuthPrompt;
+        if (newToken) {
+            const retryHeaders = new Headers(options.headers || {});
+            retryHeaders.set('Authorization', `Bearer ${newToken}`);
+            return await fetch(url, { ...options, headers: retryHeaders });
+        }
+    }
+    return response;
+}
 
 const VOICE_CONFIG = {
     lang: 'en-US',
@@ -202,7 +264,7 @@ async function fetchTokenTelemetry() {
     const tokenValElem = document.getElementById('header-token-val');
     if (!tokenValElem) return;
     try {
-        const res = await fetch(`${API_BASE}/status`);
+        const res = await apiFetch(`${API_BASE}/status`, {}, false);
         if (res.ok) {
             const data = await res.json();
             const used = data.tokens_day || 0;
@@ -217,13 +279,13 @@ async function fetchTokenTelemetry() {
 }
 
 async function fetchSessions(limit = 50) {
-    const res = await fetch(`${API_BASE}/sessions?limit=${limit}`);
+    const res = await apiFetch(`${API_BASE}/sessions?limit=${limit}`);
     if (!res.ok) throw new Error(`Fetch sessions failed with status ${res.status}`);
     return await res.json();
 }
 
 async function createSession(title = 'New Chat') {
-    const res = await fetch(`${API_BASE}/sessions`, {
+    const res = await apiFetch(`${API_BASE}/sessions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ title })
@@ -233,13 +295,13 @@ async function createSession(title = 'New Chat') {
 }
 
 async function getSession(sessionId) {
-    const res = await fetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}`);
+    const res = await apiFetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}`);
     if (!res.ok) throw new Error(`Get session failed with status ${res.status}`);
     return await res.json();
 }
 
 async function deleteSession(sessionId) {
-    const res = await fetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}`, {
+    const res = await apiFetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}`, {
         method: 'DELETE'
     });
     if (!res.ok) throw new Error(`Delete session failed with status ${res.status}`);
@@ -344,7 +406,7 @@ async function loadSessionHistory(sessionId) {
     if (!chatBox) return;
     chatBox.innerHTML = '';
     try {
-        const res = await fetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}/messages`);
+        const res = await apiFetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}/messages`);
         if (res.ok) {
             const messages = await res.json();
             if (messages && messages.length > 0) {
@@ -559,8 +621,9 @@ function appendConfirmationCard(actionRequired) {
         setStatus('PROCESSING');
 
         try {
+            authPromptDismissed = false;
             await ensureActiveSession();
-            const response = await fetch(`${API_BASE}/confirm`, {
+            const response = await apiFetch(`${API_BASE}/confirm`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -629,8 +692,9 @@ async function sendMessage(isVoice = false) {
     const endpoint = isVoice ? '/voice' : '/chat';
 
     try {
+        authPromptDismissed = false;
         await ensureActiveSession();
-        const response = await fetch(`${API_BASE}${endpoint}`, {
+        const response = await apiFetch(`${API_BASE}${endpoint}`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json'
@@ -744,7 +808,7 @@ async function updateDashboard() {
 
     try {
         // Fetch live telemetry
-        const statusRes = await fetch(`${API_BASE}/status`);
+        const statusRes = await apiFetch(`${API_BASE}/status`, {}, false);
         if (!statusRes.ok) throw new Error('Status fetch failed');
         const statusData = await statusRes.json();
 
@@ -783,7 +847,7 @@ async function updateDashboard() {
         document.getElementById('rem-tok-day').textContent = formatNumber(statusData.tpd_remaining);
 
         // Fetch historical usage
-        const historyRes = await fetch(`${API_BASE}/usage/history`);
+        const historyRes = await apiFetch(`${API_BASE}/usage/history`, {}, false);
         if (!historyRes.ok) throw new Error('History fetch failed');
         const historyData = await historyRes.json();
 

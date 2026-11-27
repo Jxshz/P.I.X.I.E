@@ -1,9 +1,10 @@
-import pytest
 from unittest.mock import patch
+
+import pytest
 from fastapi.testclient import TestClient
 
-from backend.main import app, session_manager
 from backend.agent.session_manager import SessionManager
+from backend.main import app
 from backend.storage.session_store import SessionStore
 
 
@@ -31,7 +32,9 @@ def test_post_creates_session(client):
 
 
 def test_post_supports_custom_title(client):
-    response = client.post("/sessions", json={"title": "Project Alpha", "session_id": "api-sess-alpha"})
+    response = client.post(
+        "/sessions", json={"title": "Project Alpha", "session_id": "api-sess-alpha"}
+    )
     assert response.status_code == 201
     data = response.json()
     assert data["id"] == "api-sess-alpha"

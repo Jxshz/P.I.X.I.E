@@ -14,16 +14,14 @@ Covers:
   Section H — Conversational quality (structural assertions on spoken output)
 """
 
-import pytest
 from backend.agent.personality import generate_spoken_response
-
 
 # ============================================================
 # Section A — Bold, italic, headings, horizontal rules
 # ============================================================
 
-class TestMarkdownFormatting:
 
+class TestMarkdownFormatting:
     def test_bold_double_asterisk(self):
         assert generate_spoken_response("Hello **world**.") == "Hello world."
 
@@ -37,10 +35,14 @@ class TestMarkdownFormatting:
         assert generate_spoken_response("That is _important_.") == "That is important."
 
     def test_bold_italic_triple_asterisk(self):
-        assert generate_spoken_response("This is ***critical***.") == "This is critical."
+        assert (
+            generate_spoken_response("This is ***critical***.") == "This is critical."
+        )
 
     def test_bold_italic_triple_underscore(self):
-        assert generate_spoken_response("This is ___critical___.") == "This is critical."
+        assert (
+            generate_spoken_response("This is ___critical___.") == "This is critical."
+        )
 
     def test_heading_h1(self):
         assert generate_spoken_response("# Overview") == "Overview"
@@ -99,8 +101,8 @@ class TestMarkdownFormatting:
 # Section B — List linearisation
 # ============================================================
 
-class TestListLinearisation:
 
+class TestListLinearisation:
     def test_single_bullet_no_trailing_comma(self):
         result = generate_spoken_response("- Just one item")
         assert result == "Just one item"
@@ -122,7 +124,9 @@ class TestListLinearisation:
         assert result == "Option A, Option B."
 
     def test_bullets_no_raw_markdown_leak(self):
-        result = generate_spoken_response("- People leadership\n- Operational focus\n- Risk mitigation")
+        result = generate_spoken_response(
+            "- People leadership\n- Operational focus\n- Risk mitigation"
+        )
         assert "-" not in result.split(",")[0]  # no stray bullet dash
         assert "People leadership" in result
         assert "Operational focus" in result
@@ -154,8 +158,8 @@ class TestListLinearisation:
 # Section C — Code blocks and inline code
 # ============================================================
 
-class TestCodeHandling:
 
+class TestCodeHandling:
     def test_inline_code_backticks_removed(self):
         assert generate_spoken_response("Run `python app.py`.") == "Run python app.py."
 
@@ -172,7 +176,7 @@ class TestCodeHandling:
         assert "```" not in result
 
     def test_json_code_block_replaced(self):
-        text = "Result:\n```json\n{\"status\": \"ok\", \"value\": 42}\n```"
+        text = 'Result:\n```json\n{"status": "ok", "value": 42}\n```'
         result = generate_spoken_response(text)
         assert "```" not in result
         assert "{" not in result
@@ -194,12 +198,13 @@ class TestCodeHandling:
 # Section D — Links and images
 # ============================================================
 
-class TestLinksAndImages:
 
+class TestLinksAndImages:
     def test_markdown_link_text_preserved(self):
-        assert generate_spoken_response(
-            "Open the [dashboard](https://example.com)."
-        ) == "Open the dashboard."
+        assert (
+            generate_spoken_response("Open the [dashboard](https://example.com).")
+            == "Open the dashboard."
+        )
 
     def test_markdown_link_url_removed(self):
         result = generate_spoken_response("[click here](https://example.com)")
@@ -207,7 +212,9 @@ class TestLinksAndImages:
         assert "click here" in result
 
     def test_image_removed_entirely(self):
-        result = generate_spoken_response("Here: ![diagram](https://example.com/img.png)")
+        result = generate_spoken_response(
+            "Here: ![diagram](https://example.com/img.png)"
+        )
         assert "![" not in result
         assert "diagram" not in result
 
@@ -223,8 +230,8 @@ class TestLinksAndImages:
 # Section E — Tables
 # ============================================================
 
-class TestTables:
 
+class TestTables:
     def test_simple_table_removed(self):
         text = "| Language | Typed |\n|---|---|\n| Python | No |\n| Java | Yes |"
         result = generate_spoken_response(text)
@@ -248,8 +255,8 @@ class TestTables:
 # Section F — JSON and tool output
 # ============================================================
 
-class TestJsonAndToolOutput:
 
+class TestJsonAndToolOutput:
     def test_standalone_json_object_replaced(self):
         text = '{"status": "ok", "value": 42}'
         result = generate_spoken_response(text)
@@ -279,8 +286,8 @@ class TestJsonAndToolOutput:
 # Section G — Edge cases and stray characters
 # ============================================================
 
-class TestEdgeCases:
 
+class TestEdgeCases:
     def test_empty_string(self):
         assert generate_spoken_response("") == ""
 
@@ -333,8 +340,8 @@ class TestEdgeCases:
 # layer handles them correctly.
 # ============================================================
 
-class TestConversationalQuality:
 
+class TestConversationalQuality:
     def test_managers_and_entrepreneurship(self):
         """Scenario 1: 'Explain managers and entrepreneurship'"""
         model_output = (
@@ -483,7 +490,7 @@ class TestConversationalQuality:
         model_output = (
             "Here are the system diagnostics:\n\n"
             "```json\n"
-            "{\"cpu\": 45, \"memory\": 70, \"status\": \"ok\"}\n"
+            '{"cpu": 45, "memory": 70, "status": "ok"}\n'
             "```\n\n"
             "Everything looks healthy."
         )
@@ -522,7 +529,7 @@ class TestConversationalQuality:
         ]
         for text in inputs:
             result = generate_spoken_response(text)
-            assert "#" not in result, f"Hash found in: {repr(result)}"
+            assert "#" not in result, f"Hash found in: {result!r}"
 
     def test_spoken_output_has_no_double_asterisk(self):
         inputs = [
@@ -531,7 +538,7 @@ class TestConversationalQuality:
         ]
         for text in inputs:
             result = generate_spoken_response(text)
-            assert "**" not in result, f"Bold markers found in: {repr(result)}"
+            assert "**" not in result, f"Bold markers found in: {result!r}"
 
     def test_spoken_output_has_no_horizontal_rule(self):
         inputs = [
@@ -559,7 +566,7 @@ class TestConversationalQuality:
         result = generate_spoken_response(text)
         for line in result.split(","):
             assert not line.strip().startswith("-"), (
-                f"Bullet marker leaked into spoken output: {repr(result)}"
+                f"Bullet marker leaked into spoken output: {result!r}"
             )
 
     def test_spoken_output_is_not_empty_for_valid_input(self):
@@ -571,7 +578,7 @@ class TestConversationalQuality:
         ]
         for text in inputs:
             result = generate_spoken_response(text)
-            assert result.strip() != "", f"Empty spoken output for: {repr(text)}"
+            assert result.strip() != "", f"Empty spoken output for: {text!r}"
 
     def test_spoken_output_meaning_preserved(self):
         """Key semantic content must survive the transformation."""

@@ -1,0 +1,463 @@
+import datetime
+import fnmatch
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from backend.tools.base import BaseTool
+from backend.tools.execution import ActionExecutionError, ExecutionContext
+from backend.tools.permissions import PermissionLevel
+
+
+def get_allowed_root() -> Path:
+    """
+    Returns the absolute path of the allowed filesystem root.
+    Defaults to ~/Documents/PIXIE_Workspace (auto-created if missing) when
+    PIXIE_ALLOWED_FS_ROOT is unset so source code and credentials are not exposed.
+    """
+    env_root = os.getenv("PIXIE_ALLOWED_FS_ROOT")
+    if env_root:
+        root = Path(os.path.expanduser(env_root)).resolve()
+    else:
+        root = Path(os.path.expanduser("~/Documents/PIXIE_Workspace")).resolve()
+        root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def is_sensitive_path(path: Path) -> bool:
+    """
+    Returns True if the path represents a sensitive file or directory that must not be accessed.
+    """
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+
+    name = path.name.lower()
+    lower_parts = {part.lower() for part in path.parts}
+    resolved_lower_parts = {part.lower() for part in resolved.parts}
+    all_parts = lower_parts | resolved_lower_parts
+
+    # Block sensitive hidden directories anywhere in the path
+    if {".git", ".ssh", ".aws", ".gnupg", ".env"} & all_parts:
+        return True
+
+    # Block explicit home-directory sensitive folders even via symlinks or ~ expansion
+    for home_rel in ("~/.ssh", "~/.aws", "~/.gnupg"):
+        sens_dir = Path(os.path.expanduser(home_rel)).resolve()
+        if resolved == sens_dir or resolved.is_relative_to(sens_dir):
+            return True
+
+    # Exact matches
+    if name in [
+        ".env",
+        ".env.local",
+        ".gmail_token.json",
+        "credentials",
+        "credentials.json",
+        "secret.txt",
+    ]:
+        return True
+
+    # Patterns
+    sensitive_patterns = [
+        ".env.*",
+        "*credential*",
+        "*secret*",
+        "*.pem",
+        "*.key",
+        "*.p12",
+        "*.pfx",
+        "*.db",
+        "*.db-wal",
+        "*.db-shm",
+        "*.sqlite*",
+    ]
+
+    for pattern in sensitive_patterns:
+        if fnmatch.fnmatch(name, pattern):
+            return True
+
+    return False
+
+
+def resolve_and_validate_path(path_str: str, check_sensitive: bool = True) -> Path:
+    """
+    Resolves a relative or absolute path and ensures it falls strictly within the allowed root.
+    Returns the resolved Path object. Raises ActionExecutionError if validation fails.
+    """
+    root = get_allowed_root()
+
+    # Expand user home if someone sends ~
+    path_str = os.path.expanduser(path_str)
+
+    # If path is absolute, it will be evaluated relative to /, otherwise relative to root
+    if os.path.isabs(path_str):
+        target_path = Path(path_str).resolve()
+    else:
+        target_path = (root / path_str).resolve()
+
+    try:
+        # Check if the target is relative to root. This will throw ValueError if not.
+        target_path.relative_to(root)
+    except ValueError:
+        raise ActionExecutionError(
+            "permission_denied",
+            f"Path '{path_str}' resolves outside the allowed root directory.",
+        )
+
+    if check_sensitive and is_sensitive_path(target_path):
+        raise ActionExecutionError(
+            "permission_denied",
+            "Access to this path is restricted by the sensitive file policy.",
+        )
+
+    return target_path
+
+
+def to_relative_path(path: Path) -> str:
+    """Converts a resolved absolute path back to a relative string representation from the root."""
+    root = get_allowed_root()
+    return str(path.relative_to(root))
+
+
+class ListDirectoryTool(BaseTool):
+    @property
+    def name(self) -> str:
+        return "list_directory"
+
+    @property
+    def description(self) -> str:
+        return "Lists the contents of a directory. Paths should be relative to the workspace root."
+
+    @property
+    def schema(self) -> dict:
+        return {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "The directory path to list.",
+                },
+                "include_hidden": {
+                    "type": "boolean",
+                    "description": "Whether to include hidden files/directories (starting with '.'). Defaults to false.",
+                },
+            },
+            "required": ["path"],
+        }
+
+    @property
+    def permission(self) -> PermissionLevel:
+        return PermissionLevel.SAFE
+
+    @property
+    def timeout_seconds(self) -> int:
+        return 5
+
+    def execute(self, context: ExecutionContext, **kwargs) -> Any:
+        path_str = kwargs.get("path", "")
+        include_hidden = kwargs.get("include_hidden", False)
+
+        target = resolve_and_validate_path(path_str)
+        if not target.exists():
+            raise ActionExecutionError(
+                "not_found", f"Directory '{path_str}' does not exist."
+            )
+        if not target.is_dir():
+            raise ActionExecutionError(
+                "not_a_directory", f"'{path_str}' is not a directory."
+            )
+
+        entries = []
+        try:
+            for entry in target.iterdir():
+                context.check_cancelled()
+                if not include_hidden and entry.name.startswith("."):
+                    continue
+
+                if is_sensitive_path(entry):
+                    continue
+
+                # Gracefully handle broken symlinks or inaccessible files
+                try:
+                    stat = entry.stat()
+                    entry_type = "directory" if entry.is_dir() else "file"
+                    entries.append(
+                        {
+                            "name": entry.name,
+                            "type": entry_type,
+                            "size": stat.st_size,
+                            "modified": datetime.datetime.fromtimestamp(
+                                stat.st_mtime, datetime.timezone.utc
+                            ).isoformat(),
+                        }
+                    )
+                except OSError:
+                    entries.append(
+                        {"name": entry.name, "type": "unknown", "error": "inaccessible"}
+                    )
+
+                if len(entries) >= 100:
+                    entries.append(
+                        {"error": "TRUNCATED: Maximum of 100 entries returned."}
+                    )
+                    break
+        except PermissionError:
+            raise ActionExecutionError(
+                "permission_denied",
+                f"Permission denied accessing directory '{path_str}'.",
+            )
+
+        return entries
+
+
+class GetFileMetadataTool(BaseTool):
+    @property
+    def name(self) -> str:
+        return "get_file_metadata"
+
+    @property
+    def description(self) -> str:
+        return "Gets metadata (size, modification time, type) for a specific file or directory."
+
+    @property
+    def schema(self) -> dict:
+        return {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "The file or directory path."}
+            },
+            "required": ["path"],
+        }
+
+    @property
+    def permission(self) -> PermissionLevel:
+        return PermissionLevel.SAFE
+
+    @property
+    def timeout_seconds(self) -> int:
+        return 2
+
+    def execute(self, context: ExecutionContext, **kwargs) -> Any:
+        path_str = kwargs.get("path", "")
+        target = resolve_and_validate_path(path_str)
+
+        if not target.exists():
+            raise ActionExecutionError(
+                "not_found", f"Path '{path_str}' does not exist."
+            )
+
+        try:
+            stat = target.stat()
+            entry_type = "directory" if target.is_dir() else "file"
+
+            meta = {
+                "name": target.name,
+                "type": entry_type,
+                "size": stat.st_size,
+                "modified": datetime.datetime.fromtimestamp(
+                    stat.st_mtime, datetime.timezone.utc
+                ).isoformat(),
+            }
+            if entry_type == "file":
+                meta["extension"] = target.suffix
+            return meta
+        except PermissionError:
+            raise ActionExecutionError(
+                "permission_denied", f"Permission denied accessing '{path_str}'."
+            )
+
+
+class ReadFileTool(BaseTool):
+    MAX_FILE_SIZE = 50 * 1024  # 50 KB
+
+    @property
+    def name(self) -> str:
+        return "read_file"
+
+    @property
+    def description(self) -> str:
+        return "Reads the text contents of a file. Rejects binary files. Output is truncated if too large."
+
+    @property
+    def schema(self) -> dict:
+        return {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "The file path to read."}
+            },
+            "required": ["path"],
+        }
+
+    @property
+    def permission(self) -> PermissionLevel:
+        return PermissionLevel.SAFE
+
+    @property
+    def timeout_seconds(self) -> int:
+        return 10
+
+    def execute(self, context: ExecutionContext, **kwargs) -> Any:
+        path_str = kwargs.get("path", "")
+        target = resolve_and_validate_path(path_str)
+
+        if not target.exists():
+            raise ActionExecutionError(
+                "not_found", f"File '{path_str}' does not exist."
+            )
+        if not target.is_file():
+            raise ActionExecutionError("not_a_file", f"'{path_str}' is not a file.")
+
+        try:
+            # Check size limit
+            stat = target.stat()
+            if (
+                stat.st_size > self.MAX_FILE_SIZE * 10
+            ):  # Hard reject for very large files
+                raise ActionExecutionError(
+                    "file_too_large",
+                    f"File '{path_str}' is {stat.st_size} bytes, which exceeds the absolute maximum read size.",
+                )
+
+            # Read bytes to check for null bytes (binary heuristic)
+            with open(target, "rb") as f:
+                content_bytes = f.read(self.MAX_FILE_SIZE + 1)
+
+            if b"\x00" in content_bytes:
+                raise ActionExecutionError(
+                    "binary_file",
+                    f"File '{path_str}' appears to be a binary file and cannot be read.",
+                )
+
+            # Decode text
+            text = content_bytes.decode("utf-8", errors="replace")
+
+            if len(content_bytes) > self.MAX_FILE_SIZE:
+                # Truncate
+                text = (
+                    text[: self.MAX_FILE_SIZE]
+                    + "\n\n[TRUNCATED: File exceeded 50KB limit]"
+                )
+
+            return text
+
+        except PermissionError:
+            raise ActionExecutionError(
+                "permission_denied", f"Permission denied reading '{path_str}'."
+            )
+
+
+class SearchFilesTool(BaseTool):
+    MAX_RESULTS = 50
+    MAX_DEPTH = 5
+
+    @property
+    def name(self) -> str:
+        return "search_files"
+
+    @property
+    def description(self) -> str:
+        return "Recursively searches for files matching a filename regex query within a directory."
+
+    @property
+    def schema(self) -> dict:
+        return {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "The directory path to start searching in.",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "A regular expression to match filenames against.",
+                },
+                "include_hidden": {
+                    "type": "boolean",
+                    "description": "Whether to search inside hidden directories or match hidden files. Defaults to false.",
+                },
+            },
+            "required": ["path", "query"],
+        }
+
+    @property
+    def permission(self) -> PermissionLevel:
+        return PermissionLevel.SAFE
+
+    @property
+    def timeout_seconds(self) -> int:
+        return 15
+
+    def execute(self, context: ExecutionContext, **kwargs) -> Any:
+        path_str = kwargs.get("path", "")
+        query = kwargs.get("query", "")
+        include_hidden = kwargs.get("include_hidden", False)
+
+        target = resolve_and_validate_path(path_str)
+        if not target.exists():
+            raise ActionExecutionError(
+                "not_found", f"Directory '{path_str}' does not exist."
+            )
+        if not target.is_dir():
+            raise ActionExecutionError(
+                "not_a_directory", f"'{path_str}' is not a directory."
+            )
+
+        try:
+            pattern = re.compile(query)
+        except re.error as e:
+            raise ActionExecutionError("invalid_query", f"Invalid regex query: {e!s}")
+
+        results = []
+        target_parts_len = len(target.resolve().parts)
+
+        # Use os.walk for efficiency and loop detection (though pathlib has rglob, os.walk is better for cancellation checking)
+        try:
+            for root, dirs, files in os.walk(target, followlinks=True):
+                context.check_cancelled()
+
+                # Check depth
+                current_depth = len(Path(root).resolve().parts) - target_parts_len
+                if current_depth >= self.MAX_DEPTH:
+                    dirs[:] = []
+                    continue
+
+                # Filter hidden directories
+                if not include_hidden:
+                    dirs[:] = [d for d in dirs if not d.startswith(".")]
+
+                # We need to manually validate symlinked directories to prevent escaping the root
+                safe_dirs = []
+                for d in dirs:
+                    try:
+                        dir_path = Path(root) / d
+                        resolve_and_validate_path(str(dir_path))
+                        safe_dirs.append(d)
+                    except ActionExecutionError:
+                        # Symlink points outside, skip
+                        pass
+                dirs[:] = safe_dirs
+
+                for f in files:
+                    if not include_hidden and f.startswith("."):
+                        continue
+                    if pattern.search(f):
+                        full_path = Path(root) / f
+                        try:
+                            # Verify symlinked files
+                            resolve_and_validate_path(str(full_path))
+                            results.append(to_relative_path(full_path))
+                            if len(results) >= self.MAX_RESULTS:
+                                return {
+                                    "results": results,
+                                    "warning": f"TRUNCATED: Maximum of {self.MAX_RESULTS} results reached.",
+                                }
+                        except ActionExecutionError:
+                            # Exclude files outside root
+                            pass
+        except PermissionError:
+            pass  # Ignore permission errors during traversal
+
+        return {"results": results}

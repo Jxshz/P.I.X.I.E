@@ -1,11 +1,10 @@
-import json
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 from fastapi.testclient import TestClient
 
-import backend.main as main_module
-from backend.main import app
 from backend.agent.session_manager import SessionManager
+from backend.main import app
 from backend.storage.session_store import SessionStore
 
 
@@ -40,7 +39,11 @@ def mock_groq():
             return mock_comp
 
         async def async_create(**kwargs):
-            resp_text = getattr(client_instance, "_custom_response", "Mocked response for 5.3.3 persistence test.")
+            resp_text = getattr(
+                client_instance,
+                "_custom_response",
+                "Mocked response for 5.3.3 persistence test.",
+            )
             return make_completion(resp_text)
 
         client_instance.chat.completions.create = AsyncMock(side_effect=async_create)
@@ -178,7 +181,9 @@ def test_13_requests_bound_to_active_session(client, mock_groq):
     voice_res = client.post("/voice", json={"message": "Voice msg", "session_id": s})
     assert voice_res.status_code == 200
 
-    confirm_res = client.post("/confirm", json={"confirmation_id": "c1", "approved": True, "session_id": s})
+    confirm_res = client.post(
+        "/confirm", json={"confirmation_id": "c1", "approved": True, "session_id": s}
+    )
     assert confirm_res.status_code == 200
 
 

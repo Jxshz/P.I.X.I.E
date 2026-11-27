@@ -1,30 +1,36 @@
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from backend.memory.boundaries import (
     MAX_VALUE_LENGTH,
     contains_system_override_attempt,
     is_sensitive_content,
 )
-from backend.memory.models import MemoryCategory, MemorySource
+from backend.memory.models import MemoryCategory
 
 
 class MemoryPolicyOutcome(str, Enum):
     """
     Decisions produced by the Memory Capture Policy.
     """
-    ALLOW_CANDIDATE = "allow_candidate"        # Memory-worthy: high stability, explicitness, and value
-    REQUIRE_CONFIRMATION = "require_confirmation" # Plausible candidate, but hedged, uncertain, or shifting
-    TEMPORARY_CONTEXT = "temporary_context"    # Short-term, session-bound, or current activity context
-    REJECT = "reject"                         # Rejected: secret, injection, low value, joke, or invalid
+
+    ALLOW_CANDIDATE = (
+        "allow_candidate"  # Memory-worthy: high stability, explicitness, and value
+    )
+    REQUIRE_CONFIRMATION = "require_confirmation"  # Plausible candidate, but hedged, uncertain, or shifting
+    TEMPORARY_CONTEXT = (
+        "temporary_context"  # Short-term, session-bound, or current activity context
+    )
+    REJECT = "reject"  # Rejected: secret, injection, low value, joke, or invalid
 
 
 class MemoryProvenance(str, Enum):
     """
     Origin and provenance of candidate information.
     """
+
     USER_EXPLICIT = "user_explicit"
     USER_PREFERENCE = "user_preference"
     USER_RULE = "user_rule"
@@ -38,16 +44,17 @@ class MemoryPolicyDecision:
     """
     Structured decision output from evaluating a candidate memory statement.
     """
+
     outcome: MemoryPolicyOutcome
-    category: Optional[MemoryCategory]
+    category: MemoryCategory | None
     confidence: float
     reason: str
-    signals: List[str] = field(default_factory=list)
-    suggested_key: Optional[str] = None
-    suggested_value: Optional[str] = None
+    signals: list[str] = field(default_factory=list)
+    suggested_key: str | None = None
+    suggested_value: str | None = None
     is_time_sensitive: bool = False
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Serializes decision to dictionary format."""
         return {
             "outcome": self.outcome.value,
@@ -63,8 +70,12 @@ class MemoryPolicyDecision:
 
 # Pattern matching sets for policy classification
 TEMPORARY_PATTERNS = [
-    re.compile(r"(?i)\b(tonight|today|this evening|this morning|right now|currently|this session|in this chat)\b"),
-    re.compile(r"(?i)\b(this assignment|this task|this bug|this function|this error|this code)\b"),
+    re.compile(
+        r"(?i)\b(tonight|today|this evening|this morning|right now|currently|this session|in this chat)\b"
+    ),
+    re.compile(
+        r"(?i)\b(this assignment|this task|this bug|this function|this error|this code)\b"
+    ),
     re.compile(r"(?i)\b(debugging|fixing|testing|studying|working on)\s+(this|the)\b"),
     re.compile(r"(?i)\b(for now|temporarily|just for today)\b"),
 ]
@@ -76,7 +87,9 @@ HEDGED_PATTERNS = [
 ]
 
 HYPOTHETICAL_PATTERNS = [
-    re.compile(r"(?i)\b(if i\b|suppose that|what if|hypothetically|in a parallel universe|pretend that)\b"),
+    re.compile(
+        r"(?i)\b(if i\b|suppose that|what if|hypothetically|in a parallel universe|pretend that)\b"
+    ),
 ]
 
 JOKE_PATTERNS = [
@@ -89,16 +102,22 @@ QUOTE_PATTERNS = [
 ]
 
 RULE_PATTERNS = [
-    re.compile(r"(?i)\b(always|never)\s+(explain|show|format|use|include|respond|code)\b"),
+    re.compile(
+        r"(?i)\b(always|never)\s+(explain|show|format|use|include|respond|code)\b"
+    ),
     re.compile(r"(?i)\b(format\s+answers\s+as|when\s+coding|prefer\s+code\s+in)\b"),
 ]
 
 PREFERENCE_PATTERNS = [
-    re.compile(r"(?i)\b(prefer|favorite|like|dislike|primary\s+language|primary\s+tool)\b"),
+    re.compile(
+        r"(?i)\b(prefer|favorite|like|dislike|primary\s+language|primary\s+tool)\b"
+    ),
 ]
 
 PROFILE_PATTERNS = [
-    re.compile(r"(?i)\b(my\s+name\s+is|i\s+am\s+a|i\s+live\s+in|i\s+work\s+as|preparing\s+for|my\s+goal\s+is)\b"),
+    re.compile(
+        r"(?i)\b(my\s+name\s+is|i\s+am\s+a|i\s+live\s+in|i\s+work\s+as|preparing\s+for|my\s+goal\s+is)\b"
+    ),
 ]
 
 
@@ -114,13 +133,13 @@ class MemoryCapturePolicy:
         text: str,
         provenance: MemoryProvenance = MemoryProvenance.USER_EXPLICIT,
         role: str = "user",
-        metadata: Optional[Dict[str, Any]] = None,
+        metadata: dict[str, Any] | None = None,
     ) -> MemoryPolicyDecision:
         """
         Evaluates a statement against P.I.X.I.E. Memory Capture Policy.
         This function is strictly side-effect free and performs ZERO database writes.
         """
-        signals: List[str] = []
+        signals: list[str] = []
 
         # 1. Basic validation and input checks
         if not text or not isinstance(text, str) or not text.strip():
@@ -163,7 +182,10 @@ class MemoryCapturePolicy:
             )
 
         # 3. Provenance & Role Verification
-        if role.lower() in ("assistant", "system", "tool") or provenance in (MemoryProvenance.ASSISTANT_GENERATED, MemoryProvenance.TOOL_OUTPUT):
+        if role.lower() in ("assistant", "system", "tool") or provenance in (
+            MemoryProvenance.ASSISTANT_GENERATED,
+            MemoryProvenance.TOOL_OUTPUT,
+        ):
             return MemoryPolicyDecision(
                 outcome=MemoryPolicyOutcome.REJECT,
                 category=None,

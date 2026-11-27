@@ -2,7 +2,7 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Union
+from typing import Any
 
 from backend.memory.boundaries import (
     contains_system_override_attempt,
@@ -11,8 +11,6 @@ from backend.memory.boundaries import (
 from backend.memory.management import MemoryManagementAPI
 from backend.memory.models import (
     MemoryCategory,
-    MemoryRecord,
-    MemorySource,
     MemoryValidationError,
 )
 
@@ -43,14 +41,14 @@ class MemoryCommand:
     """Structured representation of a parsed user memory command."""
 
     intent: MemoryCommandIntent
-    category: Optional[MemoryCategory] = None
-    key: Optional[str] = None
-    value: Optional[str] = None
-    query: Optional[str] = None
-    target_memory_id: Optional[str] = None
+    category: MemoryCategory | None = None
+    key: str | None = None
+    value: str | None = None
+    query: str | None = None
+    target_memory_id: str | None = None
     confirmation_required: bool = False
     original_text: str = ""
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -62,7 +60,7 @@ class MemoryCommandResult:
     message: str
     data: Any = None
     confirmation_required: bool = False
-    confirmation_token: Optional[str] = None
+    confirmation_token: str | None = None
 
 
 class MemoryCommandParser:
@@ -82,10 +80,17 @@ class MemoryCommandParser:
 
         # False-positive protection: Technical questions containing "memory" or "remember"
         # e.g., "explain java memory management", "how should i remember this concept", "tell me about virtual memory", "how to allocate memory"
-        if re.search(
-            r"\b(explain|how\s+does|how\s+should|understand|describe|teach|tell\s+me\s+about|allocate|deallocate|leak|stack|heap|garbage)\s+.*?\b(memory\s+management|virtual\s+memory|computer\s+memory|ram|heap|stack|concept|algorithm|code|programming|leak|c|java|cpp|rust)\b",
-            lower_text,
-        ) or re.search(r"\b(how\s+do\s+i\s+allocate|how\s+to\s+free|memory\s+leak|heap\s+memory|virtual\s+memory)\b", lower_text) or re.search(r"\bhow\s+should\s+i\s+remember\b", lower_text):
+        if (
+            re.search(
+                r"\b(explain|how\s+does|how\s+should|understand|describe|teach|tell\s+me\s+about|allocate|deallocate|leak|stack|heap|garbage)\s+.*?\b(memory\s+management|virtual\s+memory|computer\s+memory|ram|heap|stack|concept|algorithm|code|programming|leak|c|java|cpp|rust)\b",
+                lower_text,
+            )
+            or re.search(
+                r"\b(how\s+do\s+i\s+allocate|how\s+to\s+free|memory\s+leak|heap\s+memory|virtual\s+memory)\b",
+                lower_text,
+            )
+            or re.search(r"\bhow\s+should\s+i\s+remember\b", lower_text)
+        ):
             return MemoryCommand(
                 intent=MemoryCommandIntent.UNKNOWN, original_text=clean_text
             )
@@ -129,6 +134,7 @@ class MemoryCommandParser:
 
         # 0. Check explicit memory correction patterns first
         from backend.memory.correction import CorrectionDetector
+
         corr_cand = CorrectionDetector().parse_correction(clean_text)
         if corr_cand:
             return MemoryCommand(
@@ -161,35 +167,48 @@ class MemoryCommandParser:
             "show my stored preferences",
             "list my memories",
             "show memories",
-        ] or re.search(r"\bshow\s+my\s+(stored\s+)?(memories|preferences)\b", lower_text):
+        ] or re.search(
+            r"\bshow\s+my\s+(stored\s+)?(memories|preferences)\b", lower_text
+        ):
             return MemoryCommand(
                 intent=MemoryCommandIntent.MEMORY_LIST,
                 original_text=clean_text,
             )
 
         # 3. MEMORY_EXPIRATION
-        if re.search(r"\b(what\s+memories\s+expire|expiring\s+memories|memories\s+expire\s+soon)\b", lower_text):
+        if re.search(
+            r"\b(what\s+memories\s+expire|expiring\s+memories|memories\s+expire\s+soon)\b",
+            lower_text,
+        ):
             return MemoryCommand(
                 intent=MemoryCommandIntent.MEMORY_EXPIRATION,
                 original_text=clean_text,
             )
 
         # 4. MEMORY_CONFIDENCE
-        if re.search(r"\b(how\s+confident|memory\s+confidence|show\s+confidence)\b", lower_text):
+        if re.search(
+            r"\b(how\s+confident|memory\s+confidence|show\s+confidence)\b", lower_text
+        ):
             return MemoryCommand(
                 intent=MemoryCommandIntent.MEMORY_CONFIDENCE,
                 original_text=clean_text,
             )
 
         # 5. MEMORY_EXPLAIN
-        if re.search(r"\b(why\s+do\s+you\s+remember|when\tag\s+did\s+you\s+learn|explain\s+memory)\b", lower_text):
+        if re.search(
+            r"\b(why\s+do\s+you\s+remember|when\tag\s+did\s+you\s+learn|explain\s+memory)\b",
+            lower_text,
+        ):
             return MemoryCommand(
                 intent=MemoryCommandIntent.MEMORY_EXPLAIN,
                 original_text=clean_text,
             )
 
         # 6. MEMORY_REACTIVATE / RESTORE
-        m_restore = re.search(r"\b(restore|reactivate|unforget)\s+(my\s+)?([a-z0-9_\s]+?)(\s+preference|\s+memory)?$", lower_text)
+        m_restore = re.search(
+            r"\b(restore|reactivate|unforget)\s+(my\s+)?([a-z0-9_\s]+?)(\s+preference|\s+memory)?$",
+            lower_text,
+        )
         if m_restore:
             target_key = m_restore.group(3).strip()
             return MemoryCommand(
@@ -199,18 +218,25 @@ class MemoryCommandParser:
             )
 
         # 7. MEMORY_FORGET (specific)
-        m_forget_pref = re.search(r"\bforget\s+(that\s+i\s+prefer|my\s+preference\s+for|my\s+preference\s+of)\s+([a-z0-9_\s]+)$", lower_text)
+        m_forget_pref = re.search(
+            r"\bforget\s+(that\s+i\s+prefer|my\s+preference\s+for|my\s+preference\s+of)\s+([a-z0-9_\s]+)$",
+            lower_text,
+        )
         if m_forget_pref:
             val = m_forget_pref.group(2).strip()
             return MemoryCommand(
                 intent=MemoryCommandIntent.MEMORY_FORGET,
                 category=MemoryCategory.USER_PREFERENCE,
-                key="primary_language" if val in ["java", "python", "javascript", "c++", "rust", "go"] else "preference",
+                key="primary_language"
+                if val in ["java", "python", "javascript", "c++", "rust", "go"]
+                else "preference",
                 query=val,
                 original_text=clean_text,
             )
 
-        m_forget_about = re.search(r"\bforget\s+(everything\s+about\s+my|my)\s+([a-z0-9_\s]+)$", lower_text)
+        m_forget_about = re.search(
+            r"\bforget\s+(everything\s+about\s+my|my)\s+([a-z0-9_\s]+)$", lower_text
+        )
         if m_forget_about:
             target = m_forget_about.group(2).strip()
             return MemoryCommand(
@@ -220,7 +246,9 @@ class MemoryCommandParser:
             )
 
         # 8. MEMORY_CREATE / REMEMBER
-        m_rem_name = re.search(r"\bremember\s+that\s+my\s+name\s+is\s+([a-z0-9_\s]+)$", lower_text)
+        m_rem_name = re.search(
+            r"\bremember\s+that\s+my\s+name\s+is\s+([a-z0-9_\s]+)$", lower_text
+        )
         if m_rem_name:
             val = m_rem_name.group(1).strip().capitalize()
             return MemoryCommand(
@@ -231,10 +259,17 @@ class MemoryCommandParser:
                 original_text=clean_text,
             )
 
-        m_rem_pref = re.search(r"\bremember\s+(that\s+i\s+prefer|my\s+preference\s+for)\s+([a-z0-9_\s]+)$", lower_text)
+        m_rem_pref = re.search(
+            r"\bremember\s+(that\s+i\s+prefer|my\s+preference\s+for)\s+([a-z0-9_\s]+)$",
+            lower_text,
+        )
         if m_rem_pref:
             val = m_rem_pref.group(2).strip().capitalize()
-            key_name = "primary_language" if val.lower() in ["java", "python", "javascript", "c++", "rust", "go"] else "preference"
+            key_name = (
+                "primary_language"
+                if val.lower() in ["java", "python", "javascript", "c++", "rust", "go"]
+                else "preference"
+            )
             return MemoryCommand(
                 intent=MemoryCommandIntent.MEMORY_CREATE,
                 category=MemoryCategory.USER_PREFERENCE,
@@ -243,7 +278,9 @@ class MemoryCommandParser:
                 original_text=clean_text,
             )
 
-        m_rem_like = re.search(r"\bremember\s+i\s+like\s+([a-z0-9_\s]+)\s+(answers|responses)$", lower_text)
+        m_rem_like = re.search(
+            r"\bremember\s+i\s+like\s+([a-z0-9_\s]+)\s+(answers|responses)$", lower_text
+        )
         if m_rem_like:
             style_val = m_rem_like.group(1).strip()
             return MemoryCommand(
@@ -254,7 +291,10 @@ class MemoryCommandParser:
                 original_text=clean_text,
             )
 
-        m_rem_fact = re.search(r"\bremember\s+(that\s+)?(my\s+)?([a-z0-9_\s\-]+?)\s+is\s+([a-z0-9_\s\-]+)$", lower_text)
+        m_rem_fact = re.search(
+            r"\bremember\s+(that\s+)?(my\s+)?([a-z0-9_\s\-]+?)\s+is\s+([a-z0-9_\s\-]+)$",
+            lower_text,
+        )
         if m_rem_fact:
             k = m_rem_fact.group(3).strip()
             v = m_rem_fact.group(4).strip()
@@ -267,7 +307,9 @@ class MemoryCommandParser:
             )
 
         # 9. MEMORY_SEARCH / LOOKUP
-        m_search = re.search(r"\bwhat\s+do\s+you\s+remember\s+about\s+([a-z0-9_\s]+)\??$", lower_text)
+        m_search = re.search(
+            r"\bwhat\s+do\s+you\s+remember\s+about\s+([a-z0-9_\s]+)\??$", lower_text
+        )
         if m_search:
             topic = m_search.group(1).strip()
             return MemoryCommand(
@@ -291,12 +333,12 @@ class MemoryCommandExecutor:
 
     def __init__(self, management_api: MemoryManagementAPI):
         self.api = management_api
-        self._pending_tokens: Dict[str, MemoryCommand] = {}
+        self._pending_tokens: dict[str, MemoryCommand] = {}
 
     def execute(
         self,
         command: MemoryCommand,
-        confirmation_token: Optional[str] = None,
+        confirmation_token: str | None = None,
     ) -> MemoryCommandResult:
         if not command or command.intent == MemoryCommandIntent.UNKNOWN:
             return MemoryCommandResult(
@@ -307,7 +349,10 @@ class MemoryCommandExecutor:
 
         # Security check on values/queries
         check_text = f"{command.value or ''} {command.query or ''}".strip()
-        if check_text and (is_sensitive_content(check_text) or contains_system_override_attempt(check_text)):
+        if check_text and (
+            is_sensitive_content(check_text)
+            or contains_system_override_attempt(check_text)
+        ):
             return MemoryCommandResult(
                 success=False,
                 intent=command.intent,
@@ -329,7 +374,9 @@ class MemoryCommandExecutor:
             return MemoryCommandResult(
                 success=success,
                 intent=command.intent,
-                message="Memory disabled successfully." if success else "Failed to update privacy setting.",
+                message="Memory disabled successfully."
+                if success
+                else "Failed to update privacy setting.",
                 data={"memory_enabled": False},
             )
 
@@ -338,7 +385,9 @@ class MemoryCommandExecutor:
             return MemoryCommandResult(
                 success=success,
                 intent=command.intent,
-                message="Memory enabled successfully." if success else "Failed to update privacy setting.",
+                message="Memory enabled successfully."
+                if success
+                else "Failed to update privacy setting.",
                 data={"memory_enabled": True},
             )
 
@@ -413,8 +462,16 @@ class MemoryCommandExecutor:
             )
 
         # 4. MEMORY_CREATE / MEMORY_UPDATE (routes through correction/supersede workflow)
-        if command.intent in (MemoryCommandIntent.MEMORY_CREATE, MemoryCommandIntent.MEMORY_UPDATE):
-            from backend.memory.correction import MemoryCorrectionWorkflow, CorrectionDecisionOutcome, CorrectionCandidate
+        if command.intent in (
+            MemoryCommandIntent.MEMORY_CREATE,
+            MemoryCommandIntent.MEMORY_UPDATE,
+        ):
+            from backend.memory.correction import (
+                CorrectionCandidate,
+                CorrectionDecisionOutcome,
+                MemoryCorrectionWorkflow,
+            )
+
             workflow = MemoryCorrectionWorkflow(memory_service=self.api.memory_service)
             if "correction_candidate" in command.metadata:
                 cand = command.metadata["correction_candidate"]
@@ -426,10 +483,16 @@ class MemoryCommandExecutor:
                     original_text=command.original_text,
                 )
 
-            dec = workflow.execute_correction(cand, confirmation_token=confirmation_token)
+            dec = workflow.execute_correction(
+                cand, confirmation_token=confirmation_token
+            )
 
             if dec.outcome == CorrectionDecisionOutcome.SUCCESS:
-                rec = self.api.get_memory_by_id(dec.created_memory_id) if dec.created_memory_id else None
+                rec = (
+                    self.api.get_memory_by_id(dec.created_memory_id)
+                    if dec.created_memory_id
+                    else None
+                )
                 return MemoryCommandResult(
                     success=True,
                     intent=command.intent,
@@ -475,7 +538,9 @@ class MemoryCommandExecutor:
             reactivated_rec = None
 
             for r in all_recs:
-                if not r.is_active and (target_q in r.key.lower() or target_q in r.value.lower()):
+                if not r.is_active and (
+                    target_q in r.key.lower() or target_q in r.value.lower()
+                ):
                     try:
                         reactivated_rec = self.api.reactivate_memory(r.id)
                         if reactivated_rec:
@@ -498,14 +563,24 @@ class MemoryCommandExecutor:
                 )
 
         # 7. MEMORY_EXPLAIN / CONFIDENCE / EXPIRATION
-        if command.intent in (MemoryCommandIntent.MEMORY_EXPLAIN, MemoryCommandIntent.MEMORY_CONFIDENCE, MemoryCommandIntent.MEMORY_EXPIRATION):
+        if command.intent in (
+            MemoryCommandIntent.MEMORY_EXPLAIN,
+            MemoryCommandIntent.MEMORY_CONFIDENCE,
+            MemoryCommandIntent.MEMORY_EXPIRATION,
+        ):
             recs = self.api.list_memories(active_only=True)
             details = []
             for r in recs:
                 if command.intent == MemoryCommandIntent.MEMORY_EXPLAIN:
                     details.append(self.api.inspect_memory_confidence_source(r.id))
                 elif command.intent == MemoryCommandIntent.MEMORY_CONFIDENCE:
-                    details.append({"key": r.key, "confidence": r.confidence, "source": r.source.value})
+                    details.append(
+                        {
+                            "key": r.key,
+                            "confidence": r.confidence,
+                            "source": r.source.value,
+                        }
+                    )
                 elif command.intent == MemoryCommandIntent.MEMORY_EXPIRATION:
                     details.append(self.api.inspect_expiration(r.id))
 

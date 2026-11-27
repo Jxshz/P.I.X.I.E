@@ -1,10 +1,9 @@
 import asyncio
-import json
-import sqlite3
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from backend.agent.core import AgentCore, RateLimitException
+import pytest
+
+from backend.agent.core import RateLimitException
 from backend.agent.session_manager import SessionManager
 from backend.storage.session_store import SessionStore
 from backend.tools.base import BaseTool, PermissionLevel
@@ -54,7 +53,9 @@ def mock_groq():
             return mock_comp
 
         async def async_create(**kwargs):
-            resp_text = getattr(client_instance, "_custom_response", "Concurrency response.")
+            resp_text = getattr(
+                client_instance, "_custom_response", "Concurrency response."
+            )
             return make_completion(resp_text)
 
         client_instance.chat.completions.create = AsyncMock(side_effect=async_create)
@@ -172,8 +173,7 @@ async def test_three_or_more_sessions_concurrent(tmp_path, mock_groq):
         nonlocal active_count, max_concurrent
         async with lock:
             active_count += 1
-            if active_count > max_concurrent:
-                max_concurrent = active_count
+            max_concurrent = max(max_concurrent, active_count)
 
         await asyncio.sleep(0.01)
 
@@ -217,7 +217,9 @@ async def test_same_session_execution_order_deterministic(tmp_path, mock_groq):
         results.append(disp)
 
     agent = mgr.get_session(sid)
-    user_msgs = [m["content"] for m in agent.conversation_history if m["role"] == "user"]
+    user_msgs = [
+        m["content"] for m in agent.conversation_history if m["role"] == "user"
+    ]
     assert user_msgs == ["Step 0", "Step 1", "Step 2", "Step 3", "Step 4"]
     mgr.close()
 
@@ -243,7 +245,9 @@ async def test_lock_released_after_exception(tmp_path, mock_groq):
     sid = "sess-rel-exc"
 
     agent = mgr.get_or_create_session(sid)
-    with patch.object(agent.governor, "preflight", return_value=(False, "Rate limited", None)):
+    with patch.object(
+        agent.governor, "preflight", return_value=(False, "Rate limited", None)
+    ):
         with pytest.raises(RateLimitException):
             await mgr.process_intent(sid, "Turn that crashes")
 
@@ -260,7 +264,7 @@ async def test_lock_released_after_error_turn(tmp_path, mock_groq):
 
     mock_groq.chat.completions.create.side_effect = Exception("Connection Timeout")
 
-    disp, spoken, action = await mgr.process_intent(sid, "Failing request")
+    disp, _spoken, _action = await mgr.process_intent(sid, "Failing request")
     assert "Error connecting to Groq API" in disp
 
     lock = mgr.get_session_lock(sid)
@@ -322,10 +326,7 @@ async def test_concurrent_same_session_history_consistent(tmp_path, mock_groq):
 
     set_mock_response(mock_groq, "Response")
 
-    tasks = [
-        asyncio.create_task(mgr.process_intent(sid, f"Msg {i}"))
-        for i in range(4)
-    ]
+    tasks = [asyncio.create_task(mgr.process_intent(sid, f"Msg {i}")) for i in range(4)]
     await asyncio.gather(*tasks)
 
     agent = mgr.get_session(sid)
@@ -351,8 +352,12 @@ async def test_concurrent_different_session_histories_isolated(tmp_path, mock_gr
     agent_a = mgr.get_session("sess-a")
     agent_b = mgr.get_session("sess-b")
 
-    assert [m["content"] for m in agent_a.conversation_history if m["role"] == "user"] == ["Prompt A"]
-    assert [m["content"] for m in agent_b.conversation_history if m["role"] == "user"] == ["Prompt B"]
+    assert [
+        m["content"] for m in agent_a.conversation_history if m["role"] == "user"
+    ] == ["Prompt A"]
+    assert [
+        m["content"] for m in agent_b.conversation_history if m["role"] == "user"
+    ] == ["Prompt B"]
     mgr.close()
 
 
@@ -369,13 +374,21 @@ async def test_concurrent_confirmation_attempts_exact_once(tmp_path, mock_groq):
 
     class ConfTool(BaseTool):
         @property
-        def name(self) -> str: return "conf_action"
+        def name(self) -> str:
+            return "conf_action"
+
         @property
-        def description(self) -> str: return "Conf tool"
+        def description(self) -> str:
+            return "Conf tool"
+
         @property
-        def schema(self) -> dict: return {}
+        def schema(self) -> dict:
+            return {}
+
         @property
-        def permission(self) -> PermissionLevel: return PermissionLevel.CONFIRM_REQUIRED
+        def permission(self) -> PermissionLevel:
+            return PermissionLevel.CONFIRM_REQUIRED
+
         def execute(self, **kwargs) -> str:
             counter["count"] += 1
             return "Executed"
@@ -414,7 +427,9 @@ async def test_concurrent_confirmation_attempts_exact_once(tmp_path, mock_groq):
 
 
 @pytest.mark.asyncio
-async def test_cross_session_confirmation_rejected_under_concurrency(tmp_path, mock_groq):
+async def test_cross_session_confirmation_rejected_under_concurrency(
+    tmp_path, mock_groq
+):
     db_file = str(tmp_path / "conc_cross_conf.db")
     mgr = SessionManager(db_path=db_file)
 
@@ -425,13 +440,21 @@ async def test_cross_session_confirmation_rejected_under_concurrency(tmp_path, m
 
     class CrossTool(BaseTool):
         @property
-        def name(self) -> str: return "cross_action"
+        def name(self) -> str:
+            return "cross_action"
+
         @property
-        def description(self) -> str: return "Cross tool"
+        def description(self) -> str:
+            return "Cross tool"
+
         @property
-        def schema(self) -> dict: return {}
+        def schema(self) -> dict:
+            return {}
+
         @property
-        def permission(self) -> PermissionLevel: return PermissionLevel.CONFIRM_REQUIRED
+        def permission(self) -> PermissionLevel:
+            return PermissionLevel.CONFIRM_REQUIRED
+
         def execute(self, **kwargs) -> str:
             counter["count"] += 1
             return "Executed"

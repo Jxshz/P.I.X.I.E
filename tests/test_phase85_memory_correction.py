@@ -1,16 +1,15 @@
 import os
 import tempfile
 import time
+
 import pytest
 
 from backend.agent.core import AgentCore
 from backend.memory import (
     CorrectionCandidate,
     CorrectionDecisionOutcome,
-    CorrectionDetector,
     MemoryCategory,
     MemoryCorrectionWorkflow,
-    MemoryManagementAPI,
     MemoryObservabilityService,
     MemoryRecord,
     MemoryService,
@@ -58,7 +57,9 @@ async def test_b_correction_vs_normal_technical_question(correction_setup):
 @pytest.mark.asyncio
 async def test_c_existing_memory_resolution(correction_setup):
     workflow, service, _ = correction_setup
-    rec = service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java")
+    rec = service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java"
+    )
 
     cand = CorrectionCandidate(
         category=MemoryCategory.USER_PREFERENCE,
@@ -127,7 +128,9 @@ async def test_e_ambiguous_correction(correction_setup):
 @pytest.mark.asyncio
 async def test_f_correction_preview(correction_setup):
     workflow, service, _ = correction_setup
-    service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java")
+    service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java"
+    )
 
     cand = CorrectionCandidate(
         category=MemoryCategory.USER_PREFERENCE,
@@ -143,20 +146,25 @@ async def test_f_correction_preview(correction_setup):
 
 @pytest.mark.asyncio
 async def test_g_confirmation_required_correction(correction_setup):
-    workflow, service, _ = correction_setup
+    workflow, _service, _ = correction_setup
     cand = CorrectionCandidate(
         category=MemoryCategory.USER_PREFERENCE,
         key="primary_language",
         new_value="Python",
     )
     dec = workflow.execute_correction(cand)
-    assert dec.outcome in (CorrectionDecisionOutcome.SUCCESS, CorrectionDecisionOutcome.CONFIRMATION_REQUIRED)
+    assert dec.outcome in (
+        CorrectionDecisionOutcome.SUCCESS,
+        CorrectionDecisionOutcome.CONFIRMATION_REQUIRED,
+    )
 
 
 @pytest.mark.asyncio
 async def test_h_confirmed_correction(correction_setup):
     workflow, service, _ = correction_setup
-    service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java")
+    service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java"
+    )
 
     cand = CorrectionCandidate(
         category=MemoryCategory.USER_PREFERENCE,
@@ -165,13 +173,20 @@ async def test_h_confirmed_correction(correction_setup):
     )
     dec = workflow.execute_correction(cand, confirmation_token="tok_123")
     assert dec.outcome == CorrectionDecisionOutcome.SUCCESS
-    assert service.get_memory_by_key(MemoryCategory.USER_PREFERENCE, "primary_language").value == "Python"
+    assert (
+        service.get_memory_by_key(
+            MemoryCategory.USER_PREFERENCE, "primary_language"
+        ).value
+        == "Python"
+    )
 
 
 @pytest.mark.asyncio
 async def test_i_cancellation(correction_setup):
     _, service, _ = correction_setup
-    rec = service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java")
+    rec = service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java"
+    )
     # Cancelled operation does not alter memory
     assert service.get_memory(rec.id).value == "Java"
 
@@ -179,16 +194,20 @@ async def test_i_cancellation(correction_setup):
 @pytest.mark.asyncio
 async def test_j_supersession(correction_setup):
     workflow, service, _ = correction_setup
-    old_rec = service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java")
+    service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java"
+    )
 
     cand = CorrectionCandidate(
         category=MemoryCategory.USER_PREFERENCE,
         key="primary_language",
         new_value="Python",
     )
-    dec = workflow.execute_correction(cand)
+    workflow.execute_correction(cand)
 
-    updated_rec = service.get_memory_by_key(MemoryCategory.USER_PREFERENCE, "primary_language")
+    updated_rec = service.get_memory_by_key(
+        MemoryCategory.USER_PREFERENCE, "primary_language"
+    )
     assert updated_rec.value == "Python"
     assert service.count_memories(active_only=True) == 1
 
@@ -196,7 +215,9 @@ async def test_j_supersession(correction_setup):
 @pytest.mark.asyncio
 async def test_k_single_active_key_invariant(correction_setup):
     workflow, service, _ = correction_setup
-    service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java")
+    service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java"
+    )
 
     cand = CorrectionCandidate(
         category=MemoryCategory.USER_PREFERENCE,
@@ -211,7 +232,12 @@ async def test_k_single_active_key_invariant(correction_setup):
 @pytest.mark.asyncio
 async def test_l_provenance_upgrade(correction_setup):
     workflow, service, _ = correction_setup
-    service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java", source=MemorySource.SYSTEM_INFERRED)
+    service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE,
+        key="primary_language",
+        value="Java",
+        source=MemorySource.SYSTEM_INFERRED,
+    )
 
     cand = CorrectionCandidate(
         category=MemoryCategory.USER_PREFERENCE,
@@ -227,7 +253,12 @@ async def test_l_provenance_upgrade(correction_setup):
 @pytest.mark.asyncio
 async def test_m_confidence_handling(correction_setup):
     workflow, service, _ = correction_setup
-    service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java", confidence=0.6)
+    service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE,
+        key="primary_language",
+        value="Java",
+        confidence=0.6,
+    )
 
     cand = CorrectionCandidate(
         category=MemoryCategory.USER_PREFERENCE,
@@ -243,7 +274,9 @@ async def test_m_confidence_handling(correction_setup):
 @pytest.mark.asyncio
 async def test_n_retrieval_prefers_corrected_memory(correction_setup):
     workflow, service, _ = correction_setup
-    service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java")
+    service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java"
+    )
 
     cand = CorrectionCandidate(
         category=MemoryCategory.USER_PREFERENCE,
@@ -252,14 +285,18 @@ async def test_n_retrieval_prefers_corrected_memory(correction_setup):
     )
     workflow.execute_correction(cand)
 
-    active_rec = service.get_memory_by_key(MemoryCategory.USER_PREFERENCE, "primary_language", active_only=True)
+    active_rec = service.get_memory_by_key(
+        MemoryCategory.USER_PREFERENCE, "primary_language", active_only=True
+    )
     assert active_rec.value == "Python"
 
 
 @pytest.mark.asyncio
 async def test_o_audit_event_creation(correction_setup):
     workflow, service, obs = correction_setup
-    service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java")
+    service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java"
+    )
 
     cand = CorrectionCandidate(
         category=MemoryCategory.USER_PREFERENCE,
@@ -274,7 +311,7 @@ async def test_o_audit_event_creation(correction_setup):
 
 @pytest.mark.asyncio
 async def test_p_audit_privacy(correction_setup):
-    workflow, service, obs = correction_setup
+    workflow, _service, obs = correction_setup
     cand = CorrectionCandidate(
         category=MemoryCategory.USER_FACT,
         key="api_key",
@@ -337,7 +374,9 @@ async def test_t_session_isolation():
         mem_service = MemoryService(db_path=memory_db)
         session_store = SessionStore(db_path=session_db)
 
-        agent = AgentCore(session_store=session_store, memory_service=mem_service, enable_memory=True)
+        agent = AgentCore(
+            session_store=session_store, memory_service=mem_service, enable_memory=True
+        )
         await agent.process_intent("remember that I prefer Java")
         await agent.process_intent("I actually prefer Python now.")
 
@@ -357,13 +396,25 @@ async def test_u_persistence_across_restart():
         # Phase 1
         s1 = MemoryService(db_path=memory_db)
         w1 = MemoryCorrectionWorkflow(memory_service=s1)
-        s1.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java")
-        w1.execute_correction(CorrectionCandidate(category=MemoryCategory.USER_PREFERENCE, key="primary_language", new_value="Python"))
+        s1.create_memory(
+            category=MemoryCategory.USER_PREFERENCE,
+            key="primary_language",
+            value="Java",
+        )
+        w1.execute_correction(
+            CorrectionCandidate(
+                category=MemoryCategory.USER_PREFERENCE,
+                key="primary_language",
+                new_value="Python",
+            )
+        )
         s1.close()
 
         # Phase 2 (Restart)
         s2 = MemoryService(db_path=memory_db)
-        rec = s2.get_memory_by_key(MemoryCategory.USER_PREFERENCE, "primary_language", active_only=True)
+        rec = s2.get_memory_by_key(
+            MemoryCategory.USER_PREFERENCE, "primary_language", active_only=True
+        )
         assert rec.value == "Python"
         s2.close()
 
@@ -378,14 +429,20 @@ async def test_v_cross_session_correction():
         session_store = SessionStore(db_path=session_db)
 
         # Session A
-        agent_a = AgentCore(session_store=session_store, memory_service=mem_service, enable_memory=True)
+        agent_a = AgentCore(
+            session_store=session_store, memory_service=mem_service, enable_memory=True
+        )
         await agent_a.process_intent("remember that I prefer Java")
 
         # Session B
-        agent_b = AgentCore(session_store=session_store, memory_service=mem_service, enable_memory=True)
+        agent_b = AgentCore(
+            session_store=session_store, memory_service=mem_service, enable_memory=True
+        )
         await agent_b.process_intent("I actually prefer Python now.")
 
-        rec = mem_service.get_memory_by_key(MemoryCategory.USER_PREFERENCE, "primary_language", active_only=True)
+        rec = mem_service.get_memory_by_key(
+            MemoryCategory.USER_PREFERENCE, "primary_language", active_only=True
+        )
         assert rec.value == "Python"
 
         mem_service.close()
@@ -400,12 +457,24 @@ async def test_w_multi_instance_consistency():
         s1 = MemoryService(db_path=memory_db)
         s2 = MemoryService(db_path=memory_db)
 
-        s1.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java")
+        s1.create_memory(
+            category=MemoryCategory.USER_PREFERENCE,
+            key="primary_language",
+            value="Java",
+        )
 
         w2 = MemoryCorrectionWorkflow(memory_service=s2)
-        w2.execute_correction(CorrectionCandidate(category=MemoryCategory.USER_PREFERENCE, key="primary_language", new_value="Python"))
+        w2.execute_correction(
+            CorrectionCandidate(
+                category=MemoryCategory.USER_PREFERENCE,
+                key="primary_language",
+                new_value="Python",
+            )
+        )
 
-        rec1 = s1.get_memory_by_key(MemoryCategory.USER_PREFERENCE, "primary_language", active_only=True)
+        rec1 = s1.get_memory_by_key(
+            MemoryCategory.USER_PREFERENCE, "primary_language", active_only=True
+        )
         assert rec1.value == "Python"
 
         s1.close()
@@ -426,9 +495,9 @@ async def test_y_tool_registry_integrity():
     with tempfile.TemporaryDirectory() as tmpdir:
         s = MemoryService(db_path=os.path.join(tmpdir, "tool.db"))
         agent = AgentCore(memory_service=s, enable_memory=True)
-        assert len(agent.tool_registry.get_all_tool_schemas()) == 1
+        assert len(agent.tool_registry.get_all_tool_schemas()) >= 9
         await agent.process_intent("I actually prefer Python now.")
-        assert len(agent.tool_registry.get_all_tool_schemas()) == 1
+        assert len(agent.tool_registry.get_all_tool_schemas()) >= 9
         s.close()
 
 

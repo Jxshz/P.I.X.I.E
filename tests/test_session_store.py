@@ -2,7 +2,9 @@ import json
 import sqlite3
 import threading
 import time
+
 import pytest
+
 from backend.storage.session_store import SessionStore
 
 
@@ -178,14 +180,16 @@ def test_deletion_cascade(memory_store):
     assert len(memory_store.get_messages(s["id"])) == 0
 
     conn = memory_store._get_connection()
-    cursor = conn.execute("SELECT COUNT(*) FROM messages WHERE session_id = ?", (s["id"],))
+    cursor = conn.execute(
+        "SELECT COUNT(*) FROM messages WHERE session_id = ?", (s["id"],)
+    )
     assert cursor.fetchone()[0] == 0
 
 
 def test_unicode_content(memory_store):
     s = memory_store.create_session("Multilingual 🚀")
     unicode_str = "こんにちは世界！ 🤖 P.I.X.I.E. supports Unicode: 🚀, 💬, こんにちは, Hello,Привет."
-    m = memory_store.add_message(s["id"], "user", unicode_str)
+    memory_store.add_message(s["id"], "user", unicode_str)
 
     msgs = memory_store.get_messages(s["id"])
     assert msgs[0]["content"] == unicode_str
@@ -194,7 +198,7 @@ def test_unicode_content(memory_store):
 def test_long_content(memory_store):
     s = memory_store.create_session("Long Chat")
     large_text = "A" * 150000  # 150k characters
-    m = memory_store.add_message(s["id"], "assistant", large_text)
+    memory_store.add_message(s["id"], "assistant", large_text)
 
     msgs = memory_store.get_messages(s["id"])
     assert len(msgs[0]["content"]) == 150000
@@ -216,14 +220,19 @@ def test_invalid_session_handling(memory_store):
 
 def test_tool_calls_json_persistence(memory_store):
     s = memory_store.create_session("Tool Chat")
-    tool_payload = json.dumps([
-        {
-            "id": "call_123",
-            "type": "function",
-            "function": {"name": "system_diagnostics", "arguments": "{\"verbose\": true}"}
-        }
-    ])
-    m = memory_store.add_message(s["id"], "assistant", "", tool_calls_json=tool_payload)
+    tool_payload = json.dumps(
+        [
+            {
+                "id": "call_123",
+                "type": "function",
+                "function": {
+                    "name": "system_diagnostics",
+                    "arguments": '{"verbose": true}',
+                },
+            }
+        ]
+    )
+    memory_store.add_message(s["id"], "assistant", "", tool_calls_json=tool_payload)
 
     msgs = memory_store.get_messages(s["id"])
     assert msgs[0]["tool_calls_json"] == tool_payload

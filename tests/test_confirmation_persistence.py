@@ -2,13 +2,13 @@ import asyncio
 import json
 import sqlite3
 import time
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from backend.agent.core import AgentCore, PendingConfirmation
+import pytest
+
+from backend.agent.core import AgentCore
 from backend.storage.session_store import SessionStore
 from backend.tools.base import BaseTool, PermissionLevel
-from backend.tools.registry import ConfirmationRequiredException
 
 
 class MockPrivilegedTool(BaseTool):
@@ -77,7 +77,7 @@ async def test_confirmation_belongs_to_session(memory_store, mock_groq):
     agent = AgentCore(session_store=memory_store, session_id="sess-alpha")
     agent.tool_registry.register(MockPrivilegedTool(counter))
 
-    display, spoken, action = await agent.process_intent("Run privileged action")
+    _display, _spoken, action = await agent.process_intent("Run privileged action")
     assert action is not None
     conf_id = action["confirmation_id"]
 
@@ -92,7 +92,9 @@ async def test_cross_session_confirmation_rejection(memory_store, mock_groq):
     # Session Alpha creates pending confirmation
     agent_alpha = AgentCore(session_store=memory_store, session_id="sess-alpha")
     agent_alpha.tool_registry.register(MockPrivilegedTool(counter))
-    display_a, spoken_a, action_a = await agent_alpha.process_intent("Action in Alpha")
+    _display_a, _spoken_a, action_a = await agent_alpha.process_intent(
+        "Action in Alpha"
+    )
 
     conf_id = action_a["confirmation_id"]
 
@@ -103,7 +105,9 @@ async def test_cross_session_confirmation_rejection(memory_store, mock_groq):
     # Share pending confirmations reference to test cross-session rejection logic
     agent_beta.pending_confirmations = agent_alpha.pending_confirmations
 
-    display_b, spoken_b, action_b = await agent_beta.handle_confirmation(conf_id, approved=True)
+    display_b, _spoken_b, _action_b = await agent_beta.handle_confirmation(
+        conf_id, approved=True
+    )
 
     # Must be rejected because pending.session_id ("sess-alpha") != agent_beta.session_id ("sess-beta")
     assert counter["count"] == 0
@@ -124,11 +128,13 @@ async def test_confirmation_reconstruction_safety(memory_store, mock_groq):
     del agent_a
 
     # Instantiate Agent B (fresh in-memory pending confirmations)
-    agent_b = AgentCore(session_store=memory_session_store if False else memory_store, session_id=session_id)
+    agent_b = AgentCore(session_store=memory_store, session_id=session_id)
     agent_b.tool_registry.register(MockPrivilegedTool(counter))
 
     # Attempting to execute conf_id on reconstructed instance B must fail safely
-    display, spoken, action_res = await agent_b.handle_confirmation(conf_id, approved=True)
+    display, _spoken, _action_res = await agent_b.handle_confirmation(
+        conf_id, approved=True
+    )
     assert counter["count"] == 0
     assert "Confirmation failed: Unknown, expired, or already used" in display
 
@@ -143,11 +149,11 @@ async def test_consumed_confirmation_cannot_replay(memory_store, mock_groq):
     conf_id = action["confirmation_id"]
 
     # First approval -> succeeds
-    display1, spoken1, _ = await agent.handle_confirmation(conf_id, approved=True)
+    _display1, _spoken1, _ = await agent.handle_confirmation(conf_id, approved=True)
     assert counter["count"] == 1
 
     # Second approval attempt -> fails safely
-    display2, spoken2, _ = await agent.handle_confirmation(conf_id, approved=True)
+    display2, _spoken2, _ = await agent.handle_confirmation(conf_id, approved=True)
     assert counter["count"] == 1
     assert "Confirmation failed: Unknown, expired, or already used" in display2
 
@@ -162,11 +168,11 @@ async def test_rejected_confirmation_cannot_replay(memory_store, mock_groq):
     conf_id = action["confirmation_id"]
 
     # First call -> Rejection
-    display1, spoken1, _ = await agent.handle_confirmation(conf_id, approved=False)
+    _display1, _spoken1, _ = await agent.handle_confirmation(conf_id, approved=False)
     assert counter["count"] == 0
 
     # Second call -> Replay fails
-    display2, spoken2, _ = await agent.handle_confirmation(conf_id, approved=True)
+    display2, _spoken2, _ = await agent.handle_confirmation(conf_id, approved=True)
     assert counter["count"] == 0
     assert "Confirmation failed: Unknown, expired, or already used" in display2
 
@@ -183,7 +189,7 @@ async def test_expired_confirmation_cannot_execute(memory_store, mock_groq):
     # Force expiration timestamp
     agent.pending_confirmations[conf_id].expires_at = time.time() - 10.0
 
-    display, spoken, _ = await agent.handle_confirmation(conf_id, approved=True)
+    _display, _spoken, _ = await agent.handle_confirmation(conf_id, approved=True)
     assert counter["count"] == 0
 
 
@@ -193,7 +199,9 @@ async def test_forged_confirmation_cannot_execute(memory_store, mock_groq):
     agent = AgentCore(session_store=memory_store, session_id="forged-sess")
     agent.tool_registry.register(MockPrivilegedTool(counter))
 
-    display, spoken, _ = await agent.handle_confirmation("forged_id_9999", approved=True)
+    display, _spoken, _ = await agent.handle_confirmation(
+        "forged_id_9999", approved=True
+    )
     assert counter["count"] == 0
     assert "Confirmation failed: Unknown, expired, or already used" in display
 
@@ -211,7 +219,7 @@ async def test_clear_context_invalidates_confirmation(memory_store, mock_groq):
     agent.clear_context()
 
     # Attempting handle_confirmation after clear_context must fail
-    display, spoken, _ = await agent.handle_confirmation(conf_id, approved=True)
+    display, _spoken, _ = await agent.handle_confirmation(conf_id, approved=True)
     assert counter["count"] == 0
     assert "Confirmation failed: Unknown, expired, or already used" in display
 
@@ -230,13 +238,15 @@ async def test_persistence_failure_safety(mock_groq):
     _, _, action = await agent.process_intent("Run tool")
     conf_id = action["confirmation_id"]
 
-    display, spoken, _ = await agent.handle_confirmation(conf_id, approved=True)
+    display, _spoken, _ = await agent.handle_confirmation(conf_id, approved=True)
     assert counter["count"] == 1
     assert display is not None
 
 
 @pytest.mark.asyncio
-async def test_exact_once_execution_under_concurrent_confirmation_attempts(memory_store, mock_groq):
+async def test_exact_once_execution_under_concurrent_confirmation_attempts(
+    memory_store, mock_groq
+):
     counter = {"count": 0}
     agent = AgentCore(session_store=memory_store, session_id="concurrent-conf-sess")
     agent.tool_registry.register(MockPrivilegedTool(counter))
@@ -246,7 +256,7 @@ async def test_exact_once_execution_under_concurrent_confirmation_attempts(memor
 
     # Fire 5 concurrent handle_confirmation calls
     tasks = [agent.handle_confirmation(conf_id, approved=True) for _ in range(5)]
-    results = await asyncio.gather(*tasks)
+    await asyncio.gather(*tasks)
 
     # Exactly 1 tool execution must occur
     assert counter["count"] == 1

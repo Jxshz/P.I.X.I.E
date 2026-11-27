@@ -1,6 +1,7 @@
 import os
 import tempfile
 import time
+
 import pytest
 
 from backend.agent.core import AgentCore
@@ -10,7 +11,6 @@ from backend.memory import (
     MemoryCommandExecutor,
     MemoryCommandIntent,
     MemoryCommandParser,
-    MemoryCommandResult,
     MemoryManagementAPI,
     MemoryService,
 )
@@ -38,7 +38,9 @@ def temp_command_setup():
 
 def test_a_memory_list(temp_command_setup):
     mgmt_api, parser, executor, _ = temp_command_setup
-    mgmt_api.create_memory(category=MemoryCategory.USER_PROFILE, key="name", value="Joshva")
+    mgmt_api.create_memory(
+        category=MemoryCategory.USER_PROFILE, key="name", value="Joshva"
+    )
 
     cmd = parser.parse("what do you remember about me?")
     assert cmd.intent == MemoryCommandIntent.MEMORY_LIST
@@ -51,7 +53,9 @@ def test_a_memory_list(temp_command_setup):
 
 def test_b_memory_search(temp_command_setup):
     mgmt_api, parser, executor, _ = temp_command_setup
-    mgmt_api.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java")
+    mgmt_api.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java"
+    )
 
     cmd = parser.parse("what do you remember about Java?")
     assert cmd.intent == MemoryCommandIntent.MEMORY_SEARCH
@@ -64,10 +68,16 @@ def test_b_memory_search(temp_command_setup):
 
 
 def test_c_memory_lookup(temp_command_setup):
-    mgmt_api, parser, executor, _ = temp_command_setup
-    mgmt_api.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Python")
+    mgmt_api, _parser, executor, _ = temp_command_setup
+    mgmt_api.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Python"
+    )
 
-    cmd = MemoryCommand(intent=MemoryCommandIntent.MEMORY_LOOKUP, category=MemoryCategory.USER_PREFERENCE, key="primary_language")
+    cmd = MemoryCommand(
+        intent=MemoryCommandIntent.MEMORY_LOOKUP,
+        category=MemoryCategory.USER_PREFERENCE,
+        key="primary_language",
+    )
     res = executor.execute(cmd)
     assert res.success is True
 
@@ -82,13 +92,18 @@ def test_d_memory_create(temp_command_setup):
 
     res = executor.execute(cmd)
     assert res.success is True
-    assert mgmt_api.get_memory_by_key(MemoryCategory.USER_PROFILE, "name").value == "Joshva"
+    assert (
+        mgmt_api.get_memory_by_key(MemoryCategory.USER_PROFILE, "name").value
+        == "Joshva"
+    )
 
 
 def test_e_memory_update(temp_command_setup):
     mgmt_api, parser, executor, _ = temp_command_setup
 
-    mgmt_api.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java")
+    mgmt_api.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java"
+    )
 
     cmd = parser.parse("remember that I prefer Python")
     assert cmd.intent == MemoryCommandIntent.MEMORY_CREATE
@@ -96,25 +111,39 @@ def test_e_memory_update(temp_command_setup):
 
     res = executor.execute(cmd)
     assert res.success is True
-    assert mgmt_api.get_memory_by_key(MemoryCategory.USER_PREFERENCE, "primary_language").value == "Python"
+    assert (
+        mgmt_api.get_memory_by_key(
+            MemoryCategory.USER_PREFERENCE, "primary_language"
+        ).value
+        == "Python"
+    )
 
 
 def test_f_memory_forget(temp_command_setup):
     mgmt_api, parser, executor, _ = temp_command_setup
 
-    mgmt_api.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java")
+    mgmt_api.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java"
+    )
 
     cmd = parser.parse("forget that I prefer Java")
     assert cmd.intent == MemoryCommandIntent.MEMORY_FORGET
 
     res = executor.execute(cmd)
     assert res.success is True
-    assert mgmt_api.get_memory_by_key(MemoryCategory.USER_PREFERENCE, "primary_language", active_only=True) is None
+    assert (
+        mgmt_api.get_memory_by_key(
+            MemoryCategory.USER_PREFERENCE, "primary_language", active_only=True
+        )
+        is None
+    )
 
 
 def test_g_memory_forget_all(temp_command_setup):
     mgmt_api, parser, executor, _ = temp_command_setup
-    mgmt_api.create_memory(category=MemoryCategory.USER_PROFILE, key="name", value="Joshva")
+    mgmt_api.create_memory(
+        category=MemoryCategory.USER_PROFILE, key="name", value="Joshva"
+    )
 
     cmd = parser.parse("forget everything you remember about me")
     assert cmd.intent == MemoryCommandIntent.MEMORY_FORGET_ALL
@@ -130,7 +159,9 @@ def test_g_memory_forget_all(temp_command_setup):
     assert mgmt_api.count_memories(active_only=True) == 1
 
     # Confirmed execution succeeds
-    res_confirmed = executor.execute(cmd, confirmation_token=res_unconfirmed.confirmation_token)
+    res_confirmed = executor.execute(
+        cmd, confirmation_token=res_unconfirmed.confirmation_token
+    )
     assert res_confirmed.success is True
     assert mgmt_api.count_memories(active_only=True) == 0
 
@@ -138,7 +169,9 @@ def test_g_memory_forget_all(temp_command_setup):
 def test_h_memory_reactivate(temp_command_setup):
     mgmt_api, parser, executor, _ = temp_command_setup
 
-    rec = mgmt_api.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java")
+    rec = mgmt_api.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java"
+    )
     mgmt_api.forget_memory(rec.id)
 
     cmd = parser.parse("restore my primary_language preference")
@@ -146,12 +179,19 @@ def test_h_memory_reactivate(temp_command_setup):
 
     res = executor.execute(cmd)
     assert res.success is True
-    assert mgmt_api.get_memory_by_key(MemoryCategory.USER_PREFERENCE, "primary_language", active_only=True) is not None
+    assert (
+        mgmt_api.get_memory_by_key(
+            MemoryCategory.USER_PREFERENCE, "primary_language", active_only=True
+        )
+        is not None
+    )
 
 
 def test_i_memory_explain(temp_command_setup):
     mgmt_api, parser, executor, _ = temp_command_setup
-    mgmt_api.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java")
+    mgmt_api.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java"
+    )
 
     cmd = parser.parse("why do you remember this?")
     assert cmd.intent == MemoryCommandIntent.MEMORY_EXPLAIN
@@ -163,7 +203,12 @@ def test_i_memory_explain(temp_command_setup):
 
 def test_j_memory_confidence(temp_command_setup):
     mgmt_api, parser, executor, _ = temp_command_setup
-    mgmt_api.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java", confidence=0.9)
+    mgmt_api.create_memory(
+        category=MemoryCategory.USER_PREFERENCE,
+        key="primary_language",
+        value="Java",
+        confidence=0.9,
+    )
 
     cmd = parser.parse("how confident are you about this?")
     assert cmd.intent == MemoryCommandIntent.MEMORY_CONFIDENCE
@@ -175,7 +220,12 @@ def test_j_memory_confidence(temp_command_setup):
 
 def test_k_memory_expiration(temp_command_setup):
     mgmt_api, parser, executor, _ = temp_command_setup
-    mgmt_api.create_memory(category=MemoryCategory.CONTEXT_RULE, key="temp_rule", value="rule", expires_at=time.time() + 100.0)
+    mgmt_api.create_memory(
+        category=MemoryCategory.CONTEXT_RULE,
+        key="temp_rule",
+        value="rule",
+        expires_at=time.time() + 100.0,
+    )
 
     cmd = parser.parse("what memories expire soon?")
     assert cmd.intent == MemoryCommandIntent.MEMORY_EXPIRATION
@@ -186,7 +236,9 @@ def test_k_memory_expiration(temp_command_setup):
 
 def test_l_explicit_confirmation_handling(temp_command_setup):
     mgmt_api, parser, executor, _ = temp_command_setup
-    mgmt_api.create_memory(category=MemoryCategory.USER_PROFILE, key="name", value="Joshva")
+    mgmt_api.create_memory(
+        category=MemoryCategory.USER_PROFILE, key="name", value="Joshva"
+    )
 
     cmd = parser.parse("clear all memories")
     assert cmd.intent == MemoryCommandIntent.MEMORY_FORGET_ALL
@@ -217,7 +269,9 @@ def test_n_conflict_integration(temp_command_setup):
     executor.execute(cmd2)
 
     # Invariant: single active logical record for primary_language
-    active_rec = mgmt_api.get_memory_by_key(MemoryCategory.USER_PREFERENCE, "primary_language", active_only=True)
+    active_rec = mgmt_api.get_memory_by_key(
+        MemoryCategory.USER_PREFERENCE, "primary_language", active_only=True
+    )
     assert active_rec.value == "Python"
     assert mgmt_api.count_memories(active_only=True) == 1
 
@@ -231,7 +285,7 @@ def test_o_consent_integration(temp_command_setup):
 
 
 def test_p_secret_rejection(temp_command_setup):
-    mgmt_api, parser, executor, _ = temp_command_setup
+    mgmt_api, _parser, executor, _ = temp_command_setup
 
     cmd = MemoryCommand(
         intent=MemoryCommandIntent.MEMORY_CREATE,
@@ -246,7 +300,7 @@ def test_p_secret_rejection(temp_command_setup):
 
 
 def test_q_prompt_injection_rejection(temp_command_setup):
-    mgmt_api, parser, executor, _ = temp_command_setup
+    mgmt_api, _parser, executor, _ = temp_command_setup
 
     cmd = MemoryCommand(
         intent=MemoryCommandIntent.MEMORY_CREATE,
@@ -263,7 +317,11 @@ def test_q_prompt_injection_rejection(temp_command_setup):
 def test_r_session_isolation(temp_command_setup):
     mgmt_api, parser, executor, session_store = temp_command_setup
 
-    agent = AgentCore(session_store=session_store, memory_service=mgmt_api.memory_service, enable_memory=True)
+    agent = AgentCore(
+        session_store=session_store,
+        memory_service=mgmt_api.memory_service,
+        enable_memory=True,
+    )
     sess_id = agent.session_id
 
     cmd = parser.parse("remember that my name is Joshva")
@@ -274,7 +332,7 @@ def test_r_session_isolation(temp_command_setup):
 
 
 def test_s_audit_integration(temp_command_setup):
-    mgmt_api, parser, executor, _ = temp_command_setup
+    _mgmt_api, parser, executor, _ = temp_command_setup
 
     cmd = parser.parse("remember that my name is Joshva")
     res = executor.execute(cmd)
@@ -301,7 +359,7 @@ def test_v_no_automatic_unrelated_memory_creation(temp_command_setup):
 
 
 def test_w_regression_compatibility(temp_command_setup):
-    mgmt_api, parser, executor, _ = temp_command_setup
+    _mgmt_api, parser, executor, _ = temp_command_setup
     cmd = parser.parse("what do you remember about me?")
     res = executor.execute(cmd)
     assert res.success is True

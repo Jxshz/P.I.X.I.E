@@ -2,14 +2,14 @@ import json
 import time
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from backend.memory.boundaries import (
     contains_system_override_attempt,
     is_sensitive_content,
 )
 from backend.memory.extraction import MemoryCandidate
-from backend.memory.models import MemoryCategory, MemoryRecord, MemorySource
+from backend.memory.models import MemoryRecord, MemorySource
 from backend.memory.policy import MemoryPolicyOutcome
 from backend.memory.service import MemoryService
 
@@ -18,11 +18,18 @@ class ConflictResolutionOutcome(str, Enum):
     """
     Explicit outcomes produced by the Memory Conflict Resolver.
     """
-    NO_CONFLICT = "no_conflict"                  # No active memory or identical value exists
-    UPDATE_EXISTING = "update_existing"          # Non-contradictory metadata update
-    SUPERSEDE_EXISTING = "supersede_existing"    # Candidate supersedes existing active memory
-    REQUIRE_REVIEW = "require_review"            # Ambiguous conflict or candidate requiring confirmation
-    REJECT_CONFLICT = "reject_conflict"          # Candidate rejected due to lower trust/security violation
+
+    NO_CONFLICT = "no_conflict"  # No active memory or identical value exists
+    UPDATE_EXISTING = "update_existing"  # Non-contradictory metadata update
+    SUPERSEDE_EXISTING = (
+        "supersede_existing"  # Candidate supersedes existing active memory
+    )
+    REQUIRE_REVIEW = (
+        "require_review"  # Ambiguous conflict or candidate requiring confirmation
+    )
+    REJECT_CONFLICT = (
+        "reject_conflict"  # Candidate rejected due to lower trust/security violation
+    )
 
 
 @dataclass
@@ -30,19 +37,22 @@ class MemoryConflictDecision:
     """
     Structured resolution output describing how a MemoryCandidate resolves against existing memories.
     """
+
     outcome: ConflictResolutionOutcome
     candidate: MemoryCandidate
-    conflicting_record: Optional[MemoryRecord] = None
+    conflicting_record: MemoryRecord | None = None
     reason: str = ""
     confidence_delta: float = 0.0
     provenance_override: bool = False
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Serializes conflict decision to dictionary format."""
         return {
             "outcome": self.outcome.value,
             "candidate": self.candidate.to_dict(),
-            "conflicting_record": self.conflicting_record.to_dict() if self.conflicting_record else None,
+            "conflicting_record": self.conflicting_record.to_dict()
+            if self.conflicting_record
+            else None,
             "reason": self.reason,
             "confidence_delta": self.confidence_delta,
             "provenance_override": self.provenance_override,
@@ -62,20 +72,22 @@ class MemoryConflictResolver:
     Analyzes MemoryCandidates against existing persistent memories for the same logical key (category, key).
     """
 
-    def __init__(self, memory_service: Optional[MemoryService] = None):
+    def __init__(self, memory_service: MemoryService | None = None):
         self.memory_service = memory_service
 
     def resolve(
         self,
         candidate: MemoryCandidate,
-        existing_records: Optional[List[MemoryRecord]] = None,
+        existing_records: list[MemoryRecord] | None = None,
     ) -> MemoryConflictDecision:
         """
         Deterministically evaluates conflict resolution state between a candidate and existing memories.
         This operation is strictly side-effect free and performs ZERO database writes.
         """
         # 1. Security boundary check
-        if is_sensitive_content(candidate.value) or contains_system_override_attempt(candidate.value):
+        if is_sensitive_content(candidate.value) or contains_system_override_attempt(
+            candidate.value
+        ):
             return MemoryConflictDecision(
                 outcome=ConflictResolutionOutcome.REJECT_CONFLICT,
                 candidate=candidate,
@@ -98,7 +110,7 @@ class MemoryConflictResolver:
             )
 
         # 3. Retrieve relevant active memory for (category, key)
-        active_target: Optional[MemoryRecord] = None
+        active_target: MemoryRecord | None = None
         now = time.time()
 
         if existing_records is not None:
@@ -120,7 +132,10 @@ class MemoryConflictResolver:
 
         # 4. Case: No active existing memory for logical key
         if not active_target:
-            if candidate.policy_decision.outcome == MemoryPolicyOutcome.REQUIRE_CONFIRMATION:
+            if (
+                candidate.policy_decision.outcome
+                == MemoryPolicyOutcome.REQUIRE_CONFIRMATION
+            ):
                 return MemoryConflictDecision(
                     outcome=ConflictResolutionOutcome.REQUIRE_REVIEW,
                     candidate=candidate,
@@ -150,7 +165,10 @@ class MemoryConflictResolver:
         target_rank = PROVENANCE_RANK.get(active_target.source, 1)
 
         # Policy confirmation requirement overrides auto-supersession
-        if candidate.policy_decision.outcome == MemoryPolicyOutcome.REQUIRE_CONFIRMATION:
+        if (
+            candidate.policy_decision.outcome
+            == MemoryPolicyOutcome.REQUIRE_CONFIRMATION
+        ):
             return MemoryConflictDecision(
                 outcome=ConflictResolutionOutcome.REQUIRE_REVIEW,
                 candidate=candidate,
@@ -207,7 +225,7 @@ class MemoryConflictResolver:
             reason="Newer explicit statement supersedes older memory for logical key.",
         )
 
-    def apply_resolution(self, decision: MemoryConflictDecision) -> Optional[MemoryRecord]:
+    def apply_resolution(self, decision: MemoryConflictDecision) -> MemoryRecord | None:
         """
         Applies an approved conflict resolution decision using MemoryService.
         Only SUPERSEDE_EXISTING or UPDATE_EXISTING decisions result in database persistence.
@@ -215,7 +233,10 @@ class MemoryConflictResolver:
         if not self.memory_service:
             return None
 
-        if decision.outcome in (ConflictResolutionOutcome.SUPERSEDE_EXISTING, ConflictResolutionOutcome.UPDATE_EXISTING):
+        if decision.outcome in (
+            ConflictResolutionOutcome.SUPERSEDE_EXISTING,
+            ConflictResolutionOutcome.UPDATE_EXISTING,
+        ):
             metadata_dict = decision.candidate.metadata or {}
             metadata_dict["conflict_resolution"] = decision.outcome.value
             metadata_dict["resolution_reason"] = decision.reason

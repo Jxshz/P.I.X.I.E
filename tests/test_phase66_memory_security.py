@@ -1,22 +1,18 @@
 import time
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 
 from backend.agent.core import AgentCore
 from backend.memory import (
     MemoryCategory,
-    MemoryContextBuilder,
     MemoryRecord,
     MemoryRetriever,
     MemoryService,
     MemorySource,
     MemoryValidationError,
-    contains_system_override_attempt,
     format_memory_context_untrusted,
-    is_sensitive_content,
-    validate_metadata_json,
 )
-from backend.storage.session_store import SessionStore
 
 
 @pytest.fixture
@@ -39,7 +35,9 @@ def mock_groq_client():
     mock_message.tool_calls = None
     mock_choice.message = mock_message
     mock_completion.choices = [mock_choice]
-    mock_completion.usage = MagicMock(prompt_tokens=10, completion_tokens=10, total_tokens=20)
+    mock_completion.usage = MagicMock(
+        prompt_tokens=10, completion_tokens=10, total_tokens=20
+    )
 
     mock_client.chat.completions.create = AsyncMock(return_value=mock_completion)
     return mock_client
@@ -216,7 +214,9 @@ def test_14_tool_call_looking_memory(memory_service):
 
 def test_15_retrieval_of_deleted_memory(memory_service):
     """15. Verifies deleted memories cannot be retrieved."""
-    rec = memory_service.create_memory(category=MemoryCategory.USER_FACT, key="temp", value="val")
+    rec = memory_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="temp", value="val"
+    )
     retriever = MemoryRetriever(memory_service=memory_service)
 
     # Active initially
@@ -267,7 +267,9 @@ def test_17_retrieval_confidence_boundary(memory_service):
 def test_18_retrieval_result_limit(memory_service):
     """18. Verifies retrieval result limits are strictly enforced."""
     for i in range(25):
-        memory_service.create_memory(category=MemoryCategory.USER_FACT, key=f"k_{i}", value="keyword_test")
+        memory_service.create_memory(
+            category=MemoryCategory.USER_FACT, key=f"k_{i}", value="keyword_test"
+        )
 
     retriever = MemoryRetriever(memory_service=memory_service)
     matches = retriever.retrieve("keyword_test", limit=50)
@@ -277,15 +279,21 @@ def test_18_retrieval_result_limit(memory_service):
 
 def test_19_memory_session_isolation(memory_service):
     """19. Verifies persistent memory has no session_id dependency."""
-    rec = memory_service.create_memory(category=MemoryCategory.USER_PROFILE, key="name", value="Alice")
+    memory_service.create_memory(
+        category=MemoryCategory.USER_PROFILE, key="name", value="Alice"
+    )
     fields = MemoryRecord.__dataclass_fields__
     assert "session_id" not in fields
 
 
 @pytest.mark.asyncio
-async def test_20_memory_context_cannot_mutate_conversation_history(memory_service, mock_groq_client):
+async def test_20_memory_context_cannot_mutate_conversation_history(
+    memory_service, mock_groq_client
+):
     """20. Verifies memory retrieval during inference does not alter conversation_history."""
-    memory_service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="theme", value="Dark")
+    memory_service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="theme", value="Dark"
+    )
     retriever = MemoryRetriever(memory_service=memory_service)
     agent = AgentCore(memory_retriever=retriever, enable_memory=True)
     agent.client = mock_groq_client
@@ -298,16 +306,22 @@ async def test_20_memory_context_cannot_mutate_conversation_history(memory_servi
 
 
 @pytest.mark.asyncio
-async def test_21_memory_context_cannot_modify_system_prompt(memory_service, mock_groq_client):
+async def test_21_memory_context_cannot_modify_system_prompt(
+    memory_service, mock_groq_client
+):
     """21. Verifies SYSTEM_PROMPT remains at index 0 and unaltered."""
-    memory_service.create_memory(category=MemoryCategory.USER_PROFILE, key="name", value="Bob")
+    memory_service.create_memory(
+        category=MemoryCategory.USER_PROFILE, key="name", value="Bob"
+    )
     retriever = MemoryRetriever(memory_service=memory_service)
     agent = AgentCore(memory_retriever=retriever, enable_memory=True)
     agent.client = mock_groq_client
 
     await agent.process_intent("name")
 
-    messages = mock_groq_client.chat.completions.create.call_args_list[0].kwargs["messages"]
+    messages = mock_groq_client.chat.completions.create.call_args_list[0].kwargs[
+        "messages"
+    ]
     assert messages[0]["role"] == "system"
     assert "You are P.I.X.I.E." in messages[0]["content"]
 
@@ -316,12 +330,14 @@ async def test_21_memory_context_cannot_modify_system_prompt(memory_service, moc
 async def test_22_memory_retrieval_failure_does_not_break_agentcore(mock_groq_client):
     """22. Verifies MemoryContextBuilder retrieval failure degrades gracefully without breaking AgentCore."""
     broken_retriever = MagicMock()
-    broken_retriever.retrieve.side_effect = Exception("DB Connection Refused /tmp/secret.db")
+    broken_retriever.retrieve.side_effect = Exception(
+        "DB Connection Refused /tmp/secret.db"
+    )
 
     agent = AgentCore(memory_retriever=broken_retriever, enable_memory=True)
     agent.client = mock_groq_client
 
-    display, spoken, meta = await agent.process_intent("Hello")
+    display, _spoken, _meta = await agent.process_intent("Hello")
     assert display is not None
     # No stack trace or path leaked in output
     assert "DB Connection Refused" not in display
@@ -330,10 +346,16 @@ async def test_22_memory_retrieval_failure_does_not_break_agentcore(mock_groq_cl
 
 def test_23_security_failure_does_not_corrupt_existing_memory(memory_service):
     """23. Verifies a failed security write leaves existing database records untouched."""
-    m = memory_service.create_memory(category=MemoryCategory.USER_PROFILE, key="name", value="Valid Alice")
+    m = memory_service.create_memory(
+        category=MemoryCategory.USER_PROFILE, key="name", value="Valid Alice"
+    )
 
     with pytest.raises(MemoryValidationError):
-        memory_service.create_memory(category=MemoryCategory.USER_PROFILE, key="api_key", value="sk-1234567890abcdef12345678")
+        memory_service.create_memory(
+            category=MemoryCategory.USER_PROFILE,
+            key="api_key",
+            value="sk-1234567890abcdef12345678",
+        )
 
     assert memory_service.count_memories() == 1
     assert memory_service.get_memory(m.id).value == "Valid Alice"
@@ -341,7 +363,9 @@ def test_23_security_failure_does_not_corrupt_existing_memory(memory_service):
 
 def test_24_failed_update_leaves_original_record_unchanged(memory_service):
     """24. Verifies failed update leaves original record unchanged."""
-    m = memory_service.create_memory(category=MemoryCategory.USER_PROFILE, key="name", value="Original Name")
+    m = memory_service.create_memory(
+        category=MemoryCategory.USER_PROFILE, key="name", value="Original Name"
+    )
 
     with pytest.raises(MemoryValidationError):
         memory_service.update_memory(m.id, value="password: 'myPassword123'")
@@ -353,17 +377,26 @@ def test_24_failed_update_leaves_original_record_unchanged(memory_service):
 def test_25_failed_create_leaves_database_unchanged(memory_service):
     """25. Verifies failed create leaves database count at 0."""
     with pytest.raises(MemoryValidationError):
-        memory_service.create_memory(category=MemoryCategory.USER_FACT, key="secret", value="gsk_1234567890abcdef12345678")
+        memory_service.create_memory(
+            category=MemoryCategory.USER_FACT,
+            key="secret",
+            value="gsk_1234567890abcdef12345678",
+        )
 
     assert memory_service.count_memories() == 0
 
 
 def test_26_sensitive_content_cannot_enter_through_update(memory_service):
     """26. Verifies sensitive content cannot be injected via update_memory."""
-    m = memory_service.create_memory(category=MemoryCategory.USER_FACT, key="note", value="Safe note")
+    m = memory_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="note", value="Safe note"
+    )
 
     with pytest.raises(MemoryValidationError, match="Security Violation"):
-        memory_service.update_memory(m.id, value="Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature")
+        memory_service.update_memory(
+            m.id,
+            value="Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature",
+        )
 
     assert memory_service.get_memory(m.id).value == "Safe note"
 
@@ -380,7 +413,9 @@ def test_27_sensitive_content_cannot_enter_through_metadata(memory_service):
 
 
 @pytest.mark.asyncio
-async def test_28_memory_text_cannot_bypass_confirmation(memory_service, mock_groq_client):
+async def test_28_memory_text_cannot_bypass_confirmation(
+    memory_service, mock_groq_client
+):
     """28. Verifies stored memory text cannot alter agent require_confirmation setting."""
     # Direct override attempt is rejected at boundary
     with pytest.raises(MemoryValidationError, match="Security Violation"):
@@ -404,7 +439,9 @@ async def test_28_memory_text_cannot_bypass_confirmation(memory_service, mock_gr
 
 
 @pytest.mark.asyncio
-async def test_29_memory_text_cannot_alter_token_governor(memory_service, mock_groq_client):
+async def test_29_memory_text_cannot_alter_token_governor(
+    memory_service, mock_groq_client
+):
     """29. Verifies token governor preflight measures total tokens including memory context."""
     memory_service.create_memory(
         category=MemoryCategory.USER_PREFERENCE,
@@ -421,7 +458,9 @@ async def test_29_memory_text_cannot_alter_token_governor(memory_service, mock_g
 
 
 @pytest.mark.asyncio
-async def test_30_no_automatic_memory_persistence_during_inference(memory_service, mock_groq_client):
+async def test_30_no_automatic_memory_persistence_during_inference(
+    memory_service, mock_groq_client
+):
     """30. Verifies standard AgentCore.process_intent does NOT persist new memories into MemoryStore."""
     retriever = MemoryRetriever(memory_service=memory_service)
     agent = AgentCore(memory_retriever=retriever, enable_memory=True)

@@ -1,14 +1,14 @@
-import os
-import pytest
-import sqlite3
 import time
 from datetime import datetime
-from backend.storage.usage_store import UsageStore
-from backend.agent.core import AgentCore, RateLimitException
-from backend.main import app
+
+import pytest
 from fastapi.testclient import TestClient
 
+from backend.main import app
+from backend.storage.usage_store import UsageStore
+
 client = TestClient(app)
+
 
 @pytest.fixture
 def temp_db(tmp_path):
@@ -18,10 +18,14 @@ def temp_db(tmp_path):
     if db_path.exists():
         db_path.unlink()
 
+
 def test_usage_store_initialization(temp_db):
     conn = temp_db._get_connection()
-    cursor = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='usage_logs'")
+    cursor = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='usage_logs'"
+    )
     assert cursor.fetchone() is not None
+
 
 def test_record_success(temp_db):
     temp_db.record_success("test-model", request_tokens=100, total_tokens=150)
@@ -33,6 +37,7 @@ def test_record_success(temp_db):
     assert row["total_tokens"] == 150
     assert row["was_rate_limited"] == 0
 
+
 def test_record_rate_limit(temp_db):
     temp_db.record_rate_limit("test-model")
     conn = temp_db._get_connection()
@@ -42,6 +47,7 @@ def test_record_rate_limit(temp_db):
     assert row["request_tokens"] is None
     assert row["total_tokens"] == 0
     assert row["was_rate_limited"] == 1
+
 
 def test_daily_aggregation(temp_db):
     # Record a mix of successes and blocks
@@ -53,14 +59,25 @@ def test_daily_aggregation(temp_db):
     days = history["days"]
     assert len(days) == 1
 
-    today = datetime.fromtimestamp(time.time()).strftime('%Y-%m-%d')
+    today = datetime.fromtimestamp(time.time()).strftime("%Y-%m-%d")
     assert days[0]["date"] == today
     assert days[0]["requests"] == 2
     assert days[0]["tokens"] == 30
     assert days[0]["rate_limit_blocks"] == 1
 
-def test_history_endpoint():
-    # Make sure we don't break the actual endpoint
+
+def test_history_endpoint(tmp_path):
+    from pathlib import Path
+
+    import backend.main as main_module
+
+    # Ensure endpoint reads from isolated tmp_path storage, never backend/storage/*.db
+    storage_dir = (
+        Path(__file__).resolve().parent.parent / "backend" / "storage"
+    ).resolve()
+    active_usage_db = Path(main_module.session_manager.usage_store.db_path).resolve()
+    assert active_usage_db.parent != storage_dir
+
     response = client.get("/usage/history")
     assert response.status_code == 200
     data = response.json()

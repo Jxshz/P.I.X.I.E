@@ -1,37 +1,54 @@
-import pytest
 import asyncio
-import json
 import time
-import threading
-from backend.agent.core import AgentCore
+
+import pytest
+
+from backend.agent.core import AgentCore, PendingConfirmation
+from backend.main import ConfirmRequest
 from backend.tools.base import BaseTool
+from backend.tools.execution import ExecutionContext
 from backend.tools.permissions import PermissionLevel
 from backend.tools.registry import ConfirmationRequiredException
-from backend.tools.execution import ExecutionContext
-from backend.agent.core import PendingConfirmation
-from backend.main import ConfirmRequest
+
 
 class DummyConfirmTool(BaseTool):
     @property
-    def name(self) -> str: return "dummy_confirm"
+    def name(self) -> str:
+        return "dummy_confirm"
+
     @property
-    def description(self) -> str: return "Requires confirmation"
+    def description(self) -> str:
+        return "Requires confirmation"
+
     @property
-    def permission(self) -> PermissionLevel: return PermissionLevel.CONFIRM_REQUIRED
+    def permission(self) -> PermissionLevel:
+        return PermissionLevel.CONFIRM_REQUIRED
+
     @property
-    def schema(self) -> dict: return {"type": "object", "properties": {"msg": {"type": "string"}}}
+    def schema(self) -> dict:
+        return {"type": "object", "properties": {"msg": {"type": "string"}}}
+
     def execute(self, context: ExecutionContext, msg: str = ""):
         return f"Executed: {msg}"
 
+
 class DummySafeTool(BaseTool):
     @property
-    def name(self) -> str: return "dummy_safe"
+    def name(self) -> str:
+        return "dummy_safe"
+
     @property
-    def description(self) -> str: return "Safe execution"
+    def description(self) -> str:
+        return "Safe execution"
+
     @property
-    def permission(self) -> PermissionLevel: return PermissionLevel.SAFE
+    def permission(self) -> PermissionLevel:
+        return PermissionLevel.SAFE
+
     @property
-    def schema(self) -> dict: return {"type": "object", "properties": {"msg": {"type": "string"}}}
+    def schema(self) -> dict:
+        return {"type": "object", "properties": {"msg": {"type": "string"}}}
+
     def execute(self, context: ExecutionContext, msg: str = ""):
         return f"Safe executed: {msg}"
 
@@ -43,6 +60,7 @@ def agent():
     agent.tool_registry.register(DummySafeTool())
     return agent
 
+
 @pytest.mark.asyncio
 async def test_confirmation_exception():
     agent = AgentCore(db_path=":memory:")
@@ -52,16 +70,21 @@ async def test_confirmation_exception():
     with pytest.raises(ConfirmationRequiredException):
         agent.tool_registry.execute_tool("dummy_confirm", '{"msg": "test"}', "call_1")
 
+
 @pytest.mark.asyncio
 async def test_agentcore_pause(agent, monkeypatch):
     class MockMessage:
         content = None
+
         class MockToolCall:
             id = "call_1"
+
             class MockFunction:
                 name = "dummy_confirm"
                 arguments = '{"msg": "test"}'
+
             function = MockFunction()
+
         tool_calls = [MockToolCall()]
 
     class MockChoice:
@@ -76,7 +99,7 @@ async def test_agentcore_pause(agent, monkeypatch):
 
     monkeypatch.setattr(agent.client.chat.completions, "create", mock_create)
 
-    resp, spoken, action = await agent.process_intent("do it")
+    _resp, _spoken, action = await agent.process_intent("do it")
 
     assert action is not None
     assert action["tool_name"] == "dummy_confirm"
@@ -87,6 +110,7 @@ async def test_agentcore_pause(agent, monkeypatch):
     # Verify placeholder in history
     assert "[PENDING_CONFIRMATION_" in agent.conversation_history[-1]["content"]
 
+
 @pytest.mark.asyncio
 async def test_agentcore_approval(agent, monkeypatch):
     conf_id = "test_conf_id_1"
@@ -96,15 +120,17 @@ async def test_agentcore_approval(agent, monkeypatch):
         tool_name="dummy_confirm",
         arguments_json='{"msg": "test"}',
         created_at=time.time(),
-        expires_at=time.time() + 300
+        expires_at=time.time() + 300,
     )
 
-    agent.conversation_history.append({
-        "role": "tool",
-        "tool_call_id": "call_1",
-        "name": "dummy_confirm",
-        "content": f"[PENDING_CONFIRMATION_{conf_id}]"
-    })
+    agent.conversation_history.append(
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "name": "dummy_confirm",
+            "content": f"[PENDING_CONFIRMATION_{conf_id}]",
+        }
+    )
 
     class MockMessage:
         content = "Done."
@@ -122,11 +148,12 @@ async def test_agentcore_approval(agent, monkeypatch):
 
     monkeypatch.setattr(agent.client.chat.completions, "create", mock_create)
 
-    resp, spoken, action = await agent.handle_confirmation(conf_id, True)
+    resp, _spoken, _action = await agent.handle_confirmation(conf_id, True)
 
     assert conf_id not in agent.pending_confirmations
     assert resp == "Done."
     assert "Executed: test" in agent.conversation_history[-2]["content"]
+
 
 @pytest.mark.asyncio
 async def test_agentcore_rejection(agent, monkeypatch):
@@ -137,15 +164,17 @@ async def test_agentcore_rejection(agent, monkeypatch):
         tool_name="dummy_confirm",
         arguments_json='{"msg": "test"}',
         created_at=time.time(),
-        expires_at=time.time() + 300
+        expires_at=time.time() + 300,
     )
 
-    agent.conversation_history.append({
-        "role": "tool",
-        "tool_call_id": "call_1",
-        "name": "dummy_confirm",
-        "content": f"[PENDING_CONFIRMATION_{conf_id}]"
-    })
+    agent.conversation_history.append(
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "name": "dummy_confirm",
+            "content": f"[PENDING_CONFIRMATION_{conf_id}]",
+        }
+    )
 
     class MockMessage:
         content = "Understood."
@@ -163,10 +192,11 @@ async def test_agentcore_rejection(agent, monkeypatch):
 
     monkeypatch.setattr(agent.client.chat.completions, "create", mock_create)
 
-    resp, spoken, action = await agent.handle_confirmation(conf_id, False)
+    _resp, _spoken, _action = await agent.handle_confirmation(conf_id, False)
 
     assert conf_id not in agent.pending_confirmations
     assert "aborted" in agent.conversation_history[-2]["content"].lower()
+
 
 @pytest.mark.asyncio
 async def test_agentcore_expiration(agent, monkeypatch):
@@ -177,15 +207,17 @@ async def test_agentcore_expiration(agent, monkeypatch):
         tool_name="dummy_confirm",
         arguments_json='{"msg": "test"}',
         created_at=time.time() - 400,
-        expires_at=time.time() - 100
+        expires_at=time.time() - 100,
     )
 
-    agent.conversation_history.append({
-        "role": "tool",
-        "tool_call_id": "call_1",
-        "name": "dummy_confirm",
-        "content": f"[PENDING_CONFIRMATION_{conf_id}]"
-    })
+    agent.conversation_history.append(
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "name": "dummy_confirm",
+            "content": f"[PENDING_CONFIRMATION_{conf_id}]",
+        }
+    )
 
     class MockMessage:
         content = "Expired."
@@ -203,10 +235,11 @@ async def test_agentcore_expiration(agent, monkeypatch):
 
     monkeypatch.setattr(agent.client.chat.completions, "create", mock_create)
 
-    resp, spoken, action = await agent.handle_confirmation(conf_id, True)
+    _resp, _spoken, _action = await agent.handle_confirmation(conf_id, True)
 
     assert conf_id not in agent.pending_confirmations
     assert "expired" in agent.conversation_history[-2]["content"].lower()
+
 
 @pytest.mark.asyncio
 async def test_replay_protection(agent, monkeypatch):
@@ -217,27 +250,32 @@ async def test_replay_protection(agent, monkeypatch):
         tool_name="dummy_confirm",
         arguments_json='{"msg": "test"}',
         created_at=time.time(),
-        expires_at=time.time() + 300
+        expires_at=time.time() + 300,
     )
 
-    agent.conversation_history.append({
-        "role": "tool",
-        "tool_call_id": "call_1",
-        "name": "dummy_confirm",
-        "content": f"[PENDING_CONFIRMATION_{conf_id}]"
-    })
+    agent.conversation_history.append(
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "name": "dummy_confirm",
+            "content": f"[PENDING_CONFIRMATION_{conf_id}]",
+        }
+    )
 
     class MockMessage:
         content = "Done."
         tool_calls = None
+
     class MockChoice:
         message = MockMessage()
+
     class MockCompletion:
         choices = [MockChoice()]
         usage = None
 
     async def mock_create(*args, **kwargs):
         return MockCompletion()
+
     monkeypatch.setattr(agent.client.chat.completions, "create", mock_create)
 
     resp, _, _ = await agent.handle_confirmation(conf_id, True)
@@ -246,22 +284,28 @@ async def test_replay_protection(agent, monkeypatch):
     resp2, _, _ = await agent.handle_confirmation(conf_id, True)
     assert "Confirmation failed" in resp2
 
+
 @pytest.mark.asyncio
 async def test_multi_tool_request(agent, monkeypatch):
     class MockMessage:
         content = None
+
         class MockToolCall1:
             id = "call_1"
+
             class MockFunction:
                 name = "dummy_confirm"
                 arguments = '{"msg": "test"}'
+
             function = MockFunction()
 
         class MockToolCall2:
             id = "call_2"
+
             class MockFunction:
                 name = "dummy_safe"
                 arguments = '{"msg": "safe"}'
+
             function = MockFunction()
 
         tool_calls = [MockToolCall1(), MockToolCall2()]
@@ -278,13 +322,14 @@ async def test_multi_tool_request(agent, monkeypatch):
 
     monkeypatch.setattr(agent.client.chat.completions, "create", mock_create)
 
-    resp, spoken, action = await agent.process_intent("do it")
+    _resp, _spoken, action = await agent.process_intent("do it")
 
     assert action is not None
     assert action["tool_name"] == "dummy_confirm"
 
     assert "[PENDING_CONFIRMATION_" in agent.conversation_history[-2]["content"]
     assert "Execution skipped" in agent.conversation_history[-1]["content"]
+
 
 @pytest.mark.asyncio
 async def test_concurrent_resolution(agent, monkeypatch):
@@ -295,26 +340,31 @@ async def test_concurrent_resolution(agent, monkeypatch):
         tool_name="dummy_confirm",
         arguments_json='{"msg": "test"}',
         created_at=time.time(),
-        expires_at=time.time() + 300
+        expires_at=time.time() + 300,
     )
-    agent.conversation_history.append({
-        "role": "tool",
-        "tool_call_id": "call_1",
-        "name": "dummy_confirm",
-        "content": f"[PENDING_CONFIRMATION_{conf_id}]"
-    })
+    agent.conversation_history.append(
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "name": "dummy_confirm",
+            "content": f"[PENDING_CONFIRMATION_{conf_id}]",
+        }
+    )
 
     class MockMessage:
         content = "Done."
         tool_calls = None
+
     class MockChoice:
         message = MockMessage()
+
     class MockCompletion:
         choices = [MockChoice()]
         usage = None
 
     async def mock_create(*args, **kwargs):
         return MockCompletion()
+
     monkeypatch.setattr(agent.client.chat.completions, "create", mock_create)
 
     task1 = asyncio.create_task(agent.handle_confirmation(conf_id, True))
@@ -328,6 +378,7 @@ async def test_concurrent_resolution(agent, monkeypatch):
     assert len(succeeded) == 1
     assert len(failed) == 1
 
+
 @pytest.mark.asyncio
 async def test_tampering_is_impossible(agent):
     conf_id = "test_conf_id_tamper"
@@ -337,7 +388,7 @@ async def test_tampering_is_impossible(agent):
         tool_name="dummy_confirm",
         arguments_json='{"msg": "ORIGINAL"}',
         created_at=time.time(),
-        expires_at=time.time() + 300
+        expires_at=time.time() + 300,
     )
 
     fields = ConfirmRequest.model_fields

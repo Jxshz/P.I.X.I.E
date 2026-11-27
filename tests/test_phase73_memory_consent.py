@@ -1,8 +1,6 @@
-import time
 import pytest
 
 from backend.memory import (
-    ConsentRecord,
     ConsentState,
     MemoryCandidate,
     MemoryCandidateExtractor,
@@ -10,7 +8,6 @@ from backend.memory import (
     MemoryConsentManager,
     MemoryPolicyDecision,
     MemoryPolicyOutcome,
-    MemoryProvenance,
     MemoryRetriever,
     MemoryService,
     MemorySource,
@@ -29,13 +26,17 @@ def memory_service():
 @pytest.fixture
 def consent_manager(memory_service):
     """Provides MemoryConsentManager backed by isolated MemoryService."""
-    return MemoryConsentManager(memory_service=memory_service, auto_approve_candidates=True)
+    return MemoryConsentManager(
+        memory_service=memory_service, auto_approve_candidates=True
+    )
 
 
 @pytest.fixture
 def consent_manager_manual(memory_service):
     """Provides MemoryConsentManager requiring manual approval for all candidates."""
-    return MemoryConsentManager(memory_service=memory_service, auto_approve_candidates=False)
+    return MemoryConsentManager(
+        memory_service=memory_service, auto_approve_candidates=False
+    )
 
 
 def test_1_allow_candidate_behaviour(consent_manager):
@@ -79,7 +80,9 @@ def test_3_temporary_context_non_persistence(consent_manager):
 
 def test_4_reject_non_persistence(consent_manager):
     """4. Verifies REJECT outcome is marked REJECTED and never persisted."""
-    cands = MemoryCandidateExtractor.extract("If I were a billionaire, I would buy an island.")
+    cands = MemoryCandidateExtractor.extract(
+        "If I were a billionaire, I would buy an island."
+    )
     assert cands == []  # Rejected by extractor
 
     # Test direct candidate rejection handling
@@ -140,7 +143,9 @@ def test_6_explicit_rejection(consent_manager):
 
 def test_7_pending_cannot_persist(consent_manager):
     """7. Verifies pending requests remain unpersisted in MemoryService."""
-    cands = MemoryCandidateExtractor.extract("I may want to switch my primary language.")
+    cands = MemoryCandidateExtractor.extract(
+        "I may want to switch my primary language."
+    )
     assert len(cands) == 1
 
     rec = consent_manager.process_candidate(cands[0])
@@ -201,8 +206,14 @@ def test_11_candidate_scoped_approval(consent_manager):
 
     consent_manager.approve(rec1.candidate_id)
 
-    assert consent_manager.get_consent_record(rec1.candidate_id).state == ConsentState.APPROVED
-    assert consent_manager.get_consent_record(rec2.candidate_id).state == ConsentState.PENDING
+    assert (
+        consent_manager.get_consent_record(rec1.candidate_id).state
+        == ConsentState.APPROVED
+    )
+    assert (
+        consent_manager.get_consent_record(rec2.candidate_id).state
+        == ConsentState.PENDING
+    )
     assert consent_manager.memory_service.count_memories() == 1
 
 
@@ -237,7 +248,7 @@ def test_13_session_isolation(consent_manager):
     sess_id = sess["id"]
 
     cands = MemoryCandidateExtractor.extract("My name is Joshva.")
-    rec = consent_manager.process_candidate(cands[0])
+    consent_manager.process_candidate(cands[0])
 
     # SessionStore remains untouched
     assert len(store.get_messages(sess_id)) == 0
@@ -276,18 +287,24 @@ def test_17_consent_state_transitions(consent_manager):
     # Transition to APPROVED
     mem = consent_manager.approve(rec.candidate_id)
     assert mem is not None
-    assert consent_manager.get_consent_record(rec.candidate_id).state == ConsentState.APPROVED
+    assert (
+        consent_manager.get_consent_record(rec.candidate_id).state
+        == ConsentState.APPROVED
+    )
 
     # Rejection of approved candidate soft-deactivates memory
     success = consent_manager.reject(rec.candidate_id)
     assert success is True
-    assert consent_manager.get_consent_record(rec.candidate_id).state == ConsentState.REJECTED
+    assert (
+        consent_manager.get_consent_record(rec.candidate_id).state
+        == ConsentState.REJECTED
+    )
 
 
 def test_18_full_integration_with_retrieval(consent_manager):
     """18. Verifies approved candidates are retrieved by MemoryRetriever."""
     cands = MemoryCandidateExtractor.extract("My name is Joshva.")
-    rec = consent_manager.process_candidate(cands[0])
+    consent_manager.process_candidate(cands[0])
 
     retriever = MemoryRetriever(memory_service=consent_manager.memory_service)
     matches = retriever.retrieve("name")

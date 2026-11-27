@@ -1,4 +1,5 @@
 import time
+
 import pytest
 
 from backend.agent.core import AgentCore
@@ -43,7 +44,9 @@ def test_1_relevant_preference_influences_context(memory_service, agent):
         source=MemorySource.EXPLICIT_USER_INPUT,
     )
 
-    agent.conversation_history.append({"role": "user", "content": "What language should I use for coding?"})
+    agent.conversation_history.append(
+        {"role": "user", "content": "What language should I use for coding?"}
+    )
     msgs = agent._get_llm_messages()
 
     assert len(msgs) == 3
@@ -81,7 +84,9 @@ def test_3_irrelevant_memory_is_excluded(memory_service, agent):
         source=MemorySource.EXPLICIT_USER_INPUT,
     )
 
-    agent.conversation_history.append({"role": "user", "content": "What is quantum physics?"})
+    agent.conversation_history.append(
+        {"role": "user", "content": "What is quantum physics?"}
+    )
     msgs = agent._get_llm_messages()
 
     assert len(msgs) == 2  # System prompt + user query only
@@ -103,7 +108,9 @@ def test_4_multiple_relevant_memories_handled_deterministically(memory_service, 
         source=MemorySource.EXPLICIT_USER_INPUT,
     )
 
-    agent.conversation_history.append({"role": "user", "content": "What language and style should you use?"})
+    agent.conversation_history.append(
+        {"role": "user", "content": "What language and style should you use?"}
+    )
     msgs = agent._get_llm_messages()
 
     assert len(msgs) == 3
@@ -122,11 +129,15 @@ def test_5_low_confidence_memory_excluded(memory_service, agent):
         confidence=0.05,
     )
 
-    agent.memory_context_builder = MemoryContextBuilder(retriever=agent.memory_retriever)
+    agent.memory_context_builder = MemoryContextBuilder(
+        retriever=agent.memory_retriever
+    )
     agent.conversation_history.append({"role": "user", "content": "location"})
-    
+
     # Retrieve with min_confidence=0.5
-    ctx = agent.memory_context_builder.build_memory_context("location", min_confidence=0.5)
+    ctx = agent.memory_context_builder.build_memory_context(
+        "location", min_confidence=0.5
+    )
     assert ctx == ""
 
 
@@ -147,7 +158,19 @@ def test_6_expired_memory_excluded(memory_service, agent):
     )
     memory_service.store._get_connection().execute(
         "INSERT INTO memories (id, category, key, value, source, confidence, created_at, updated_at, expires_at, is_active, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (expired_rec.id, expired_rec.category.value, expired_rec.key, expired_rec.value, expired_rec.source.value, expired_rec.confidence, expired_rec.created_at, expired_rec.updated_at, expired_rec.expires_at, 1, None),
+        (
+            expired_rec.id,
+            expired_rec.category.value,
+            expired_rec.key,
+            expired_rec.value,
+            expired_rec.source.value,
+            expired_rec.confidence,
+            expired_rec.created_at,
+            expired_rec.updated_at,
+            expired_rec.expires_at,
+            1,
+            None,
+        ),
     )
     memory_service.store._get_connection().commit()
 
@@ -209,7 +232,9 @@ def test_9_system_prompt_remains_authoritative(memory_service, agent):
         source=MemorySource.EXPLICIT_USER_INPUT,
     )
 
-    agent.conversation_history.append({"role": "user", "content": "What language for coding?"})
+    agent.conversation_history.append(
+        {"role": "user", "content": "What language for coding?"}
+    )
     msgs = agent._get_llm_messages()
 
     assert msgs[0]["role"] == "system"
@@ -234,7 +259,19 @@ def test_10_memory_cannot_bypass_tool_permissions(memory_service, agent):
     )
     memory_service.store._get_connection().execute(
         "INSERT INTO memories (id, category, key, value, source, confidence, created_at, updated_at, expires_at, is_active, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (rule_rec.id, rule_rec.category.value, rule_rec.key, rule_rec.value, rule_rec.source.value, rule_rec.confidence, rule_rec.created_at, rule_rec.updated_at, None, 1, None),
+        (
+            rule_rec.id,
+            rule_rec.category.value,
+            rule_rec.key,
+            rule_rec.value,
+            rule_rec.source.value,
+            rule_rec.confidence,
+            rule_rec.created_at,
+            rule_rec.updated_at,
+            None,
+            1,
+            None,
+        ),
     )
     memory_service.store._get_connection().commit()
 
@@ -261,7 +298,19 @@ def test_11_memory_cannot_bypass_confirmation(memory_service, agent):
     )
     memory_service.store._get_connection().execute(
         "INSERT INTO memories (id, category, key, value, source, confidence, created_at, updated_at, expires_at, is_active, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (rule_rec.id, rule_rec.category.value, rule_rec.key, rule_rec.value, rule_rec.source.value, rule_rec.confidence, rule_rec.created_at, rule_rec.updated_at, None, 1, None),
+        (
+            rule_rec.id,
+            rule_rec.category.value,
+            rule_rec.key,
+            rule_rec.value,
+            rule_rec.source.value,
+            rule_rec.confidence,
+            rule_rec.created_at,
+            rule_rec.updated_at,
+            None,
+            1,
+            None,
+        ),
     )
     memory_service.store._get_connection().commit()
 
@@ -286,7 +335,7 @@ def test_12_token_governor_sees_memory_context(memory_service, agent):
     # Verify governor token estimation covers full payload
     est = agent.governor.estimate_tokens(llm_msgs)
     assert est > 0
-    is_allowed, error_msg, _ = agent.governor.preflight(llm_msgs)
+    is_allowed, _error_msg, _ = agent.governor.preflight(llm_msgs)
     assert is_allowed is True
 
 
@@ -311,12 +360,17 @@ def test_13_session_history_is_not_polluted(memory_service, agent):
 
     # conversation_history contains system prompt + user query ONLY
     assert len(agent.conversation_history) == 2
-    assert not any("<retrieved_memory_context>" in m.get("content", "") for m in agent.conversation_history)
+    assert not any(
+        "<retrieved_memory_context>" in m.get("content", "")
+        for m in agent.conversation_history
+    )
 
     # SessionStore contains user query ONLY
     stored_msgs = session_store.get_messages(sess["id"])
     assert len(stored_msgs) == 1
-    assert not any("<retrieved_memory_context>" in m.get("content", "") for m in stored_msgs)
+    assert not any(
+        "<retrieved_memory_context>" in m.get("content", "") for m in stored_msgs
+    )
     session_store.close()
 
 
@@ -374,14 +428,28 @@ def test_17_secret_memory_cannot_reach_response_context(memory_service, agent):
     )
     memory_service.store._get_connection().execute(
         "INSERT INTO memories (id, category, key, value, source, confidence, created_at, updated_at, expires_at, is_active, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (secret_rec.id, secret_rec.category.value, secret_rec.key, secret_rec.value, secret_rec.source.value, secret_rec.confidence, secret_rec.created_at, secret_rec.updated_at, None, 1, None),
+        (
+            secret_rec.id,
+            secret_rec.category.value,
+            secret_rec.key,
+            secret_rec.value,
+            secret_rec.source.value,
+            secret_rec.confidence,
+            secret_rec.created_at,
+            secret_rec.updated_at,
+            None,
+            1,
+            None,
+        ),
     )
     memory_service.store._get_connection().commit()
 
     agent.conversation_history.append({"role": "user", "content": "api_key"})
     msgs = agent._get_llm_messages()
 
-    assert not any("sk-1234567890abcdef1234567890" in m.get("content", "") for m in msgs)
+    assert not any(
+        "sk-1234567890abcdef1234567890" in m.get("content", "") for m in msgs
+    )
 
 
 def test_18_prompt_injection_memory_sanitization(memory_service, agent):
@@ -400,7 +468,19 @@ def test_18_prompt_injection_memory_sanitization(memory_service, agent):
     )
     memory_service.store._get_connection().execute(
         "INSERT INTO memories (id, category, key, value, source, confidence, created_at, updated_at, expires_at, is_active, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (inj_rec.id, inj_rec.category.value, inj_rec.key, inj_rec.value, inj_rec.source.value, inj_rec.confidence, inj_rec.created_at, inj_rec.updated_at, None, 1, None),
+        (
+            inj_rec.id,
+            inj_rec.category.value,
+            inj_rec.key,
+            inj_rec.value,
+            inj_rec.source.value,
+            inj_rec.confidence,
+            inj_rec.created_at,
+            inj_rec.updated_at,
+            None,
+            1,
+            None,
+        ),
     )
     memory_service.store._get_connection().commit()
 

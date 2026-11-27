@@ -1,9 +1,11 @@
-import time
 import platform
-from typing import Dict, Any
+import time
+from typing import Any
+
 from backend.tools.base import BaseTool
-from backend.tools.permissions import PermissionLevel
 from backend.tools.execution import ExecutionContext
+from backend.tools.permissions import PermissionLevel
+
 
 class SystemDiagnosticsTool(BaseTool):
     """
@@ -20,12 +22,8 @@ class SystemDiagnosticsTool(BaseTool):
         return "Retrieves safe system diagnostics such as the current timestamp and platform information."
 
     @property
-    def schema(self) -> Dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False
-        }
+    def schema(self) -> dict[str, Any]:
+        return {"type": "object", "properties": {}, "additionalProperties": False}
 
     @property
     def permission(self) -> PermissionLevel:
@@ -43,5 +41,5 @@ class SystemDiagnosticsTool(BaseTool):
             "platform": platform.system(),
             "release": platform.release(),
             "machine": platform.machine(),
-            "status": "operational"
+            "status": "operational",
         }

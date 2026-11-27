@@ -3,12 +3,11 @@ import tempfile
 import time
 
 import pytest
+
 from backend.memory import (
     MemoryCategory,
-    MemoryRecord,
     MemoryService,
     MemorySource,
-    MemoryStore,
     MemoryValidationError,
 )
 from backend.storage.session_store import SessionStore
@@ -85,15 +84,22 @@ def test_retrieve_by_category_and_key(memory_service):
     assert fetched_str.value == "macOS"
 
     # Nonexistent key returns None
-    assert memory_service.get_memory_by_key(MemoryCategory.USER_FACT, "unknown_key") is None
+    assert (
+        memory_service.get_memory_by_key(MemoryCategory.USER_FACT, "unknown_key")
+        is None
+    )
 
 
 def test_list_memories(memory_service):
     """4. Verifies listing all stored memories."""
     assert memory_service.list_memories() == []
 
-    memory_service.create_memory(category=MemoryCategory.USER_FACT, key="k1", value="v1")
-    memory_service.create_memory(category=MemoryCategory.USER_FACT, key="k2", value="v2")
+    memory_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="k1", value="v1"
+    )
+    memory_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="k2", value="v2"
+    )
 
     memories = memory_service.list_memories()
     assert len(memories) == 2
@@ -101,8 +107,12 @@ def test_list_memories(memory_service):
 
 def test_category_filtering(memory_service):
     """5. Verifies list_memories category filtering."""
-    memory_service.create_memory(category=MemoryCategory.USER_PROFILE, key="name", value="Bob")
-    memory_service.create_memory(category=MemoryCategory.CONTEXT_RULE, key="rule1", value="No raw code")
+    memory_service.create_memory(
+        category=MemoryCategory.USER_PROFILE, key="name", value="Bob"
+    )
+    memory_service.create_memory(
+        category=MemoryCategory.CONTEXT_RULE, key="rule1", value="No raw code"
+    )
 
     profiles = memory_service.list_memories(category=MemoryCategory.USER_PROFILE)
     assert len(profiles) == 1
@@ -115,8 +125,12 @@ def test_category_filtering(memory_service):
 
 def test_active_inactive_filtering(memory_service):
     """6. Verifies list_memories active vs inactive filtering."""
-    m1 = memory_service.create_memory(category=MemoryCategory.USER_FACT, key="active_fact", value="v1", is_active=True)
-    m2 = memory_service.create_memory(category=MemoryCategory.USER_FACT, key="old_fact", value="v2", is_active=False)
+    m1 = memory_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="active_fact", value="v1", is_active=True
+    )
+    memory_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="old_fact", value="v2", is_active=False
+    )
 
     actives = memory_service.list_memories(active_only=True)
     assert len(actives) == 1
@@ -165,7 +179,9 @@ def test_update_metadata(memory_service):
 
 def test_delete_memory(memory_service):
     """10 & 11. Verifies hard delete and deleting nonexistent record."""
-    rec = memory_service.create_memory(category=MemoryCategory.USER_FACT, key="temp", value="val")
+    rec = memory_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="temp", value="val"
+    )
     assert memory_service.count_memories() == 1
 
     # Delete existing
@@ -180,14 +196,14 @@ def test_delete_memory(memory_service):
 
 def test_duplicate_logical_key_behaviour(memory_service):
     """12. Verifies creating a record with an existing (category, key) updates logical memory."""
-    m1 = memory_service.create_memory(
+    memory_service.create_memory(
         category=MemoryCategory.USER_FACT,
         key="company",
         value="Company Alpha",
     )
     assert memory_service.count_memories() == 1
 
-    m2 = memory_service.create_memory(
+    memory_service.create_memory(
         category=MemoryCategory.USER_FACT,
         key="company",
         value="Company Beta",
@@ -220,7 +236,9 @@ def test_invalid_source_rejection(memory_service):
 
 def test_invalid_confidence_rejection(memory_service):
     """15. Verifies rejection of out-of-bounds confidence."""
-    with pytest.raises(MemoryValidationError, match="Memory confidence must be a float"):
+    with pytest.raises(
+        MemoryValidationError, match="Memory confidence must be a float"
+    ):
         memory_service.create_memory(
             category=MemoryCategory.USER_FACT,
             key="k",
@@ -239,7 +257,9 @@ def test_sensitive_data_rejection(memory_service):
         )
 
     # Rejection during update
-    rec = memory_service.create_memory(category=MemoryCategory.USER_PROFILE, key="name", value="Alice")
+    rec = memory_service.create_memory(
+        category=MemoryCategory.USER_PROFILE, key="name", value="Alice"
+    )
     with pytest.raises(MemoryValidationError, match="Security Violation"):
         memory_service.update_memory(rec.id, value="password: 'myPassword123'")
 
@@ -291,7 +311,9 @@ def test_transaction_rollback_on_failure(memory_service):
 def test_persistence_after_reopening(temp_db_path):
     """20. Verifies data persistence across closing and reopening MemoryService."""
     srv1 = MemoryService(db_path=temp_db_path)
-    srv1.create_memory(category=MemoryCategory.USER_PROFILE, key="role", value="Developer")
+    srv1.create_memory(
+        category=MemoryCategory.USER_PROFILE, key="role", value="Developer"
+    )
     srv1.close()
 
     srv2 = MemoryService(db_path=temp_db_path)
@@ -312,7 +334,9 @@ def test_session_store_unaffected(temp_db_path):
     sess_store.add_message(sid, "user", "What is P.I.X.I.E.?")
 
     # Perform memory CRUD operations
-    mem = mem_service.create_memory(category=MemoryCategory.USER_FACT, key="project", value="PIXIE")
+    mem = mem_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="project", value="PIXIE"
+    )
     mem_service.update_memory(mem.id, value="P.I.X.I.E. System")
     mem_service.delete_memory(mem.id)
 
@@ -327,12 +351,17 @@ def test_session_store_unaffected(temp_db_path):
 
 def test_deterministic_ordering(memory_service):
     """23. Verifies list_memories returns deterministic order (updated_at DESC, id ASC)."""
-    t0 = 1000.0
-    r1 = memory_service.create_memory(category=MemoryCategory.USER_FACT, key="k1", value="v1")
+    r1 = memory_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="k1", value="v1"
+    )
     time.sleep(0.01)
-    r2 = memory_service.create_memory(category=MemoryCategory.USER_FACT, key="k2", value="v2")
+    r2 = memory_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="k2", value="v2"
+    )
     time.sleep(0.01)
-    r3 = memory_service.create_memory(category=MemoryCategory.USER_FACT, key="k3", value="v3")
+    r3 = memory_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="k3", value="v3"
+    )
 
     listed = memory_service.list_memories()
     assert [item.id for item in listed] == [r3.id, r2.id, r1.id]
@@ -343,6 +372,8 @@ def test_empty_store_behaviour(memory_service):
     assert memory_service.count_memories() == 0
     assert memory_service.list_memories() == []
     assert memory_service.get_memory("fake-id") is None
-    assert memory_service.get_memory_by_key(MemoryCategory.USER_FACT, "fake-key") is None
+    assert (
+        memory_service.get_memory_by_key(MemoryCategory.USER_FACT, "fake-key") is None
+    )
     assert memory_service.update_memory("fake-id", value="new_val") is None
     assert memory_service.delete_memory("fake-id") is False

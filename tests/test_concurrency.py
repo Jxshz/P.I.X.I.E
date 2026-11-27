@@ -18,7 +18,9 @@ Scenarios tested:
 import asyncio
 import json
 import time
+
 import pytest
+
 from backend.agent.core import AgentCore, PendingConfirmation
 from backend.tools.base import BaseTool
 from backend.tools.permissions import PermissionLevel
@@ -69,6 +71,7 @@ class DummyConfirmTool(BaseTool):
 @pytest.fixture
 def agent():
     ag = AgentCore(db_path=":memory:")
+    ag.governor.tpm_limit = 1000000
     ag.tool_registry.register(DummySafeTool())
     ag.tool_registry.register(DummyConfirmTool())
     return ag
@@ -141,14 +144,16 @@ async def test_concurrent_confirmation_resolution_exact_once(agent, monkeypatch)
         tool_name="dummy_confirm_tool",
         arguments_json='{"action": "format_disk"}',
         created_at=time.time(),
-        expires_at=time.time() + 300
+        expires_at=time.time() + 300,
     )
-    agent.conversation_history.append({
-        "role": "tool",
-        "tool_call_id": "call_99",
-        "name": "dummy_confirm_tool",
-        "content": f"[PENDING_CONFIRMATION_{conf_id}]"
-    })
+    agent.conversation_history.append(
+        {
+            "role": "tool",
+            "tool_call_id": "call_99",
+            "name": "dummy_confirm_tool",
+            "content": f"[PENDING_CONFIRMATION_{conf_id}]",
+        }
+    )
 
     async def mock_create(**kwargs):
         class MockMessage:
@@ -194,14 +199,16 @@ async def test_rejected_confirmation_leaves_clean_state(agent, monkeypatch):
         tool_name="dummy_confirm_tool",
         arguments_json='{"action": "delete_all"}',
         created_at=time.time(),
-        expires_at=time.time() + 300
+        expires_at=time.time() + 300,
     )
-    agent.conversation_history.append({
-        "role": "tool",
-        "tool_call_id": "call_101",
-        "name": "dummy_confirm_tool",
-        "content": f"[PENDING_CONFIRMATION_{conf_id}]"
-    })
+    agent.conversation_history.append(
+        {
+            "role": "tool",
+            "tool_call_id": "call_101",
+            "name": "dummy_confirm_tool",
+            "content": f"[PENDING_CONFIRMATION_{conf_id}]",
+        }
+    )
 
     async def mock_create(**kwargs):
         class MockMessage:
@@ -219,7 +226,9 @@ async def test_rejected_confirmation_leaves_clean_state(agent, monkeypatch):
 
     monkeypatch.setattr(agent.client.chat.completions, "create", mock_create)
 
-    res_display, res_spoken, action = await agent.handle_confirmation(conf_id, approved=False)
+    res_display, _res_spoken, _action = await agent.handle_confirmation(
+        conf_id, approved=False
+    )
 
     assert "Operation was aborted" in res_display
     assert conf_id not in agent.pending_confirmations
@@ -240,14 +249,16 @@ async def test_expired_confirmation_leaves_clean_state(agent, monkeypatch):
         tool_name="dummy_confirm_tool",
         arguments_json='{"action": "critical_op"}',
         created_at=time.time() - 400,
-        expires_at=time.time() - 100  # Already expired
+        expires_at=time.time() - 100,  # Already expired
     )
-    agent.conversation_history.append({
-        "role": "tool",
-        "tool_call_id": "call_102",
-        "name": "dummy_confirm_tool",
-        "content": f"[PENDING_CONFIRMATION_{conf_id}]"
-    })
+    agent.conversation_history.append(
+        {
+            "role": "tool",
+            "tool_call_id": "call_102",
+            "name": "dummy_confirm_tool",
+            "content": f"[PENDING_CONFIRMATION_{conf_id}]",
+        }
+    )
 
     async def mock_create(**kwargs):
         class MockMessage:
@@ -265,7 +276,9 @@ async def test_expired_confirmation_leaves_clean_state(agent, monkeypatch):
 
     monkeypatch.setattr(agent.client.chat.completions, "create", mock_create)
 
-    res_display, res_spoken, action = await agent.handle_confirmation(conf_id, approved=True)
+    res_display, _res_spoken, _action = await agent.handle_confirmation(
+        conf_id, approved=True
+    )
 
     assert "expired" in res_display.lower()
     assert conf_id not in agent.pending_confirmations
@@ -279,12 +292,13 @@ async def test_exception_does_not_corrupt_history(agent, monkeypatch):
     Scenario 7: An API exception during execution appends an assistant error message
     and keeps history valid for subsequent turns.
     """
+
     async def mock_failing_create(**kwargs):
         raise ConnectionError("Simulated socket timeout")
 
     monkeypatch.setattr(agent.client.chat.completions, "create", mock_failing_create)
 
-    res_display, res_spoken, _ = await agent.process_intent("Try request")
+    res_display, _res_spoken, _ = await agent.process_intent("Try request")
 
     assert "Error connecting to Groq API" in res_display
     assert agent.conversation_history[-1]["role"] == "assistant"
@@ -324,7 +338,7 @@ async def test_clear_context_clears_pending_and_history(agent):
         tool_name="dummy_confirm_tool",
         arguments_json="{}",
         created_at=time.time(),
-        expires_at=time.time() + 300
+        expires_at=time.time() + 300,
     )
     agent.conversation_history.append({"role": "user", "content": "Hello"})
     agent.conversation_history.append({"role": "assistant", "content": "Hi"})

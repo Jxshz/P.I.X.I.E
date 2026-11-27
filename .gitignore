@@ -57,3 +57,6 @@ state.json
 *.db
 *.db-wal
 *.db-shm
+
+# OAuth Tokens
+.gmail_token.json

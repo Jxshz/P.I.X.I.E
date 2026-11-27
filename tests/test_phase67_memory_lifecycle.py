@@ -1,11 +1,11 @@
 import time
 from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 
 from backend.agent.core import AgentCore
 from backend.memory import (
     MemoryCategory,
-    MemoryContextBuilder,
     MemoryRecord,
     MemoryRetriever,
     MemoryService,
@@ -35,7 +35,9 @@ def mock_groq_client():
     mock_message.tool_calls = None
     mock_choice.message = mock_message
     mock_completion.choices = [mock_choice]
-    mock_completion.usage = MagicMock(prompt_tokens=10, completion_tokens=10, total_tokens=20)
+    mock_completion.usage = MagicMock(
+        prompt_tokens=10, completion_tokens=10, total_tokens=20
+    )
 
     mock_client.chat.completions.create = AsyncMock(return_value=mock_completion)
     return mock_client
@@ -186,7 +188,9 @@ def test_7_expiration_handling(memory_service):
 
 def test_8_hard_delete(memory_service):
     """8. Verifies hard deletion permanently removes record."""
-    rec = memory_service.create_memory(category=MemoryCategory.USER_FACT, key="del", value="val")
+    rec = memory_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="del", value="val"
+    )
     deleted = memory_service.delete_memory(rec.id, hard_delete=True)
 
     assert deleted is True
@@ -195,7 +199,9 @@ def test_8_hard_delete(memory_service):
 
 def test_9_deleted_memory_unavailable_by_id(memory_service):
     """9. Verifies deleted memory returns None when looked up by ID."""
-    rec = memory_service.create_memory(category=MemoryCategory.USER_FACT, key="del_id", value="val")
+    rec = memory_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="del_id", value="val"
+    )
     memory_service.delete_memory(rec.id, hard_delete=True)
 
     assert memory_service.get_memory(rec.id) is None
@@ -203,7 +209,9 @@ def test_9_deleted_memory_unavailable_by_id(memory_service):
 
 def test_10_deleted_memory_unavailable_by_key(memory_service):
     """10. Verifies deleted memory returns None when looked up by key."""
-    memory_service.create_memory(category=MemoryCategory.USER_FACT, key="del_key", value="val")
+    memory_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="del_key", value="val"
+    )
     rec = memory_service.get_memory_by_key(MemoryCategory.USER_FACT, "del_key")
     memory_service.delete_memory(rec.id, hard_delete=True)
 
@@ -266,9 +274,15 @@ def test_13_new_superseded_value_retrieved(memory_service):
 
 def test_14_duplicate_active_logical_keys_prevented(memory_service):
     """14. Verifies duplicate active records for same (category, key) are prevented."""
-    memory_service.supersede_memory(category=MemoryCategory.USER_PREFERENCE, key="lang", value="English")
-    memory_service.supersede_memory(category=MemoryCategory.USER_PREFERENCE, key="lang", value="Spanish")
-    memory_service.supersede_memory(category=MemoryCategory.USER_PREFERENCE, key="lang", value="French")
+    memory_service.supersede_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="lang", value="English"
+    )
+    memory_service.supersede_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="lang", value="Spanish"
+    )
+    memory_service.supersede_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="lang", value="French"
+    )
 
     assert memory_service.count_memories(active_only=True) == 1
     rec = memory_service.get_memory_by_key(MemoryCategory.USER_PREFERENCE, "lang")
@@ -277,7 +291,9 @@ def test_14_duplicate_active_logical_keys_prevented(memory_service):
 
 def test_15_update_does_not_silently_reactivate_forgotten_memory(memory_service):
     """15. Verifies updating value of an inactive memory does NOT silently reactivate it."""
-    rec = memory_service.create_memory(category=MemoryCategory.USER_FACT, key="hobby", value="Chess")
+    rec = memory_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="hobby", value="Chess"
+    )
     memory_service.forget_memory(rec.id)
 
     # Update value without setting is_active=True
@@ -293,7 +309,9 @@ def test_15_update_does_not_silently_reactivate_forgotten_memory(memory_service)
 
 def test_16_lifecycle_timestamps_preserved(memory_service):
     """16. Verifies created_at is preserved while updated_at increases on updates."""
-    rec = memory_service.create_memory(category=MemoryCategory.USER_FACT, key="car", value="Tesla")
+    rec = memory_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="car", value="Tesla"
+    )
     initial_created = rec.created_at
     initial_updated = rec.updated_at
 
@@ -309,7 +327,9 @@ def test_17_lifecycle_session_isolation(memory_service):
     session_store = SessionStore(db_path=":memory:")
     sess = session_store.create_session("User Sess")
 
-    memory_service.create_memory(category=MemoryCategory.USER_PROFILE, key="name", value="Alice")
+    memory_service.create_memory(
+        category=MemoryCategory.USER_PROFILE, key="name", value="Alice"
+    )
     memory_service.forget_memory_by_key(MemoryCategory.USER_PROFILE, "name")
 
     # Session remains unchanged
@@ -320,7 +340,9 @@ def test_17_lifecycle_session_isolation(memory_service):
 
 def test_18_lifecycle_secret_filtering(memory_service):
     """18. Verifies secret detection blocks unsafe supersede or reactivate attempts."""
-    memory_service.create_memory(category=MemoryCategory.USER_FACT, key="api_pref", value="Use REST API")
+    memory_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="api_pref", value="Use REST API"
+    )
 
     with pytest.raises(MemoryValidationError, match="Security Violation"):
         memory_service.supersede_memory(
@@ -335,7 +357,9 @@ def test_18_lifecycle_secret_filtering(memory_service):
 
 def test_19_lifecycle_prompt_injection_filtering(memory_service):
     """19. Verifies prompt injection detection blocks unsafe supersede attempts."""
-    memory_service.create_memory(category=MemoryCategory.USER_FACT, key="rule", value="Be polite")
+    memory_service.create_memory(
+        category=MemoryCategory.USER_FACT, key="rule", value="Be polite"
+    )
 
     with pytest.raises(MemoryValidationError, match="Security Violation"):
         memory_service.supersede_memory(
@@ -351,7 +375,9 @@ def test_19_lifecycle_prompt_injection_filtering(memory_service):
 def test_20_retrieval_limits_apply(memory_service):
     """20. Verifies retrieval limits apply consistently across memory lifecycle states."""
     for i in range(15):
-        memory_service.create_memory(category=MemoryCategory.USER_FACT, key=f"fact_{i}", value="common_tag")
+        memory_service.create_memory(
+            category=MemoryCategory.USER_FACT, key=f"fact_{i}", value="common_tag"
+        )
 
     retriever = MemoryRetriever(memory_service=memory_service)
     matches = retriever.retrieve("common_tag", limit=5)
@@ -360,13 +386,19 @@ def test_20_retrieval_limits_apply(memory_service):
 
 
 @pytest.mark.asyncio
-async def test_21_agentcore_receives_only_eligible_memories(memory_service, mock_groq_client):
+async def test_21_agentcore_receives_only_eligible_memories(
+    memory_service, mock_groq_client
+):
     """21. Verifies AgentCore receives only active, non-expired, non-forgotten memories."""
     # Active memory
-    memory_service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="color", value="Blue")
+    memory_service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="color", value="Blue"
+    )
 
     # Forgotten memory
-    rec_forgot = memory_service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="theme", value="Light")
+    rec_forgot = memory_service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="theme", value="Light"
+    )
     memory_service.forget_memory(rec_forgot.id)
 
     # Expired memory
@@ -390,8 +422,12 @@ async def test_21_agentcore_receives_only_eligible_memories(memory_service, mock
 
     await agent.process_intent("What is my favorite color and theme?")
 
-    messages = mock_groq_client.chat.completions.create.call_args_list[0].kwargs["messages"]
-    memory_msg = [m for m in messages if "<retrieved_memory_context>" in m.get("content", "")][0]["content"]
+    messages = mock_groq_client.chat.completions.create.call_args_list[0].kwargs[
+        "messages"
+    ]
+    memory_msg = next(
+        m for m in messages if "<retrieved_memory_context>" in m.get("content", "")
+    )["content"]
 
     assert "Blue" in memory_msg
     assert "Light" not in memory_msg
@@ -415,5 +451,7 @@ def test_22_lifecycle_failures_fail_safely(memory_service):
     )
     memory_service.store.save_memory(rec)
 
-    with pytest.raises(MemoryValidationError, match="Cannot reactivate an expired memory"):
+    with pytest.raises(
+        MemoryValidationError, match="Cannot reactivate an expired memory"
+    ):
         memory_service.reactivate_memory(rec.id)

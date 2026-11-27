@@ -1,8 +1,9 @@
 import json
 import sqlite3
 import time
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 from backend.agent.core import AgentCore
 from backend.agent.personality import SYSTEM_PROMPT
@@ -29,7 +30,9 @@ def mock_groq():
 
         async def async_create(**kwargs):
             # If side_effect text was set on mock, use it
-            resp_text = getattr(client_instance, "_custom_response", "Default response.")
+            resp_text = getattr(
+                client_instance, "_custom_response", "Default response."
+            )
             return make_completion(resp_text)
 
         client_instance.chat.completions.create = AsyncMock(side_effect=async_create)
@@ -49,21 +52,37 @@ async def test_multiturn_persistence(tmp_path, mock_groq):
     agent = AgentCore(session_store=store, session_id=session_id)
 
     # Turn 1
-    set_mock_response(mock_groq, "Transformers are neural network architectures based on self-attention.")
+    set_mock_response(
+        mock_groq,
+        "Transformers are neural network architectures based on self-attention.",
+    )
     await agent.process_intent("Explain transformers.")
 
     # Turn 2
-    set_mock_response(mock_groq, "Think of self-attention like highlighting key words in a sentence as you read.")
+    set_mock_response(
+        mock_groq,
+        "Think of self-attention like highlighting key words in a sentence as you read.",
+    )
     await agent.process_intent("Explain that more simply.")
 
     # Turn 3
-    set_mock_response(mock_groq, "For example, in 'The bank of the river', self-attention connects 'river' to 'bank'.")
+    set_mock_response(
+        mock_groq,
+        "For example, in 'The bank of the river', self-attention connects 'river' to 'bank'.",
+    )
     await agent.process_intent("Give me an example.")
 
     # Verify SQLite persistence
     messages = store.get_messages(session_id)
     assert len(messages) == 6
-    assert [m["role"] for m in messages] == ["user", "assistant", "user", "assistant", "user", "assistant"]
+    assert [m["role"] for m in messages] == [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+    ]
     assert "Explain transformers" in messages[0]["content"]
     assert "Transformers are neural network" in messages[1]["content"]
     assert "more simply" in messages[2]["content"]
@@ -116,7 +135,12 @@ async def test_conversation_continuation(tmp_path, mock_groq):
     # Verify context and SQLite contain complete history
     persisted = store.get_messages(session_id)
     assert len(persisted) == 4
-    assert [m["content"] for m in persisted] == ["Turn 1", "First response.", "Turn 2", "Second response."]
+    assert [m["content"] for m in persisted] == [
+        "Turn 1",
+        "First response.",
+        "Turn 2",
+        "Second response.",
+    ]
     store.close()
 
 
@@ -165,8 +189,12 @@ def test_context_trimming_working_memory(tmp_path):
 
     agent = AgentCore(session_store=store, session_id=session_id)
     for i in range(15):
-        agent.conversation_history.append({"role": "user", "content": f"User Turn {i} " + "x" * 150})
-        agent.conversation_history.append({"role": "assistant", "content": f"Asst Turn {i} " + "y" * 150})
+        agent.conversation_history.append(
+            {"role": "user", "content": f"User Turn {i} " + "x" * 150}
+        )
+        agent.conversation_history.append(
+            {"role": "assistant", "content": f"Asst Turn {i} " + "y" * 150}
+        )
 
     # Trim working memory
     agent._trim_context()
@@ -186,7 +214,9 @@ def test_database_history_unaffected_by_trimming(tmp_path):
     store.create_session(session_id=session_id)
     for i in range(20):
         store.add_message(session_id, "user", f"User question {i} " + "context " * 40)
-        store.add_message(session_id, "assistant", f"Assistant answer {i} " + "detail " * 40)
+        store.add_message(
+            session_id, "assistant", f"Assistant answer {i} " + "detail " * 40
+        )
 
     # Initialize AgentCore and trim working memory
     agent = AgentCore(session_store=store, session_id=session_id)
@@ -209,8 +239,13 @@ async def test_formatting_integrity(tmp_path, mock_groq):
     session_id = "sess-fmt"
 
     agent = AgentCore(session_store=store, session_id=session_id)
-    set_mock_response(mock_groq, "A manager plans and coordinates. An entrepreneur innovates and takes risks.")
-    display, spoken, action = await agent.process_intent("Compare manager vs entrepreneur")
+    set_mock_response(
+        mock_groq,
+        "A manager plans and coordinates. An entrepreneur innovates and takes risks.",
+    )
+    display, spoken, _action = await agent.process_intent(
+        "Compare manager vs entrepreneur"
+    )
 
     assert "##" not in display
     assert "**" not in display
@@ -224,9 +259,26 @@ def test_tool_call_metadata_restoration(tmp_path):
     session_id = "sess-tool-meta"
     store.create_session(session_id=session_id)
 
-    tc_json = json.dumps([{"id": "call_abc", "type": "function", "function": {"name": "system_diagnostics", "arguments": "{}"}}])
-    store.add_message(session_id, "assistant", "Checking system...", tool_calls_json=tc_json)
-    store.add_message(session_id, "tool", '{"status": "ok"}', tool_calls_json=json.dumps({"tool_call_id": "call_abc", "name": "system_diagnostics"}))
+    tc_json = json.dumps(
+        [
+            {
+                "id": "call_abc",
+                "type": "function",
+                "function": {"name": "system_diagnostics", "arguments": "{}"},
+            }
+        ]
+    )
+    store.add_message(
+        session_id, "assistant", "Checking system...", tool_calls_json=tc_json
+    )
+    store.add_message(
+        session_id,
+        "tool",
+        '{"status": "ok"}',
+        tool_calls_json=json.dumps(
+            {"tool_call_id": "call_abc", "name": "system_diagnostics"}
+        ),
+    )
 
     agent = AgentCore(session_store=store, session_id=session_id)
     assert len(agent.conversation_history) == 3
@@ -284,7 +336,12 @@ def test_malformed_message(tmp_path):
 
     # Insert valid message + message with invalid JSON tool_calls
     store.add_message(session_id, "user", "Valid message")
-    store.add_message(session_id, "assistant", "Corrupted tool call", tool_calls_json="{invalid_json_content...")
+    store.add_message(
+        session_id,
+        "assistant",
+        "Corrupted tool call",
+        tool_calls_json="{invalid_json_content...",
+    )
 
     agent = AgentCore(session_store=store, session_id=session_id)
     # Should not crash, and should load valid content safely
@@ -303,7 +360,7 @@ async def test_persistence_failure(mock_groq):
 
     agent = AgentCore(session_store=failing_store, session_id="fail-id")
     set_mock_response(mock_groq, "Fallback text")
-    display, spoken, action = await agent.process_intent("Test input")
+    display, spoken, _action = await agent.process_intent("Test input")
 
     # In-memory execution must succeed without crash or corruption
     assert display is not None

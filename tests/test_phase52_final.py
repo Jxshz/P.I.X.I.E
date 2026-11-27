@@ -1,12 +1,12 @@
 import asyncio
-import json
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 from fastapi.testclient import TestClient
 
 import backend.main as main_module
-from backend.main import app
 from backend.agent.session_manager import SessionManager
+from backend.main import app
 from backend.storage.session_store import SessionStore
 from backend.tools.base import BaseTool, PermissionLevel
 
@@ -67,7 +67,9 @@ def mock_groq():
             return mock_comp
 
         async def async_create(**kwargs):
-            resp_text = getattr(client_instance, "_custom_response", "Final audit mocked response.")
+            resp_text = getattr(
+                client_instance, "_custom_response", "Final audit mocked response."
+            )
             return make_completion(resp_text)
 
         client_instance.chat.completions.create = AsyncMock(side_effect=async_create)
@@ -82,6 +84,7 @@ def set_mock_response(client_instance, text: str):
 # A. SESSION ISOLATION TESTS
 # ==========================================
 
+
 def test_multi_session_history_isolation(client, mock_groq):
     s1 = client.post("/sessions", json={"title": "Session Alpha"}).json()["id"]
     s2 = client.post("/sessions", json={"title": "Session Beta"}).json()["id"]
@@ -95,8 +98,12 @@ def test_multi_session_history_isolation(client, mock_groq):
     agent1 = main_module.session_manager.get_session(s1)
     agent2 = main_module.session_manager.get_session(s2)
 
-    user_msgs1 = [m["content"] for m in agent1.conversation_history if m["role"] == "user"]
-    user_msgs2 = [m["content"] for m in agent2.conversation_history if m["role"] == "user"]
+    user_msgs1 = [
+        m["content"] for m in agent1.conversation_history if m["role"] == "user"
+    ]
+    user_msgs2 = [
+        m["content"] for m in agent2.conversation_history if m["role"] == "user"
+    ]
 
     assert user_msgs1 == ["Alpha turn 1"]
     assert user_msgs2 == ["Beta turn 1"]
@@ -126,13 +133,21 @@ def test_session_scoped_confirmation_isolation(client, mock_groq):
 
     mock_groq.chat.completions.create.side_effect = AsyncMock(return_value=tool_comp)
 
-    res1 = client.post("/chat", json={"message": "Trigger audit tool", "session_id": s1}).json()
+    res1 = client.post(
+        "/chat", json={"message": "Trigger audit tool", "session_id": s1}
+    ).json()
     conf_id = res1["action_required"]["confirmation_id"]
 
     # Try resolving via Session B -> Must be rejected
-    res2 = client.post("/confirm", json={"confirmation_id": conf_id, "approved": True, "session_id": s2})
+    res2 = client.post(
+        "/confirm",
+        json={"confirmation_id": conf_id, "approved": True, "session_id": s2},
+    )
     assert res2.status_code == 200
-    assert "Confirmation failed: Unknown, expired, or already used" in res2.json()["response"]
+    assert (
+        "Confirmation failed: Unknown, expired, or already used"
+        in res2.json()["response"]
+    )
     assert counter["count"] == 0
 
 
@@ -161,12 +176,15 @@ def test_reconstructed_session_restoration(client, mock_groq):
     # Reload session
     agent = main_module.session_manager.get_session(sid)
     assert agent is not None
-    assert any(m["content"] == "Prompt before eviction" for m in agent.conversation_history)
+    assert any(
+        m["content"] == "Prompt before eviction" for m in agent.conversation_history
+    )
 
 
 # ==========================================
 # B. CONCURRENCY TESTS
 # ==========================================
+
 
 def test_concurrent_same_session_serialization(client, mock_groq):
     sid = client.post("/sessions", json={"title": "Serial Lock Test"}).json()["id"]
@@ -191,8 +209,12 @@ def test_concurrent_same_session_serialization(client, mock_groq):
     mock_groq.chat.completions.create.side_effect = custom_create
 
     async def run_concurrent_turns():
-        t1 = asyncio.create_task(main_module.session_manager.process_intent(sid, "Turn 1"))
-        t2 = asyncio.create_task(main_module.session_manager.process_intent(sid, "Turn 2"))
+        t1 = asyncio.create_task(
+            main_module.session_manager.process_intent(sid, "Turn 1")
+        )
+        t2 = asyncio.create_task(
+            main_module.session_manager.process_intent(sid, "Turn 2")
+        )
         await asyncio.gather(t1, t2)
 
     asyncio.run(run_concurrent_turns())
@@ -201,7 +223,9 @@ def test_concurrent_same_session_serialization(client, mock_groq):
 
 
 def test_concurrent_multi_session_concurrency(client, mock_groq):
-    sids = [client.post("/sessions", json={"title": f"S{i}"}).json()["id"] for i in range(5)]
+    sids = [
+        client.post("/sessions", json={"title": f"S{i}"}).json()["id"] for i in range(5)
+    ]
     finished_count = {"count": 0}
 
     async def custom_create(**kwargs):
@@ -221,7 +245,9 @@ def test_concurrent_multi_session_concurrency(client, mock_groq):
 
     async def run_parallel_sessions():
         tasks = [
-            asyncio.create_task(main_module.session_manager.process_intent(sid, f"Prompt {sid}"))
+            asyncio.create_task(
+                main_module.session_manager.process_intent(sid, f"Prompt {sid}")
+            )
             for sid in sids
         ]
         await asyncio.gather(*tasks)
@@ -246,6 +272,7 @@ def test_session_removal_purges_locks_and_agents(client):
 # C. REST API TESTS
 # ==========================================
 
+
 def test_sessions_rest_crud_complete(client):
     # Create
     created = client.post("/sessions", json={"title": "CRUD Session"}).json()
@@ -261,7 +288,9 @@ def test_sessions_rest_crud_complete(client):
     assert get_res["title"] == "CRUD Session"
 
     # Patch
-    patch_res = client.patch(f"/sessions/{sid}", json={"title": "CRUD Session Renamed"}).json()
+    patch_res = client.patch(
+        f"/sessions/{sid}", json={"title": "CRUD Session Renamed"}
+    ).json()
     assert patch_res["title"] == "CRUD Session Renamed"
 
     # Delete
@@ -274,13 +303,20 @@ def test_sessions_rest_crud_complete(client):
 
 def test_sessions_api_http_statuses(client):
     # Duplicate creation -> 400
-    s1 = client.post("/sessions", json={"title": "Dup Test", "session_id": "dup_sid_123"}).json()
-    dup_res = client.post("/sessions", json={"title": "Dup Test 2", "session_id": "dup_sid_123"})
+    client.post(
+        "/sessions", json={"title": "Dup Test", "session_id": "dup_sid_123"}
+    ).json()
+    dup_res = client.post(
+        "/sessions", json={"title": "Dup Test 2", "session_id": "dup_sid_123"}
+    )
     assert dup_res.status_code == 400
 
     # Non-existent session -> 404
     assert client.get("/sessions/non_existent_999").status_code == 404
-    assert client.patch("/sessions/non_existent_999", json={"title": "New"}).status_code == 404
+    assert (
+        client.patch("/sessions/non_existent_999", json={"title": "New"}).status_code
+        == 404
+    )
     assert client.delete("/sessions/non_existent_999").status_code == 404
 
 
@@ -288,19 +324,46 @@ def test_sessions_api_http_statuses(client):
 # D. ROUTING TESTS
 # ==========================================
 
+
 def test_routing_exclusive_to_session_manager(client, mock_groq):
     sid = client.post("/sessions", json={"title": "Route Exclusive"}).json()["id"]
 
-    with patch.object(main_module.session_manager, "process_intent", wraps=main_module.session_manager.process_intent) as spy:
+    with patch.object(
+        main_module.session_manager,
+        "process_intent",
+        wraps=main_module.session_manager.process_intent,
+    ) as spy:
         client.post("/chat", json={"message": "Chat msg", "session_id": sid})
         spy.assert_called_once_with(sid, "Chat msg")
 
 
 def test_routing_explicit_unknown_session_returns_404(client):
-    assert client.post("/chat", json={"message": "Hi", "session_id": "unknown_sid"}).status_code == 404
-    assert client.post("/voice", json={"message": "Hi", "session_id": "unknown_sid"}).status_code == 404
-    assert client.post("/confirm", json={"confirmation_id": "c1", "approved": True, "session_id": "unknown_sid"}).status_code == 404
-    assert client.post("/api/clear", json={"session_id": "unknown_sid"}).status_code == 404
+    assert (
+        client.post(
+            "/chat", json={"message": "Hi", "session_id": "unknown_sid"}
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            "/voice", json={"message": "Hi", "session_id": "unknown_sid"}
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            "/confirm",
+            json={
+                "confirmation_id": "c1",
+                "approved": True,
+                "session_id": "unknown_sid",
+            },
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post("/api/clear", json={"session_id": "unknown_sid"}).status_code == 404
+    )
 
 
 def test_routing_unspecified_session_defaults_to_default(client, mock_groq):
@@ -311,7 +374,10 @@ def test_routing_unspecified_session_defaults_to_default(client, mock_groq):
 
     default_agent = main_module.session_manager.get_session("default")
     assert default_agent is not None
-    assert any(m["content"] == "No session_id provided" for m in default_agent.conversation_history)
+    assert any(
+        m["content"] == "No session_id provided"
+        for m in default_agent.conversation_history
+    )
 
 
 def test_no_direct_agentcore_or_sessionstore_in_main():
@@ -325,6 +391,7 @@ def test_no_direct_agentcore_or_sessionstore_in_main():
 # ==========================================
 # E. PERSISTENCE TESTS
 # ==========================================
+
 
 def test_conversation_survives_agentcore_reconstruction(client, mock_groq):
     sid = client.post("/sessions", json={"title": "Survive Test"}).json()["id"]
@@ -341,7 +408,9 @@ def test_conversation_survives_agentcore_reconstruction(client, mock_groq):
     assert res.status_code == 200
 
     agent = main_module.session_manager.get_session(sid)
-    history_prompts = [m["content"] for m in agent.conversation_history if m["role"] == "user"]
+    history_prompts = [
+        m["content"] for m in agent.conversation_history if m["role"] == "user"
+    ]
     assert history_prompts == ["Turn 1 prompt", "Turn 2 prompt"]
 
 
@@ -352,7 +421,9 @@ def test_context_trimming_preserves_db_history(client, mock_groq):
 
     for i in range(8):
         set_mock_response(mock_groq, f"Resp {i} " + ("word " * 40))
-        client.post("/chat", json={"message": f"Prompt {i} {long_text}", "session_id": sid})
+        client.post(
+            "/chat", json={"message": f"Prompt {i} {long_text}", "session_id": sid}
+        )
 
     agent = main_module.session_manager.get_session(sid)
 
@@ -368,6 +439,7 @@ def test_context_trimming_preserves_db_history(client, mock_groq):
 # ==========================================
 # F. CONFIRMATION SAFETY TESTS
 # ==========================================
+
 
 def test_confirmation_exact_once_execution(client, mock_groq):
     sid = client.post("/sessions", json={"title": "Exact Once Final"}).json()["id"]
@@ -392,19 +464,30 @@ def test_confirmation_exact_once_execution(client, mock_groq):
 
     mock_groq.chat.completions.create.side_effect = AsyncMock(return_value=tool_comp)
 
-    res = client.post("/chat", json={"message": "Run audit tool", "session_id": sid}).json()
+    res = client.post(
+        "/chat", json={"message": "Run audit tool", "session_id": sid}
+    ).json()
     conf_id = res["action_required"]["confirmation_id"]
 
     # Execution 1
-    c1 = client.post("/confirm", json={"confirmation_id": conf_id, "approved": True, "session_id": sid})
+    c1 = client.post(
+        "/confirm",
+        json={"confirmation_id": conf_id, "approved": True, "session_id": sid},
+    )
     assert c1.status_code == 200
     assert counter["count"] == 1
 
     # Replay -> Rejected
-    c2 = client.post("/confirm", json={"confirmation_id": conf_id, "approved": True, "session_id": sid})
+    c2 = client.post(
+        "/confirm",
+        json={"confirmation_id": conf_id, "approved": True, "session_id": sid},
+    )
     assert c2.status_code == 200
     assert counter["count"] == 1
-    assert "Confirmation failed: Unknown, expired, or already used" in c2.json()["response"]
+    assert (
+        "Confirmation failed: Unknown, expired, or already used"
+        in c2.json()["response"]
+    )
 
 
 def test_clear_context_invalidates_session_confirmations(client, mock_groq):
@@ -430,22 +513,30 @@ def test_clear_context_invalidates_session_confirmations(client, mock_groq):
 
     mock_groq.chat.completions.create.side_effect = AsyncMock(return_value=tool_comp)
 
-    res = client.post("/chat", json={"message": "Run audit tool", "session_id": sid}).json()
+    res = client.post(
+        "/chat", json={"message": "Run audit tool", "session_id": sid}
+    ).json()
     conf_id = res["action_required"]["confirmation_id"]
 
     # Clear context for sid
     client.post("/api/clear", json={"session_id": sid})
 
     # Confirmation resolution after clear context must be rejected
-    c = client.post("/confirm", json={"confirmation_id": conf_id, "approved": True, "session_id": sid})
+    c = client.post(
+        "/confirm",
+        json={"confirmation_id": conf_id, "approved": True, "session_id": sid},
+    )
     assert c.status_code == 200
-    assert "Confirmation failed: Unknown, expired, or already used" in c.json()["response"]
+    assert (
+        "Confirmation failed: Unknown, expired, or already used" in c.json()["response"]
+    )
     assert counter["count"] == 0
 
 
 # ==========================================
 # G. PHASE 4.5 REGRESSION TESTS
 # ==========================================
+
 
 def test_phase45_display_response_formatting(client, mock_groq):
     sid = client.post("/sessions", json={"title": "Formatting Test"}).json()["id"]

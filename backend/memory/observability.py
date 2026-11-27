@@ -1,15 +1,22 @@
 import logging
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Union
+from typing import Any
 
-from backend.memory.boundaries import contains_system_override_attempt, is_sensitive_content
-from backend.storage.memory_audit_store import AuditEvent, MemoryAuditStore, MemoryEventType
+from backend.memory.boundaries import (
+    contains_system_override_attempt,
+    is_sensitive_content,
+)
+from backend.storage.memory_audit_store import (
+    AuditEvent,
+    MemoryAuditStore,
+    MemoryEventType,
+)
 
 logger = logging.getLogger(__name__)
 
 
-def sanitize_audit_text(text: Optional[str]) -> Optional[str]:
+def sanitize_audit_text(text: str | None) -> str | None:
     """
     Sanitizes audit text fields to prevent sensitive secrets or raw values from reaching logs/DB.
     Returns None if text is empty, '[REDACTED_SENSITIVE_CONTENT]' if sensitive/injection content exists,
@@ -34,7 +41,7 @@ class MemoryObservabilityService:
 
     def __init__(
         self,
-        audit_store: Optional[MemoryAuditStore] = None,
+        audit_store: MemoryAuditStore | None = None,
         db_path: str = ":memory:",
     ):
         if audit_store:
@@ -45,15 +52,15 @@ class MemoryObservabilityService:
     def record_event(
         self,
         event_type: MemoryEventType,
-        memory_id: Optional[str] = None,
-        category: Optional[str] = None,
-        key: Optional[str] = None,
-        source: Optional[str] = None,
-        confidence: Optional[float] = None,
-        result: Optional[str] = None,
-        reason: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
-    ) -> Optional[AuditEvent]:
+        memory_id: str | None = None,
+        category: str | None = None,
+        key: str | None = None,
+        source: str | None = None,
+        confidence: float | None = None,
+        result: str | None = None,
+        reason: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> AuditEvent | None:
         """
         Constructs, sanitizes, and records an AuditEvent transactionally.
         Fail-safe invariant: Swallows storage failures to ensure memory operations never break.
@@ -68,9 +75,18 @@ class MemoryObservabilityService:
             if metadata and isinstance(metadata, dict):
                 safe_metadata = {}
                 for k, v in metadata.items():
-                    if k.lower() in ("value", "raw_value", "prompt", "response", "secret", "password"):
+                    if k.lower() in (
+                        "value",
+                        "raw_value",
+                        "prompt",
+                        "response",
+                        "secret",
+                        "password",
+                    ):
                         safe_metadata[k] = "[REDACTED]"
-                    elif isinstance(v, str) and (is_sensitive_content(v) or contains_system_override_attempt(v)):
+                    elif isinstance(v, str) and (
+                        is_sensitive_content(v) or contains_system_override_attempt(v)
+                    ):
                         safe_metadata[k] = "[REDACTED_SENSITIVE_CONTENT]"
                     else:
                         safe_metadata[k] = v
@@ -94,21 +110,23 @@ class MemoryObservabilityService:
             logger.warning(f"Fail-safe observability exception: {e}")
             return None
 
-    def get_recent_events(self, limit: int = 50) -> List[AuditEvent]:
+    def get_recent_events(self, limit: int = 50) -> list[AuditEvent]:
         """Retrieves recent audit events sorted by timestamp DESC. Read-only."""
         return self.store.get_recent_events(limit=limit)
 
-    def get_events_for_memory(self, memory_id: str, limit: int = 50) -> List[AuditEvent]:
+    def get_events_for_memory(
+        self, memory_id: str, limit: int = 50
+    ) -> list[AuditEvent]:
         """Retrieves audit events for a specific memory_id. Read-only."""
         return self.store.get_events_for_memory(memory_id=memory_id, limit=limit)
 
     def get_events_by_type(
-        self, event_type: Union[MemoryEventType, str], limit: int = 50
-    ) -> List[AuditEvent]:
+        self, event_type: MemoryEventType | str, limit: int = 50
+    ) -> list[AuditEvent]:
         """Retrieves audit events matching event_type. Read-only."""
         return self.store.get_events_by_type(event_type=event_type, limit=limit)
 
-    def count_events(self, event_type: Optional[Union[MemoryEventType, str]] = None) -> int:
+    def count_events(self, event_type: MemoryEventType | str | None = None) -> int:
         """Counts stored audit events. Read-only."""
         return self.store.count_events(event_type=event_type)
 

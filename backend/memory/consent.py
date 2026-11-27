@@ -1,18 +1,17 @@
 import json
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from backend.memory.boundaries import (
     contains_system_override_attempt,
     is_sensitive_content,
-    validate_metadata_json,
 )
 from backend.memory.extraction import MemoryCandidate
-from backend.memory.models import MemoryCategory, MemoryRecord, MemoryValidationError
-from backend.memory.policy import MemoryPolicyOutcome, MemoryProvenance
+from backend.memory.models import MemoryRecord, MemoryValidationError
+from backend.memory.policy import MemoryPolicyOutcome
 from backend.memory.service import MemoryService
 
 
@@ -20,11 +19,14 @@ class ConsentState(str, Enum):
     """
     Explicit lifecycle states for candidate memory approval requests.
     """
-    PENDING = "pending"          # Awaiting explicit user approval
-    APPROVED = "approved"        # Explicitly approved by user action
-    AUTO_APPROVED = "auto_approved" # Auto-approved via policy rules for ALLOW_CANDIDATE
-    REJECTED = "rejected"        # Explicitly rejected by user or policy
-    EXPIRED = "expired"          # Approval request timed out or expired
+
+    PENDING = "pending"  # Awaiting explicit user approval
+    APPROVED = "approved"  # Explicitly approved by user action
+    AUTO_APPROVED = (
+        "auto_approved"  # Auto-approved via policy rules for ALLOW_CANDIDATE
+    )
+    REJECTED = "rejected"  # Explicitly rejected by user or policy
+    EXPIRED = "expired"  # Approval request timed out or expired
 
 
 @dataclass
@@ -32,16 +34,17 @@ class ConsentRecord:
     """
     Managed consent record representing an approval request for a MemoryCandidate.
     """
+
     candidate_id: str
     candidate: MemoryCandidate
     state: ConsentState
     created_at: float
     updated_at: float
-    expires_at: Optional[float] = None
-    persisted_memory_id: Optional[str] = None
-    rejection_reason: Optional[str] = None
+    expires_at: float | None = None
+    persisted_memory_id: str | None = None
+    rejection_reason: str | None = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Serializes consent record to dictionary format."""
         return {
             "candidate_id": self.candidate_id,
@@ -63,14 +66,14 @@ class MemoryConsentManager:
 
     def __init__(
         self,
-        memory_service: Optional[MemoryService] = None,
+        memory_service: MemoryService | None = None,
         ttl_seconds: float = 86400.0,
         auto_approve_candidates: bool = True,
     ):
         self.memory_service = memory_service or MemoryService(db_path=":memory:")
         self.ttl_seconds = ttl_seconds
         self.auto_approve_candidates = auto_approve_candidates
-        self._records: Dict[str, ConsentRecord] = {}
+        self._records: dict[str, ConsentRecord] = {}
 
     def process_candidate(self, candidate: MemoryCandidate) -> ConsentRecord:
         """
@@ -82,7 +85,9 @@ class MemoryConsentManager:
         expires_at = now + self.ttl_seconds
 
         # 1. Phase 6 Security Boundary Scan
-        if is_sensitive_content(candidate.value) or contains_system_override_attempt(candidate.value):
+        if is_sensitive_content(candidate.value) or contains_system_override_attempt(
+            candidate.value
+        ):
             rec = ConsentRecord(
                 candidate_id=candidate_id,
                 candidate=candidate,
@@ -95,7 +100,10 @@ class MemoryConsentManager:
             self._records[candidate_id] = rec
             return rec
 
-        if candidate.evidence and (is_sensitive_content(candidate.evidence) or contains_system_override_attempt(candidate.evidence)):
+        if candidate.evidence and (
+            is_sensitive_content(candidate.evidence)
+            or contains_system_override_attempt(candidate.evidence)
+        ):
             rec = ConsentRecord(
                 candidate_id=candidate_id,
                 candidate=candidate,
@@ -188,7 +196,7 @@ class MemoryConsentManager:
         self._records[candidate_id] = rec
         return rec
 
-    def approve(self, candidate_id: str) -> Optional[MemoryRecord]:
+    def approve(self, candidate_id: str) -> MemoryRecord | None:
         """
         Explicit user action approving a candidate.
         Delegates persistence exclusively to MemoryService.
@@ -199,7 +207,10 @@ class MemoryConsentManager:
             return None
 
         # Idempotency check: if already approved and persisted, return existing memory record
-        if rec.state in (ConsentState.APPROVED, ConsentState.AUTO_APPROVED) and rec.persisted_memory_id:
+        if (
+            rec.state in (ConsentState.APPROVED, ConsentState.AUTO_APPROVED)
+            and rec.persisted_memory_id
+        ):
             return self.memory_service.get_memory(rec.persisted_memory_id)
 
         # Rejected or expired candidates cannot be persisted
@@ -213,7 +224,9 @@ class MemoryConsentManager:
             return None
 
         # Re-verify Phase 6 security boundary
-        if is_sensitive_content(rec.candidate.value) or contains_system_override_attempt(rec.candidate.value):
+        if is_sensitive_content(
+            rec.candidate.value
+        ) or contains_system_override_attempt(rec.candidate.value):
             rec.state = ConsentState.REJECTED
             rec.updated_at = now
             rec.rejection_reason = "Security Violation on Approval"
@@ -229,7 +242,7 @@ class MemoryConsentManager:
 
         return None
 
-    def reject(self, candidate_id: str, reason: Optional[str] = None) -> bool:
+    def reject(self, candidate_id: str, reason: str | None = None) -> bool:
         """
         Explicit user action rejecting a candidate.
         If candidate was previously persisted, soft-deactivates memory via MemoryService.
@@ -239,7 +252,10 @@ class MemoryConsentManager:
             return False
 
         now = time.time()
-        if rec.state in (ConsentState.APPROVED, ConsentState.AUTO_APPROVED) and rec.persisted_memory_id:
+        if (
+            rec.state in (ConsentState.APPROVED, ConsentState.AUTO_APPROVED)
+            and rec.persisted_memory_id
+        ):
             self.memory_service.forget_memory(rec.persisted_memory_id)
 
         rec.state = ConsentState.REJECTED
@@ -247,12 +263,12 @@ class MemoryConsentManager:
         rec.rejection_reason = reason or "Explicit user rejection."
         return True
 
-    def get_pending_requests(self) -> List[ConsentRecord]:
+    def get_pending_requests(self) -> list[ConsentRecord]:
         """
         Returns active pending consent requests that have not expired.
         """
         now = time.time()
-        results: List[ConsentRecord] = []
+        results: list[ConsentRecord] = []
         for rec in self._records.values():
             if rec.state == ConsentState.PENDING:
                 if rec.expires_at and now > rec.expires_at:
@@ -262,11 +278,11 @@ class MemoryConsentManager:
                     results.append(rec)
         return results
 
-    def get_consent_record(self, candidate_id: str) -> Optional[ConsentRecord]:
+    def get_consent_record(self, candidate_id: str) -> ConsentRecord | None:
         """Retrieves a managed ConsentRecord by candidate_id."""
         return self._records.get(candidate_id)
 
-    def _persist_to_service(self, candidate: MemoryCandidate) -> Optional[MemoryRecord]:
+    def _persist_to_service(self, candidate: MemoryCandidate) -> MemoryRecord | None:
         """
         Internal helper delegating persistence to MemoryService.supersede_memory.
         """

@@ -2,21 +2,17 @@ import os
 import tempfile
 import time
 from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 
 from backend.agent.core import AgentCore
 from backend.memory import (
     MemoryCategory,
     MemoryContextBuilder,
-    MemoryRecord,
     MemoryRetriever,
     MemoryService,
-    MemorySource,
-    MemoryStore,
     MemoryValidationError,
-    format_memory_context_untrusted,
 )
-from backend.storage.session_store import SessionStore
 
 
 @pytest.fixture
@@ -89,7 +85,9 @@ def test_gate_2_pipeline_separation_and_boundary(temp_db_path):
     """Subphase 6.9.1: Confirms clear layer separation across MemoryStore -> Service -> Retriever -> Builder -> AgentCore."""
     svc = MemoryService(db_path=temp_db_path)
     # Service owns validation and lifecycle
-    rec = svc.create_memory(category=MemoryCategory.USER_PREFERENCE, key="theme", value="Dark Mode")
+    svc.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="theme", value="Dark Mode"
+    )
 
     # Retriever is read-only
     retriever = MemoryRetriever(memory_service=svc)
@@ -123,7 +121,9 @@ async def test_gate_3_failure_injection_read_and_write():
 
     # Read failure fails safe without breaking AgentCore
     failing_retriever = MagicMock()
-    failing_retriever.retrieve.side_effect = Exception("Disk IO Error /private/var/db.sqlite")
+    failing_retriever.retrieve.side_effect = Exception(
+        "Disk IO Error /private/var/db.sqlite"
+    )
 
     agent = AgentCore(memory_retriever=failing_retriever, enable_memory=True)
     agent.client = MagicMock()
@@ -132,10 +132,12 @@ async def test_gate_3_failure_injection_read_and_write():
     mock_message = MagicMock(content="Clean response.", tool_calls=None)
     mock_choice.message = mock_message
     mock_completion.choices = [mock_choice]
-    mock_completion.usage = MagicMock(prompt_tokens=10, completion_tokens=10, total_tokens=20)
+    mock_completion.usage = MagicMock(
+        prompt_tokens=10, completion_tokens=10, total_tokens=20
+    )
     agent.client.chat.completions.create = AsyncMock(return_value=mock_completion)
 
-    display, spoken, meta = await agent.process_intent("Test input")
+    display, _spoken, _meta = await agent.process_intent("Test input")
     assert display is not None
     assert "/private/var/db.sqlite" not in display
     assert "Disk IO Error" not in display

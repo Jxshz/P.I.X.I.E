@@ -1,11 +1,10 @@
 import json
-import sqlite3
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 from backend.agent.core import AgentCore
 from backend.agent.session_manager import SessionManager
-from backend.storage.session_store import SessionStore
 from backend.tools.base import BaseTool, PermissionLevel
 
 
@@ -48,7 +47,9 @@ def mock_groq():
             return mock_comp
 
         async def async_create(**kwargs):
-            resp_text = getattr(client_instance, "_custom_response", "Manager mock response.")
+            resp_text = getattr(
+                client_instance, "_custom_response", "Manager mock response."
+            )
             return make_completion(resp_text)
 
         client_instance.chat.completions.create = AsyncMock(side_effect=async_create)
@@ -95,7 +96,7 @@ def test_session_store_persistence(tmp_path):
     db_file = str(tmp_path / "mgr_persist.db")
     mgr = SessionManager(db_path=db_file)
 
-    agent = mgr.create_session(session_id="sess-persist-check")
+    mgr.create_session(session_id="sess-persist-check")
     assert mgr.session_store.get_session("sess-persist-check") is not None
     mgr.close()
 
@@ -104,7 +105,7 @@ def test_get_existing_session(tmp_path):
     db_file = str(tmp_path / "mgr_get.db")
     mgr = SessionManager(db_path=db_file)
 
-    created_agent = mgr.create_session(session_id="sess-get-check")
+    mgr.create_session(session_id="sess-get-check")
     retrieved_agent = mgr.get_session("sess-get-check")
 
     assert retrieved_agent is not None
@@ -188,7 +189,7 @@ def test_remove_session(tmp_path):
     db_file = str(tmp_path / "mgr_remove.db")
     mgr = SessionManager(db_path=db_file)
 
-    agent = mgr.create_session(session_id="sess-to-delete")
+    mgr.create_session(session_id="sess-to-delete")
     assert mgr.get_session("sess-to-delete") is not None
 
     res = mgr.remove_session("sess-to-delete")

@@ -1,11 +1,11 @@
-import json
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 from fastapi.testclient import TestClient
 
 import backend.main as main_module
-from backend.main import app
 from backend.agent.session_manager import SessionManager
+from backend.main import app
 from backend.storage.session_store import SessionStore
 
 
@@ -40,7 +40,9 @@ def mock_groq():
             return mock_comp
 
         async def async_create(**kwargs):
-            resp_text = getattr(client_instance, "_custom_response", "Mocked response for 5.3.1 test.")
+            resp_text = getattr(
+                client_instance, "_custom_response", "Mocked response for 5.3.1 test."
+            )
             return make_completion(resp_text)
 
         client_instance.chat.completions.create = AsyncMock(side_effect=async_create)
@@ -71,8 +73,8 @@ def test_fetch_sessions_and_create_session(client):
 
 # 2. Test existing session selection
 def test_existing_session_selection(client):
-    s1 = client.post("/sessions", json={"title": "Session 1"}).json()
-    s2 = client.post("/sessions", json={"title": "Session 2"}).json()
+    client.post("/sessions", json={"title": "Session 1"}).json()
+    client.post("/sessions", json={"title": "Session 2"}).json()
 
     sessions = client.get("/sessions").json()
     # First returned session can be selected as active currentSessionId
@@ -124,7 +126,9 @@ def test_confirmation_request_includes_session_id(client, mock_groq):
     sid = s["id"]
 
     # Trying to resolve non-existent confirmation returns safe error under sid
-    res = client.post("/confirm", json={"confirmation_id": "c1", "approved": True, "session_id": sid})
+    res = client.post(
+        "/confirm", json={"confirmation_id": "c1", "approved": True, "session_id": sid}
+    )
     assert res.status_code == 200
     assert "Confirmation failed" in res.json()["response"]
 
@@ -171,7 +175,9 @@ def test_delete_session_helper(client):
 
 # 11. Test invalid session handling
 def test_invalid_session_handling(client):
-    res = client.post("/chat", json={"message": "Test", "session_id": "invalid_sid_999"})
+    res = client.post(
+        "/chat", json={"message": "Test", "session_id": "invalid_sid_999"}
+    )
     assert res.status_code == 404
     assert res.json()["detail"] == "Session not found"
 
@@ -193,7 +199,9 @@ def test_existing_phase45_behavior_intact(client, mock_groq):
     sid = s["id"]
 
     mock_groq._custom_response = "# Heading\n**bold**"
-    res = client.post("/chat", json={"message": "Format test", "session_id": sid}).json()
+    res = client.post(
+        "/chat", json={"message": "Format test", "session_id": sid}
+    ).json()
 
     assert "# Heading" not in res["response"]
     assert "**bold**" not in res["response"]

@@ -1,12 +1,12 @@
 import asyncio
-import json
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 from fastapi.testclient import TestClient
 
 import backend.main as main_module
-from backend.main import app
 from backend.agent.session_manager import SessionManager
+from backend.main import app
 from backend.storage.session_store import SessionStore
 from backend.tools.base import BaseTool, PermissionLevel
 
@@ -53,6 +53,7 @@ def client(tmp_path):
 def mock_groq():
     with patch("backend.agent.core.AsyncGroq") as mock_groq_cls:
         client_instance = MagicMock()
+        client_instance._custom_response = "Mocked completion response."
         mock_groq_cls.return_value = client_instance
 
         def make_completion(content_text="Mocked completion response."):
@@ -67,7 +68,9 @@ def mock_groq():
             return mock_comp
 
         async def async_create(**kwargs):
-            resp_text = getattr(client_instance, "_custom_response", "Mocked completion response.")
+            resp_text = getattr(
+                client_instance, "_custom_response", "Mocked completion response."
+            )
             return make_completion(resp_text)
 
         client_instance.chat.completions.create = AsyncMock(side_effect=async_create)
@@ -83,7 +86,9 @@ def test_chat_routes_to_requested_session(client, mock_groq):
     sid = s_res["id"]
 
     set_mock_response(mock_groq, "Response in Session 1")
-    chat_res = client.post("/chat", json={"message": "Hello Session 1", "session_id": sid})
+    chat_res = client.post(
+        "/chat", json={"message": "Hello Session 1", "session_id": sid}
+    )
     assert chat_res.status_code == 200
     data = chat_res.json()
     assert data["response"] == "Response in Session 1"
@@ -102,12 +107,18 @@ def test_session_a_and_b_have_isolated_histories(client, mock_groq):
     agent_a = main_module.session_manager.get_session(sid_a)
     agent_b = main_module.session_manager.get_session(sid_b)
 
-    assert [m["content"] for m in agent_a.conversation_history if m["role"] == "user"] == ["Prompt A"]
-    assert [m["content"] for m in agent_b.conversation_history if m["role"] == "user"] == ["Prompt B"]
+    assert [
+        m["content"] for m in agent_a.conversation_history if m["role"] == "user"
+    ] == ["Prompt A"]
+    assert [
+        m["content"] for m in agent_b.conversation_history if m["role"] == "user"
+    ] == ["Prompt B"]
 
 
 def test_unknown_session_returns_404(client):
-    response = client.post("/chat", json={"message": "Hello", "session_id": "non_existent_sid_999"})
+    response = client.post(
+        "/chat", json={"message": "Hello", "session_id": "non_existent_sid_999"}
+    )
     assert response.status_code == 404
     assert response.json()["detail"] == "Session not found"
 
@@ -127,13 +138,19 @@ def test_existing_session_reuses_same_agentcore(client, mock_groq):
 def test_chat_uses_session_manager(client, mock_groq):
     sid = client.post("/sessions", json={"title": "SM Call Test"}).json()["id"]
 
-    with patch.object(main_module.session_manager, "process_intent", wraps=main_module.session_manager.process_intent) as spy:
+    with patch.object(
+        main_module.session_manager,
+        "process_intent",
+        wraps=main_module.session_manager.process_intent,
+    ) as spy:
         client.post("/chat", json={"message": "Testing SM route", "session_id": sid})
         spy.assert_called_once_with(sid, "Testing SM route")
 
 
 def test_concurrent_same_session_requests_are_serialized(client, mock_groq):
-    sid = client.post("/sessions", json={"title": "Concurrent Serial Test"}).json()["id"]
+    sid = client.post("/sessions", json={"title": "Concurrent Serial Test"}).json()[
+        "id"
+    ]
 
     execution_order = []
 
@@ -157,8 +174,12 @@ def test_concurrent_same_session_requests_are_serialized(client, mock_groq):
 
     # Process turns under session lock via SessionManager
     async def run_turns():
-        t1 = asyncio.create_task(main_module.session_manager.process_intent(sid, "Input 1"))
-        t2 = asyncio.create_task(main_module.session_manager.process_intent(sid, "Input 2"))
+        t1 = asyncio.create_task(
+            main_module.session_manager.process_intent(sid, "Input 1")
+        )
+        t2 = asyncio.create_task(
+            main_module.session_manager.process_intent(sid, "Input 2")
+        )
         await asyncio.gather(t1, t2)
 
     asyncio.run(run_turns())
@@ -202,10 +223,14 @@ def test_concurrent_different_sessions_run_concurrently(client, mock_groq):
     mock_groq.chat.completions.create.side_effect = custom_create
 
     async def run_concurrency():
-        task_a = asyncio.create_task(main_module.session_manager.process_intent(sid_a, "Task A"))
+        task_a = asyncio.create_task(
+            main_module.session_manager.process_intent(sid_a, "Task A")
+        )
         await a_started.wait()
 
-        task_b = asyncio.create_task(main_module.session_manager.process_intent(sid_b, "Task B"))
+        task_b = asyncio.create_task(
+            main_module.session_manager.process_intent(sid_b, "Task B")
+        )
         await b_finished.wait()
         assert task_b.done()
         assert not task_a.done()
@@ -243,7 +268,10 @@ def test_confirmation_routes_to_correct_session(client, mock_groq):
     assert res1["action_required"] is not None
     conf_id = res1["action_required"]["confirmation_id"]
 
-    res2 = client.post("/confirm", json={"confirmation_id": conf_id, "approved": True, "session_id": sid})
+    res2 = client.post(
+        "/confirm",
+        json={"confirmation_id": conf_id, "approved": True, "session_id": sid},
+    )
     assert res2.status_code == 200
     assert counter["count"] == 1
 
@@ -275,13 +303,21 @@ def test_cross_session_confirmation_rejected(client, mock_groq):
 
     mock_groq.chat.completions.create.side_effect = AsyncMock(return_value=tool_comp)
 
-    res1 = client.post("/chat", json={"message": "Run tool in A", "session_id": sid_a}).json()
+    res1 = client.post(
+        "/chat", json={"message": "Run tool in A", "session_id": sid_a}
+    ).json()
     conf_id = res1["action_required"]["confirmation_id"]
 
     # Attempting to resolve A's confirmation in Session B must be rejected
-    res2 = client.post("/confirm", json={"confirmation_id": conf_id, "approved": True, "session_id": sid_b})
+    res2 = client.post(
+        "/confirm",
+        json={"confirmation_id": conf_id, "approved": True, "session_id": sid_b},
+    )
     assert res2.status_code == 200
-    assert "Confirmation failed: Unknown, expired, or already used" in res2.json()["response"]
+    assert (
+        "Confirmation failed: Unknown, expired, or already used"
+        in res2.json()["response"]
+    )
     assert counter["count"] == 0
 
 
@@ -312,13 +348,22 @@ def test_confirmation_exact_once_preserved(client, mock_groq):
     conf_id = res1["action_required"]["confirmation_id"]
 
     # First call -> Approved
-    c1 = client.post("/confirm", json={"confirmation_id": conf_id, "approved": True, "session_id": sid})
+    client.post(
+        "/confirm",
+        json={"confirmation_id": conf_id, "approved": True, "session_id": sid},
+    )
     assert counter["count"] == 1
 
     # Second call -> Replay rejected
-    c2 = client.post("/confirm", json={"confirmation_id": conf_id, "approved": True, "session_id": sid})
+    c2 = client.post(
+        "/confirm",
+        json={"confirmation_id": conf_id, "approved": True, "session_id": sid},
+    )
     assert counter["count"] == 1
-    assert "Confirmation failed: Unknown, expired, or already used" in c2.json()["response"]
+    assert (
+        "Confirmation failed: Unknown, expired, or already used"
+        in c2.json()["response"]
+    )
 
 
 def test_persistent_history_available_after_routing(client, mock_groq):
@@ -332,7 +377,9 @@ def test_persistent_history_available_after_routing(client, mock_groq):
 
     # Subsequent chat call re-loads persisted history
     set_mock_response(mock_groq, "Follow-up response")
-    res = client.post("/chat", json={"message": "Follow-up question", "session_id": sid})
+    res = client.post(
+        "/chat", json={"message": "Follow-up question", "session_id": sid}
+    )
     assert res.status_code == 200
 
     agent = main_module.session_manager.get_session(sid)
@@ -376,3 +423,126 @@ def test_no_direct_agentcore_construction_in_routes():
 
     assert "AgentCore(" not in content
     assert "SessionStore(" not in content
+
+
+def test_shared_governor_and_db_separation_across_sessions(tmp_path, mock_groq):
+    """
+    P0.3 Integration Test:
+    Proves two distinct session IDs share and decrement the exact same RPM/TPM/RPD/TPD
+    budget via SessionManager.governor, GET /status reflects global consumption,
+    usage_logs are written to usage.db (NOT sessions.db), and memories/audit events
+    are isolated in memory.db and memory_audit.db.
+    """
+    import sqlite3
+    from pathlib import Path
+
+    sessions_db = str(tmp_path / "sessions.db")
+    mgr = SessionManager(db_path=sessions_db)
+    try:
+        with patch("backend.main.session_manager", mgr):
+            with TestClient(app) as tc:
+                sid_a = tc.post("/sessions", json={"title": "Session A"}).json()["id"]
+                sid_b = tc.post("/sessions", json={"title": "Session B"}).json()["id"]
+
+                agent_a = mgr.get_session(sid_a)
+                agent_b = mgr.get_session(sid_b)
+                assert agent_a.governor is mgr.governor
+                assert agent_b.governor is mgr.governor
+                assert agent_a.usage_store is mgr.usage_store
+                assert agent_b.usage_store is mgr.usage_store
+
+                # Initial /status before any chat
+                s0 = tc.get("/status").json()
+                assert s0["requests_minute"] == 0
+                assert s0["tokens_minute"] == 0
+
+                # Set tight RPM limit (2) and TPD/TPM budget so both sessions consume the same pool
+                mgr.governor.rpm_limit = 2
+                mgr.governor.rpd_limit = 2
+                mgr.governor.tpm_limit = 10000
+                mgr.governor.tpd_limit = 10000
+
+                # Turn 1 on Session A (mock_groq returns total_tokens=45)
+                set_mock_response(mock_groq, "Response from A")
+                r1 = tc.post(
+                    "/chat", json={"message": "Hello from A", "session_id": sid_a}
+                )
+                assert r1.status_code == 200
+
+                # Turn 2 on Session B (mock_groq returns total_tokens=45)
+                set_mock_response(mock_groq, "Response from B")
+                r2 = tc.post(
+                    "/chat", json={"message": "Hello from B", "session_id": sid_b}
+                )
+                assert r2.status_code == 200
+
+                # Global /status must show both requests and combined tokens (90)
+                s1 = tc.get("/status").json()
+                assert s1["requests_minute"] == 2
+                assert s1["tokens_minute"] == 90
+                assert s1["requests_day"] == 2
+                assert s1["tokens_day"] == 90
+                assert s1["rpm_remaining"] == 0
+                assert s1["rpd_remaining"] == 0
+                assert s1["tpm_remaining"] == 10000 - 90
+                assert s1["tpd_remaining"] == 10000 - 90
+
+                # 3rd request on Session A must be blocked by the shared budget -> 429
+                r3 = tc.post(
+                    "/chat", json={"message": "Third from A", "session_id": sid_a}
+                )
+                assert r3.status_code == 429
+
+                # Trigger a memory command to confirm memory.db & memory_audit.db isolation
+                r_mem = tc.post(
+                    "/chat",
+                    json={
+                        "message": "Remember that my name is Joshva",
+                        "session_id": sid_b,
+                    },
+                )
+                assert r_mem.status_code == 200
+
+        # Verify SQLite file separation on disk
+        usage_db_path = Path(mgr.usage_store.db_path)
+        memory_db_path = Path(mgr.memory_store.db_path)
+        memory_audit_db_path = Path(mgr.memory_audit_store.db_path)
+
+        assert usage_db_path.name == "usage.db"
+        assert memory_db_path.name == "memory.db"
+        assert memory_audit_db_path.name == "memory_audit.db"
+        assert usage_db_path != Path(sessions_db)
+        assert memory_db_path != Path(sessions_db)
+        assert memory_audit_db_path != Path(sessions_db)
+
+        with sqlite3.connect(sessions_db) as sconn:
+            s_tables = {
+                r[0]
+                for r in sconn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            assert "sessions" in s_tables
+            assert "messages" in s_tables
+            assert "usage_logs" not in s_tables
+            assert "memories" not in s_tables
+            assert "memory_audit_events" not in s_tables
+
+        with sqlite3.connect(usage_db_path) as uconn:
+            u_rows = uconn.execute(
+                "SELECT total_tokens, was_rate_limited FROM usage_logs ORDER BY id ASC"
+            ).fetchall()
+            # 2 successes (45 tokens each) + 1 rate limit block (0 tokens, was_rate_limited=1)
+            assert [(r[0], r[1]) for r in u_rows] == [(45, 0), (45, 0), (0, 1)]
+
+        with sqlite3.connect(memory_db_path) as mconn:
+            m_count = mconn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+            assert m_count == 1
+
+        with sqlite3.connect(memory_audit_db_path) as aconn:
+            a_count = aconn.execute(
+                "SELECT COUNT(*) FROM memory_audit_events"
+            ).fetchone()[0]
+            assert a_count >= 1
+    finally:
+        mgr.close()

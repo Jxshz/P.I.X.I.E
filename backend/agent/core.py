@@ -1,39 +1,52 @@
-import os
-import time
 import json
+import os
 import secrets
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Dict, Any, Tuple, Optional
-from groq import AsyncGroq
+from typing import Any
+
 from dotenv import load_dotenv
-from backend.agent.personality import SYSTEM_PROMPT, generate_spoken_response, format_display_response
+from groq import AsyncGroq
+
+from backend.agent.orchestration import ActionOrchestrator
+from backend.agent.personality import (
+    SYSTEM_PROMPT,
+    format_display_response,
+    generate_spoken_response,
+)
 from backend.agent.token_governor import TokenGovernor
+from backend.audit.observer import AuditEventType
 from backend.memory import (
     MemoryCommandExecutor,
     MemoryCommandIntent,
     MemoryCommandParser,
     MemoryContextBuilder,
     MemoryManagementAPI,
+    MemoryObservabilityService,
     MemoryRetriever,
     MemoryService,
     MemoryUXFormatter,
 )
+from backend.storage.memory_audit_store import MemoryAuditStore
 from backend.storage.session_store import SessionStore
 from backend.storage.usage_store import UsageStore
 from backend.tools import SystemDiagnosticsTool, ToolRegistry
 from backend.tools.registry import ConfirmationRequiredException
 
 # Load .env from the project root
-env_path = Path(__file__).parent.parent.parent / '.env'
+env_path = Path(__file__).parent.parent.parent / ".env"
 load_dotenv(dotenv_path=env_path)
+
 
 class RateLimitException(Exception):
     """Raised when the Token Governor blocks a request."""
+
     def __init__(self, message: str):
         self.message = message
         super().__init__(self.message)
+
 
 @dataclass
 class PendingConfirmation:
@@ -43,28 +56,40 @@ class PendingConfirmation:
     arguments_json: str
     created_at: float
     expires_at: float
-    session_id: Optional[str] = None
+    session_id: str | None = None
+
 
 class AgentCore:
     def __init__(
         self,
-        db_path: Optional[str] = None,
-        session_store: Optional[SessionStore] = None,
-        session_id: Optional[str] = None,
-        memory_service: Optional[MemoryService] = None,
-        memory_retriever: Optional[MemoryRetriever] = None,
+        db_path: str | None = None,
+        session_store: SessionStore | None = None,
+        session_id: str | None = None,
+        memory_service: MemoryService | None = None,
+        memory_retriever: MemoryRetriever | None = None,
         enable_memory: bool = True,
-        memory_db_path: Optional[str] = None,
+        memory_db_path: str | None = None,
+        memory_audit_db_path: str | None = None,
+        governor: TokenGovernor | None = None,
+        usage_store: UsageStore | None = None,
     ):
         # AsyncGroq automatically picks up GROQ_API_KEY from env
         self.client = AsyncGroq()
         # Use model from environment, fallback to the confirmed working model
         self.model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 
-        self.governor = TokenGovernor()
-        self.usage_store = UsageStore(db_path=db_path)
+        self.governor = governor if governor is not None else TokenGovernor()
+        self.usage_store = (
+            usage_store if usage_store is not None else UsageStore(db_path=db_path)
+        )
         self.tool_registry = ToolRegistry()
 
+        from backend.agent.capability_router import CapabilityRouter
+
+        self.capability_router = CapabilityRouter()
+
+        # Phase 9.5: Multi-Step Orchestration
+        self.orchestrator = ActionOrchestrator(self.tool_registry)
         # SessionStore integration (Phase 5.1.2)
         self.session_store = session_store
         self.session_id = session_id
@@ -80,7 +105,7 @@ class AgentCore:
                 self.session_id = session["id"]
 
         # Persistent Memory Integration (Phase 6.5 & Phase 8.3)
-        self.memory_retriever: Optional[MemoryRetriever] = None
+        self.memory_retriever: MemoryRetriever | None = None
         if enable_memory:
             if memory_retriever:
                 self.memory_retriever = memory_retriever
@@ -88,35 +113,192 @@ class AgentCore:
                 self.memory_retriever = MemoryRetriever(memory_service=memory_service)
             else:
                 try:
-                    self.memory_retriever = MemoryRetriever(db_path=memory_db_path)
+                    resolved_audit_path = memory_audit_db_path
+                    if resolved_audit_path is None:
+                        if memory_db_path == ":memory:" or db_path == ":memory:":
+                            resolved_audit_path = ":memory:"
+                        else:
+                            resolved_audit_path = str(
+                                Path(__file__).resolve().parent.parent
+                                / "storage"
+                                / "memory_audit.db"
+                            )
+                    obs_service = MemoryObservabilityService(
+                        audit_store=MemoryAuditStore(db_path=resolved_audit_path)
+                    )
+                    mem_svc = MemoryService(
+                        db_path=memory_db_path, observability=obs_service
+                    )
+                    self.memory_retriever = MemoryRetriever(
+                        memory_service=mem_svc, observability=obs_service
+                    )
                 except Exception:
                     self.memory_retriever = None
 
-        self.memory_context_builder = MemoryContextBuilder(retriever=self.memory_retriever)
+        self.memory_context_builder = MemoryContextBuilder(
+            retriever=self.memory_retriever
+        )
 
         # Phase 8.3/8.4 User Commands, UX & Management API Integration
-        self.memory_management_api: Optional[MemoryManagementAPI] = None
-        self.memory_command_parser: Optional[MemoryCommandParser] = None
-        self.memory_command_executor: Optional[MemoryCommandExecutor] = None
+        self.memory_management_api: MemoryManagementAPI | None = None
+        self.memory_command_parser: MemoryCommandParser | None = None
+        self.memory_command_executor: MemoryCommandExecutor | None = None
         self.memory_ux_formatter = MemoryUXFormatter()
         if self.memory_retriever and self.memory_retriever.memory_service:
-            self.memory_management_api = MemoryManagementAPI(memory_service=self.memory_retriever.memory_service)
+            self.memory_management_api = MemoryManagementAPI(
+                memory_service=self.memory_retriever.memory_service
+            )
             self.memory_command_parser = MemoryCommandParser()
-            self.memory_command_executor = MemoryCommandExecutor(management_api=self.memory_management_api)
+            self.memory_command_executor = MemoryCommandExecutor(
+                management_api=self.memory_management_api
+            )
 
         # State for confirmation flow
         self.require_confirmation = True
-        self.pending_confirmations: Dict[str, PendingConfirmation] = {}
+        self.pending_confirmations: dict[str, PendingConfirmation] = {}
         self.confirmation_lock = threading.Lock()
 
         # Register core tools
         self.tool_registry.register(SystemDiagnosticsTool())
 
+        # Register Phase 9.2 filesystem tools
+        from backend.tools.filesystem_read import (
+            GetFileMetadataTool,
+            ListDirectoryTool,
+            ReadFileTool,
+            SearchFilesTool,
+        )
+
+        self.tool_registry.register(ListDirectoryTool())
+        self.tool_registry.register(GetFileMetadataTool())
+        self.tool_registry.register(ReadFileTool())
+        self.tool_registry.register(SearchFilesTool())
+
+        # Register Phase 9.3 filesystem write tools
+        from backend.tools.filesystem_write import (
+            CreateDirectoryTool,
+            DeleteFileTool,
+            MoveFileTool,
+            WriteFileTool,
+        )
+
+        self.tool_registry.register(WriteFileTool())
+        self.tool_registry.register(CreateDirectoryTool())
+        self.tool_registry.register(MoveFileTool())
+        self.tool_registry.register(DeleteFileTool())
+
+        # Register Phase 9.4 Email Intelligence tools
+        from backend.tools.email_intelligence import (
+            ExtractEmailTasksTool,
+            SummarizeEmailThreadTool,
+            SummarizeEmailTool,
+        )
+
+        self.tool_registry.register(SummarizeEmailTool())
+        self.tool_registry.register(SummarizeEmailThreadTool())
+        self.tool_registry.register(ExtractEmailTasksTool())
+
+        # Register Phase 10.4 & 10.8 Calendar & Task Intelligence tools
+        from backend.tools.calendar_intelligence import (
+            CombinedScheduleSummaryTool,
+            DetectScheduleConflictsTool,
+            FindFreeTimeTool,
+            RecommendTaskPrioritiesTool,
+            SummarizeRemindersTool,
+            SummarizeScheduleTool,
+        )
+
+        self.tool_registry.register(SummarizeScheduleTool())
+        self.tool_registry.register(SummarizeRemindersTool())
+        self.tool_registry.register(CombinedScheduleSummaryTool())
+        self.tool_registry.register(DetectScheduleConflictsTool())
+        self.tool_registry.register(FindFreeTimeTool())
+        self.tool_registry.register(RecommendTaskPrioritiesTool())
+
+        # Calendar Planning Tool
+        from backend.tools.calendar_planning import ProposeCalendarActionPlanTool
+
+        self.tool_registry.register(ProposeCalendarActionPlanTool())
+
+        # Register Phase 9.4 Calendar tools
+        from backend.tools.calendar_mac import (
+            CreateEventTool,
+            DeleteEventTool,
+            GetEventTool,
+            ListEventsTool,
+            UpdateEventTool,
+        )
+
+        self.tool_registry.register(ListEventsTool())
+        self.tool_registry.register(GetEventTool())
+        self.tool_registry.register(CreateEventTool())
+        self.tool_registry.register(UpdateEventTool())
+        self.tool_registry.register(DeleteEventTool())
+
+        # Register Phase 9.4, 10.8 & 10.9 Reminders tools
+        from backend.tools.reminders_mac import (
+            CompleteReminderTool,
+            CreateReminderTool,
+            DeleteReminderTool,
+            ListRemindersTool,
+            SetReminderRecurrenceTool,
+            SetTaskPriorityTool,
+            UpdateReminderTool,
+        )
+
+        self.tool_registry.register(ListRemindersTool())
+        self.tool_registry.register(CreateReminderTool())
+        self.tool_registry.register(CompleteReminderTool())
+        self.tool_registry.register(UpdateReminderTool())
+        self.tool_registry.register(DeleteReminderTool())
+        self.tool_registry.register(SetTaskPriorityTool())
+        self.tool_registry.register(SetReminderRecurrenceTool())
+
+        # Register Phase 9.5 Orchestration tool
+        from backend.tools.orchestration_tool import ExecutePlanTool
+
+        self.tool_registry.register(ExecutePlanTool(self.orchestrator))
+
+        # Gmail Tools
+        from backend.tools.gmail_read import (
+            GetEmailThreadTool,
+            GetEmailTool,
+            ReadEmailsTool,
+            SearchEmailsTool,
+        )
+
+        self.tool_registry.register(ReadEmailsTool())
+        self.tool_registry.register(GetEmailTool())
+        self.tool_registry.register(GetEmailThreadTool())
+        self.tool_registry.register(SearchEmailsTool())
+
+        # Gmail Write Tools (Phase 9.5)
+        from backend.tools.gmail_write import (
+            CreateEmailDraftTool,
+            CreateForwardDraftTool,
+            CreateReplyDraftTool,
+        )
+
+        self.tool_registry.register(CreateEmailDraftTool())
+        self.tool_registry.register(CreateReplyDraftTool())
+        self.tool_registry.register(CreateForwardDraftTool())
+
+        # Gmail Send Tools (Phase 9.6)
+        from backend.tools.gmail_send import (
+            SendEmailTool,
+            SendForwardTool,
+            SendReplyTool,
+        )
+
+        self.tool_registry.register(SendEmailTool())
+        self.tool_registry.register(SendReplyTool())
+        self.tool_registry.register(SendForwardTool())
+
         # Load context from SessionStore or initialize default
         self._load_history_from_session_store()
 
     @property
-    def last_memory_retrieval_stats(self) -> Dict[str, Any]:
+    def last_memory_retrieval_stats(self) -> dict[str, Any]:
         """Exposes observability statistics for the most recent memory retrieval."""
         if hasattr(self, "memory_context_builder") and self.memory_context_builder:
             return self.memory_context_builder.last_retrieval_stats
@@ -131,9 +313,7 @@ class AgentCore:
 
     def _load_history_from_session_store(self):
         """Loads persisted messages from session_store for session_id."""
-        self.conversation_history = [
-            {"role": "system", "content": SYSTEM_PROMPT}
-        ]
+        self.conversation_history = [{"role": "system", "content": SYSTEM_PROMPT}]
         if not self.session_store or not self.session_id:
             return
 
@@ -146,7 +326,9 @@ class AgentCore:
                     tool_calls_json = msg.get("tool_calls_json")
 
                     if role == "user":
-                        self.conversation_history.append({"role": "user", "content": content})
+                        self.conversation_history.append(
+                            {"role": "user", "content": content}
+                        )
                     elif role == "assistant":
                         asst_msg = {"role": "assistant"}
                         if content:
@@ -176,11 +358,11 @@ class AgentCore:
                     continue
         except Exception:
             # Fallback cleanly to system prompt if session loading encounters errors
-            self.conversation_history = [
-                {"role": "system", "content": SYSTEM_PROMPT}
-            ]
+            self.conversation_history = [{"role": "system", "content": SYSTEM_PROMPT}]
 
-    def _persist_message(self, role: str, content: str, tool_calls_json: Optional[str] = None):
+    def _persist_message(
+        self, role: str, content: str, tool_calls_json: str | None = None
+    ):
         """Helper to persist a message to session_store safely."""
         if not self.session_store or not self.session_id:
             return
@@ -189,7 +371,7 @@ class AgentCore:
                 session_id=self.session_id,
                 role=role,
                 content=content,
-                tool_calls_json=tool_calls_json
+                tool_calls_json=tool_calls_json,
             )
         except Exception:
             # Persistence failures must not corrupt in-memory history or crash flow
@@ -197,8 +379,9 @@ class AgentCore:
 
     @property
     def context_lock(self):
-        if not hasattr(self, '_context_lock'):
+        if not hasattr(self, "_context_lock"):
             import asyncio
+
             self._context_lock = asyncio.Lock()
         return self._context_lock
 
@@ -211,16 +394,25 @@ class AgentCore:
         # Sweep expired pending confirmations
         now = time.time()
         with self.confirmation_lock:
-            expired_keys = [k for k, v in self.pending_confirmations.items() if now > v.expires_at]
+            expired_keys = [
+                k for k, v in self.pending_confirmations.items() if now > v.expires_at
+            ]
             for k in expired_keys:
                 self.pending_confirmations.pop(k, None)
             active_conf_ids = set(self.pending_confirmations.keys())
 
         max_context_tokens = 3000
-        while len(self.conversation_history) > 2 and self.governor.estimate_tokens(self.conversation_history) > max_context_tokens:
+        while (
+            len(self.conversation_history) > 2
+            and self.governor.estimate_tokens(self.conversation_history)
+            > max_context_tokens
+        ):
             # Check if the message at index 1 is an active pending confirmation tool placeholder
             msg = self.conversation_history[1]
-            if msg.get("role") == "tool" and any(f"[PENDING_CONFIRMATION_{cid}]" in str(msg.get("content", "")) for cid in active_conf_ids):
+            if msg.get("role") == "tool" and any(
+                f"[PENDING_CONFIRMATION_{cid}]" in str(msg.get("content", ""))
+                for cid in active_conf_ids
+            ):
                 break
 
             popped = self.conversation_history.pop(1)
@@ -228,25 +420,45 @@ class AgentCore:
             if popped.get("role") == "assistant" and "tool_calls" in popped:
                 num_calls = len(popped["tool_calls"])
                 for _ in range(num_calls):
-                    if len(self.conversation_history) > 1 and self.conversation_history[1].get("role") == "tool":
+                    if (
+                        len(self.conversation_history) > 1
+                        and self.conversation_history[1].get("role") == "tool"
+                    ):
                         tool_msg = self.conversation_history[1]
-                        if not any(f"[PENDING_CONFIRMATION_{cid}]" in str(tool_msg.get("content", "")) for cid in active_conf_ids):
+                        if not any(
+                            f"[PENDING_CONFIRMATION_{cid}]"
+                            in str(tool_msg.get("content", ""))
+                            for cid in active_conf_ids
+                        ):
                             self.conversation_history.pop(1)
             # If we hit a dangling non-pending tool message, pop it too
-            while len(self.conversation_history) > 1 and self.conversation_history[1].get("role") == "tool":
+            while (
+                len(self.conversation_history) > 1
+                and self.conversation_history[1].get("role") == "tool"
+            ):
                 tool_msg = self.conversation_history[1]
-                if any(f"[PENDING_CONFIRMATION_{cid}]" in str(tool_msg.get("content", "")) for cid in active_conf_ids):
+                if any(
+                    f"[PENDING_CONFIRMATION_{cid}]" in str(tool_msg.get("content", ""))
+                    for cid in active_conf_ids
+                ):
                     break
                 self.conversation_history.pop(1)
 
-    async def handle_confirmation(self, confirmation_id: str, approved: bool) -> Tuple[str, str, Optional[Dict[str, Any]]]:
+    async def handle_confirmation(
+        self, confirmation_id: str, approved: bool
+    ) -> tuple[str, str, dict[str, Any] | None]:
         """
         Handles the resolution of a pending confirmation from the user.
         """
         async with self.context_lock:
             with self.confirmation_lock:
                 pending = self.pending_confirmations.get(confirmation_id)
-                if pending and pending.session_id and self.session_id and pending.session_id != self.session_id:
+                if (
+                    pending
+                    and pending.session_id
+                    and self.session_id
+                    and pending.session_id != self.session_id
+                ):
                     # Cross-session execution rejection
                     pending = None
                 else:
@@ -265,18 +477,34 @@ class AgentCore:
             placeholder = f"[PENDING_CONFIRMATION_{confirmation_id}]"
 
             if time.time() > pending.expires_at:
-                tool_result_str = json.dumps({"error": "Execution aborted: The confirmation request has expired."})
+                tool_result_str = json.dumps(
+                    {
+                        "error": "Execution aborted: The confirmation request has expired."
+                    }
+                )
             elif approved:
+                self.tool_registry.audit.log(
+                    AuditEventType.APPROVED,
+                    tool_name=pending.tool_name,
+                    correlation_id=pending.tool_call_id,
+                )
                 # Re-check and execute tool (lock is released so we can execute safely)
                 tool_result_str = self.tool_registry.execute_tool(
                     name=pending.tool_name,
                     arguments_json=pending.arguments_json,
                     tool_call_id=pending.tool_call_id,
                     is_confirmed=True,
-                    session_id=self.session_id
+                    session_id=self.session_id,
                 )
             else:
-                tool_result_str = json.dumps({"error": "Execution aborted: User rejected the confirmation."})
+                self.tool_registry.audit.log(
+                    AuditEventType.REJECTED,
+                    tool_name=pending.tool_name,
+                    correlation_id=pending.tool_call_id,
+                )
+                tool_result_str = json.dumps(
+                    {"error": "Execution aborted: User rejected the confirmation."}
+                )
 
             # Find the placeholder and replace it
             replaced = False
@@ -288,19 +516,25 @@ class AgentCore:
 
             if not replaced:
                 # If the placeholder was trimmed due to context length, append the result directly
-                self.conversation_history.append({
-                    "role": "tool",
-                    "tool_call_id": pending.tool_call_id,
-                    "name": pending.tool_name,
-                    "content": tool_result_str
-                })
+                self.conversation_history.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": pending.tool_call_id,
+                        "name": pending.tool_name,
+                        "content": tool_result_str,
+                    }
+                )
 
-            tool_meta = json.dumps({"tool_call_id": pending.tool_call_id, "name": pending.tool_name})
+            tool_meta = json.dumps(
+                {"tool_call_id": pending.tool_call_id, "name": pending.tool_name}
+            )
             self._persist_message("tool", tool_result_str, tool_calls_json=tool_meta)
 
             return await self._resume_loop()
 
-    async def process_intent(self, user_input: str) -> Tuple[str, str, Optional[Dict[str, Any]]]:
+    async def process_intent(
+        self, user_input: str
+    ) -> tuple[str, str, dict[str, Any] | None]:
         """
         Process the user's intent via memory commands or Groq LLM.
         """
@@ -314,10 +548,14 @@ class AgentCore:
                     asst_text = ux_res.response_text
 
                     # Store user turn in history & SessionStore
-                    self.conversation_history.append({"role": "user", "content": user_input})
+                    self.conversation_history.append(
+                        {"role": "user", "content": user_input}
+                    )
                     self._persist_message("user", user_input)
 
-                    self.conversation_history.append({"role": "assistant", "content": asst_text})
+                    self.conversation_history.append(
+                        {"role": "assistant", "content": asst_text}
+                    )
                     self._persist_message("assistant", asst_text)
 
                     display_msg = format_display_response(asst_text)
@@ -328,13 +566,16 @@ class AgentCore:
             self._persist_message("user", user_input)
             return await self._resume_loop()
 
-    def _get_llm_messages(self) -> List[Dict[str, Any]]:
+    def _get_llm_messages(self) -> list[dict[str, Any]]:
         """
         Constructs the message payload for LLM inference.
         Injects retrieved untrusted memory context if available,
         without mutating self.conversation_history or SessionStore.
         """
-        if not hasattr(self, "memory_context_builder") or not self.memory_context_builder:
+        if (
+            not hasattr(self, "memory_context_builder")
+            or not self.memory_context_builder
+        ):
             return list(self.conversation_history)
 
         user_query = ""
@@ -346,7 +587,9 @@ class AgentCore:
         if not user_query:
             return list(self.conversation_history)
 
-        memory_context = self.memory_context_builder.build_memory_context(query=user_query)
+        memory_context = self.memory_context_builder.build_memory_context(
+            query=user_query
+        )
         if not memory_context:
             return list(self.conversation_history)
 
@@ -359,7 +602,7 @@ class AgentCore:
 
         return llm_msgs
 
-    async def _resume_loop(self) -> Tuple[str, str, Optional[Dict[str, Any]]]:
+    async def _resume_loop(self) -> tuple[str, str, dict[str, Any] | None]:
         """
         Internal loop to run inference.
         """
@@ -369,8 +612,24 @@ class AgentCore:
             try:
                 self._trim_context()
                 llm_messages = self._get_llm_messages()
-                is_allowed, error_msg, reservation = self.governor.preflight(llm_messages)
-            except Exception as e:
+
+                active_caps = self.capability_router.route(self.conversation_history)
+                all_tools = self.tool_registry.get_all_tool_schemas()
+                if not active_caps:
+                    tools = []
+                else:
+                    tools = [
+                        t
+                        for t in all_tools
+                        if self.capability_router.is_tool_allowed(
+                            t["function"]["name"], active_caps
+                        )
+                    ]
+
+                is_allowed, error_msg, reservation = self.governor.preflight(
+                    llm_messages, tools=tools
+                )
+            except Exception:
                 if iteration == 0 and len(self.conversation_history) > 1:
                     self.conversation_history.pop()
                 msg = "Sir, my token governor is currently experiencing issues. Please try again in a moment."
@@ -387,7 +646,6 @@ class AgentCore:
                 raise RateLimitException(error_msg)
 
             try:
-                tools = self.tool_registry.get_all_tool_schemas()
                 kwargs = {
                     "messages": llm_messages,
                     "model": self.model,
@@ -400,15 +658,19 @@ class AgentCore:
 
                 chat_completion = await self.client.chat.completions.create(**kwargs)
 
-                usage = getattr(chat_completion, 'usage', None)
+                usage = getattr(chat_completion, "usage", None)
                 self.governor.record_usage(reservation, usage, failed=False)
 
                 if usage:
-                    req_tokens = getattr(usage, 'prompt_tokens', None)
-                    tot_tokens = getattr(usage, 'total_tokens', 0)
-                    self.usage_store.record_success(self.model, total_tokens=tot_tokens, request_tokens=req_tokens)
+                    req_tokens = getattr(usage, "prompt_tokens", None)
+                    tot_tokens = getattr(usage, "total_tokens", 0)
+                    self.usage_store.record_success(
+                        self.model, total_tokens=tot_tokens, request_tokens=req_tokens
+                    )
                 else:
-                    self.usage_store.record_success(self.model, total_tokens=0, request_tokens=None)
+                    self.usage_store.record_success(
+                        self.model, total_tokens=0, request_tokens=None
+                    )
 
                 message = chat_completion.choices[0].message
 
@@ -424,14 +686,23 @@ class AgentCore:
                             "type": "function",
                             "function": {
                                 "name": tc.function.name,
-                                "arguments": tc.function.arguments
-                            }
-                        } for tc in message.tool_calls
+                                "arguments": tc.function.arguments,
+                            },
+                        }
+                        for tc in message.tool_calls
                     ]
 
                 self.conversation_history.append(assistant_msg)
-                tc_json = json.dumps(assistant_msg["tool_calls"]) if "tool_calls" in assistant_msg else None
-                self._persist_message("assistant", assistant_msg.get("content", ""), tool_calls_json=tc_json)
+                tc_json = (
+                    json.dumps(assistant_msg["tool_calls"])
+                    if "tool_calls" in assistant_msg
+                    else None
+                )
+                self._persist_message(
+                    "assistant",
+                    assistant_msg.get("content", ""),
+                    tool_calls_json=tc_json,
+                )
 
                 # If there are no tool calls, the model has given its final response
                 if not message.tool_calls:
@@ -449,27 +720,44 @@ class AgentCore:
                     arguments = tc.function.arguments
 
                     if skip_remaining:
-                        skipped_str = json.dumps({"error": "Execution skipped: waiting on prior confirmation."})
-                        self.conversation_history.append({
-                            "role": "tool",
-                            "tool_call_id": tc.id,
-                            "name": name,
-                            "content": skipped_str
-                        })
+                        skipped_str = json.dumps(
+                            {
+                                "error": "Execution skipped: waiting on prior confirmation."
+                            }
+                        )
+                        self.conversation_history.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": name,
+                                "content": skipped_str,
+                            }
+                        )
                         tool_meta = json.dumps({"tool_call_id": tc.id, "name": name})
-                        self._persist_message("tool", skipped_str, tool_calls_json=tool_meta)
+                        self._persist_message(
+                            "tool", skipped_str, tool_calls_json=tool_meta
+                        )
                         continue
 
                     try:
-                        tool_result_str = self.tool_registry.execute_tool(name, arguments, tool_call_id=tc.id, session_id=self.session_id)
-                        self.conversation_history.append({
-                            "role": "tool",
-                            "tool_call_id": tc.id,
-                            "name": name,
-                            "content": tool_result_str
-                        })
+                        tool_result_str = self.tool_registry.execute_tool(
+                            name,
+                            arguments,
+                            tool_call_id=tc.id,
+                            session_id=self.session_id,
+                        )
+                        self.conversation_history.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": name,
+                                "content": tool_result_str,
+                            }
+                        )
                         tool_meta = json.dumps({"tool_call_id": tc.id, "name": name})
-                        self._persist_message("tool", tool_result_str, tool_calls_json=tool_meta)
+                        self._persist_message(
+                            "tool", tool_result_str, tool_calls_json=tool_meta
+                        )
                     except ConfirmationRequiredException as e:
                         conf_id = secrets.token_hex(16)
                         pending = PendingConfirmation(
@@ -479,33 +767,44 @@ class AgentCore:
                             arguments_json=e.arguments_json,
                             created_at=time.time(),
                             expires_at=time.time() + 300,
-                            session_id=self.session_id
+                            session_id=self.session_id,
                         )
                         with self.confirmation_lock:
                             self.pending_confirmations[conf_id] = pending
 
                         placeholder_str = f"[PENDING_CONFIRMATION_{conf_id}]"
-                        self.conversation_history.append({
-                            "role": "tool",
-                            "tool_call_id": tc.id,
-                            "name": name,
-                            "content": placeholder_str
-                        })
+                        self.conversation_history.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": name,
+                                "content": placeholder_str,
+                            }
+                        )
                         tool_meta = json.dumps({"tool_call_id": tc.id, "name": name})
-                        self._persist_message("tool", placeholder_str, tool_calls_json=tool_meta)
+                        self._persist_message(
+                            "tool", placeholder_str, tool_calls_json=tool_meta
+                        )
                         skip_remaining = True
                         pending_conf = pending
 
                 if skip_remaining and pending_conf:
                     try:
-                        parsed_args = json.loads(pending_conf.arguments_json) if pending_conf.arguments_json else {}
+                        parsed_args = (
+                            json.loads(pending_conf.arguments_json)
+                            if pending_conf.arguments_json
+                            else {}
+                        )
                     except json.JSONDecodeError:
-                        parsed_args = {"error": "unparseable_json", "raw_arguments": pending_conf.arguments_json}
+                        parsed_args = {
+                            "error": "unparseable_json",
+                            "raw_arguments": pending_conf.arguments_json,
+                        }
 
                     action_required = {
                         "confirmation_id": pending_conf.confirmation_id,
                         "tool_name": pending_conf.tool_name,
-                        "arguments": parsed_args
+                        "arguments": parsed_args,
                     }
                     msg = f"I need your confirmation to execute the tool '{pending_conf.tool_name}'."
                     display_response = format_display_response(msg)
@@ -514,15 +813,19 @@ class AgentCore:
 
             except Exception as e:
                 self.governor.record_usage(reservation, failed=True)
-                error_msg = f"Error connecting to Groq API: {str(e)}"
-                self.conversation_history.append({"role": "assistant", "content": error_msg})
+                error_msg = f"Error connecting to Groq API: {e!s}"
+                self.conversation_history.append(
+                    {"role": "assistant", "content": error_msg}
+                )
                 self._persist_message("assistant", error_msg)
                 display_msg = format_display_response(error_msg)
                 spoken_msg = generate_spoken_response(error_msg)
                 return display_msg, spoken_msg, None
 
         # If we exceed max iterations without returning
-        msg = "I encountered an issue processing the tool results, taking too many steps."
+        msg = (
+            "I encountered an issue processing the tool results, taking too many steps."
+        )
         self.conversation_history.append({"role": "assistant", "content": msg})
         self._persist_message("assistant", msg)
         display_msg = format_display_response(msg)
@@ -533,14 +836,16 @@ class AgentCore:
         """Reset the conversation context and clear pending confirmations for active session."""
         with self.confirmation_lock:
             if self.session_id:
-                keys_to_remove = [k for k, v in self.pending_confirmations.items() if v.session_id == self.session_id]
+                keys_to_remove = [
+                    k
+                    for k, v in self.pending_confirmations.items()
+                    if v.session_id == self.session_id
+                ]
                 for k in keys_to_remove:
                     self.pending_confirmations.pop(k, None)
             else:
                 self.pending_confirmations.clear()
-        self.conversation_history = [
-            {"role": "system", "content": SYSTEM_PROMPT}
-        ]
+        self.conversation_history = [{"role": "system", "content": SYSTEM_PROMPT}]
         if self.session_store and self.session_id:
             try:
                 self.session_store.delete_session(self.session_id)
@@ -548,6 +853,6 @@ class AgentCore:
             except Exception:
                 pass
 
-    def get_status(self) -> Dict[str, Any]:
+    def get_status(self) -> dict[str, Any]:
         """Returns the current status of the Token Governor."""
         return self.governor.get_status()

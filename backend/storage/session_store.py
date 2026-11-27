@@ -1,10 +1,9 @@
-import json
 import sqlite3
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 
 class SessionStore:
@@ -12,7 +11,7 @@ class SessionStore:
     SQLite persistence layer for P.I.X.I.E. chat sessions and message history.
     """
 
-    def __init__(self, db_path: Optional[str] = None):
+    def __init__(self, db_path: str | None = None):
         if db_path is None:
             db_path = str(Path(__file__).parent / "sessions.db")
         self.db_path = db_path
@@ -22,9 +21,7 @@ class SessionStore:
 
         if self._is_memory:
             # Shared connection for in-memory database
-            self._shared_conn = sqlite3.connect(
-                self.db_path, check_same_thread=False
-            )
+            self._shared_conn = sqlite3.connect(self.db_path, check_same_thread=False)
             self._shared_conn.row_factory = sqlite3.Row
             self._shared_conn.execute("PRAGMA foreign_keys = ON")
             self._init_db(self._shared_conn)
@@ -86,8 +83,8 @@ class SessionStore:
             conn.commit()
 
     def create_session(
-        self, title: str = "New Chat", session_id: Optional[str] = None
-    ) -> Dict[str, Any]:
+        self, title: str = "New Chat", session_id: str | None = None
+    ) -> dict[str, Any]:
         """Creates a new session record."""
         conn = self._get_connection()
         sid = session_id or str(uuid.uuid4())
@@ -107,7 +104,7 @@ class SessionStore:
             "updated_at": now,
         }
 
-    def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+    def get_session(self, session_id: str) -> dict[str, Any] | None:
         """Retrieves session metadata by session_id."""
         conn = self._get_connection()
         cursor = conn.execute(
@@ -119,7 +116,7 @@ class SessionStore:
             return None
         return dict(row)
 
-    def list_sessions(self, limit: int = 50) -> List[Dict[str, Any]]:
+    def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
         """Lists sessions ordered by newest updated_at timestamp."""
         conn = self._get_connection()
         cursor = conn.execute(
@@ -135,7 +132,7 @@ class SessionStore:
 
     def update_session_title(
         self, session_id: str, title: str
-    ) -> Optional[Dict[str, Any]]:
+    ) -> dict[str, Any] | None:
         """Updates the title and updated_at timestamp of a session."""
         conn = self._get_connection()
         now = time.time()
@@ -155,9 +152,7 @@ class SessionStore:
     def delete_session(self, session_id: str) -> bool:
         """Deletes a session and all its associated messages via cascade."""
         conn = self._get_connection()
-        cursor = conn.execute(
-            "DELETE FROM sessions WHERE id = ?", (session_id,)
-        )
+        cursor = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         conn.commit()
         return cursor.rowcount > 0
 
@@ -166,10 +161,10 @@ class SessionStore:
         session_id: str,
         role: str,
         content: str,
-        tool_calls_json: Optional[str] = None,
-        message_id: Optional[str] = None,
-        timestamp: Optional[float] = None,
-    ) -> Dict[str, Any]:
+        tool_calls_json: str | None = None,
+        message_id: str | None = None,
+        timestamp: float | None = None,
+    ) -> dict[str, Any]:
         """
         Adds a message to the session.
         Raises sqlite3.IntegrityError if session_id does not exist.
@@ -202,7 +197,7 @@ class SessionStore:
             "timestamp": ts,
         }
 
-    def get_messages(self, session_id: str) -> List[Dict[str, Any]]:
+    def get_messages(self, session_id: str) -> list[dict[str, Any]]:
         """Retrieves all messages for a session ordered by timestamp."""
         conn = self._get_connection()
         cursor = conn.execute(

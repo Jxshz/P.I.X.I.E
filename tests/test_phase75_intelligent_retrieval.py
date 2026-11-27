@@ -1,9 +1,9 @@
 import time
+
 import pytest
 
 from backend.memory import (
     MemoryCategory,
-    MemoryRecord,
     MemoryRetriever,
     MemoryService,
     MemorySource,
@@ -129,7 +129,19 @@ def test_conflict_inactive_and_expired_filtering(memory_service, retriever):
     conn = memory_service.store._get_connection()
     conn.execute(
         "INSERT INTO memories (id, category, key, value, source, confidence, created_at, updated_at, expires_at, is_active, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        ("exp-1", MemoryCategory.USER_PREFERENCE.value, "primary_language", "Ruby", MemorySource.EXPLICIT_USER_INPUT.value, 1.0, now - 200, now - 200, now - 100, 1, None),
+        (
+            "exp-1",
+            MemoryCategory.USER_PREFERENCE.value,
+            "primary_language",
+            "Ruby",
+            MemorySource.EXPLICIT_USER_INPUT.value,
+            1.0,
+            now - 200,
+            now - 200,
+            now - 100,
+            1,
+            None,
+        ),
     )
     conn.commit()
 

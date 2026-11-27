@@ -1,7 +1,6 @@
 import logging
-import time
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional, Union
+from typing import Any
 
 from backend.memory.boundaries import (
     contains_system_override_attempt,
@@ -9,7 +8,6 @@ from backend.memory.boundaries import (
 )
 from backend.memory.observability import (
     MemoryObservabilityService,
-    sanitize_audit_text,
 )
 from backend.storage.memory_audit_store import AuditEvent, MemoryEventType
 
@@ -26,14 +24,14 @@ class ObservabilityEventDTO:
     event_id: str
     event_type: str
     timestamp: float
-    memory_id: Optional[str] = None
-    category: Optional[str] = None
-    key: Optional[str] = None
-    result: Optional[str] = None
-    reason: Optional[str] = None
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    memory_id: str | None = None
+    category: str | None = None
+    key: str | None = None
+    result: str | None = None
+    reason: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Serializes DTO into a plain dictionary."""
         return asdict(self)
 
@@ -46,10 +44,10 @@ class MemoryLifecycleStep:
 
     event_type: str
     timestamp: float
-    result: Optional[str] = None
-    reason: Optional[str] = None
+    result: str | None = None
+    reason: str | None = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Serializes lifecycle step to dictionary."""
         return asdict(self)
 
@@ -63,7 +61,7 @@ class MemoryObservabilityAPI:
 
     def __init__(
         self,
-        observability_service: Optional[MemoryObservabilityService] = None,
+        observability_service: MemoryObservabilityService | None = None,
         db_path: str = ":memory:",
     ):
         if observability_service:
@@ -71,24 +69,36 @@ class MemoryObservabilityAPI:
         else:
             self.service = MemoryObservabilityService(db_path=db_path)
 
-    def _sanitize_string(self, text: Optional[str]) -> Optional[str]:
+    def _sanitize_string(self, text: str | None) -> str | None:
         """Sanitizes text fields to remove sensitive credentials, prompts, and file paths."""
         if not text or not isinstance(text, str):
             return None
         cleaned = text.strip()
-        if any(term in cleaned.lower() for term in ["sqlite", ".db", "traceback", "exception", "/users/", "c:\\"]):
+        if any(
+            term in cleaned.lower()
+            for term in ["sqlite", ".db", "traceback", "exception", "/users/", "c:\\"]
+        ):
             return "Sanitized system event detail."
         if is_sensitive_content(cleaned) or contains_system_override_attempt(cleaned):
             return "[REDACTED_SENSITIVE_CONTENT]"
         return cleaned[:256]
 
-    def _sanitize_metadata(self, metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    def _sanitize_metadata(self, metadata: dict[str, Any] | None) -> dict[str, Any]:
         """Sanitizes metadata dictionary fields cleanly."""
         if not metadata or not isinstance(metadata, dict):
             return {}
-        safe_meta: Dict[str, Any] = {}
+        safe_meta: dict[str, Any] = {}
         for k, v in metadata.items():
-            if k.lower() in ("value", "raw_value", "prompt", "response", "secret", "password", "file_path", "db_path"):
+            if k.lower() in (
+                "value",
+                "raw_value",
+                "prompt",
+                "response",
+                "secret",
+                "password",
+                "file_path",
+                "db_path",
+            ):
                 safe_meta[k] = "[REDACTED]"
             elif isinstance(v, str):
                 safe_meta[k] = self._sanitize_string(v)
@@ -100,7 +110,9 @@ class MemoryObservabilityAPI:
         """Converts an AuditEvent to a safe ObservabilityEventDTO."""
         return ObservabilityEventDTO(
             event_id=event.event_id,
-            event_type=event.event_type.value if hasattr(event.event_type, "value") else str(event.event_type),
+            event_type=event.event_type.value
+            if hasattr(event.event_type, "value")
+            else str(event.event_type),
             timestamp=event.timestamp,
             memory_id=event.memory_id,
             category=event.category,
@@ -113,13 +125,13 @@ class MemoryObservabilityAPI:
     def get_recent_events(
         self,
         limit: int = 50,
-        event_type: Optional[Union[MemoryEventType, str]] = None,
-        category: Optional[str] = None,
-        memory_id: Optional[str] = None,
-        session_id: Optional[str] = None,
-        start_time: Optional[float] = None,
-        end_time: Optional[float] = None,
-    ) -> List[Dict[str, Any]]:
+        event_type: MemoryEventType | str | None = None,
+        category: str | None = None,
+        memory_id: str | None = None,
+        session_id: str | None = None,
+        start_time: float | None = None,
+        end_time: float | None = None,
+    ) -> list[dict[str, Any]]:
         """
         Retrieves recent audit events matching optional filters, sorted by timestamp DESC.
         Read-only and fail-safe.
@@ -141,36 +153,40 @@ class MemoryObservabilityAPI:
             logger.warning(f"Fail-safe ObservabilityAPI exception: {e}")
             return []
 
-    def get_events_for_memory(self, memory_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+    def get_events_for_memory(
+        self, memory_id: str, limit: int = 50
+    ) -> list[dict[str, Any]]:
         """Retrieves audit events associated with a specific memory_id."""
         if not memory_id:
             return []
         return self.get_recent_events(limit=limit, memory_id=memory_id)
 
-    def get_events_for_session(self, session_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+    def get_events_for_session(
+        self, session_id: str, limit: int = 50
+    ) -> list[dict[str, Any]]:
         """Retrieves audit events associated with a specific session_id."""
         if not session_id:
             return []
         return self.get_recent_events(limit=limit, session_id=session_id)
 
     def get_events_by_type(
-        self, event_type: Union[MemoryEventType, str], limit: int = 50
-    ) -> List[Dict[str, Any]]:
+        self, event_type: MemoryEventType | str, limit: int = 50
+    ) -> list[dict[str, Any]]:
         """Retrieves audit events matching a specific event type."""
         return self.get_recent_events(limit=limit, event_type=event_type)
 
-    def get_event_count(self, event_type: Optional[Union[MemoryEventType, str]] = None) -> int:
+    def get_event_count(self, event_type: MemoryEventType | str | None = None) -> int:
         """Returns count of audit events matching optional event type filter."""
         try:
             return self.service.count_events(event_type=event_type)
         except Exception:
             return 0
 
-    def get_memory_activity(self, limit: int = 50) -> List[Dict[str, Any]]:
+    def get_memory_activity(self, limit: int = 50) -> list[dict[str, Any]]:
         """Retrieves general memory management activity events."""
         return self.get_recent_events(limit=limit)
 
-    def get_lifecycle_history(self, memory_id: str) -> List[Dict[str, Any]]:
+    def get_lifecycle_history(self, memory_id: str) -> list[dict[str, Any]]:
         """
         Retrieves the chronological lifecycle transition sequence for a specific memory record.
         Returned in timestamp ASC order.
@@ -192,9 +208,13 @@ class MemoryObservabilityAPI:
                 MemoryEventType.MEMORY_DELETED.value,
                 MemoryEventType.MEMORY_EXPIRED.value,
             }
-            steps: List[Dict[str, Any]] = []
+            steps: list[dict[str, Any]] = []
             for e in events:
-                evt_str = e.event_type.value if hasattr(e.event_type, "value") else str(e.event_type)
+                evt_str = (
+                    e.event_type.value
+                    if hasattr(e.event_type, "value")
+                    else str(e.event_type)
+                )
                 if evt_str in lifecycle_types:
                     step = MemoryLifecycleStep(
                         event_type=evt_str,
@@ -208,7 +228,7 @@ class MemoryObservabilityAPI:
             logger.warning(f"Fail-safe ObservabilityAPI exception: {e}")
             return []
 
-    def get_retrieval_statistics(self) -> Dict[str, Any]:
+    def get_retrieval_statistics(self) -> dict[str, Any]:
         """
         Calculates aggregate retrieval performance metrics.
         """
@@ -235,12 +255,14 @@ class MemoryObservabilityAPI:
                 "success_rate": 0.0,
             }
 
-    def get_security_event_statistics(self) -> Dict[str, Any]:
+    def get_security_event_statistics(self) -> dict[str, Any]:
         """
         Calculates aggregate security rejection metrics without exposing malicious payloads.
         """
         try:
-            sec_events = self.service.store.get_events_by_type(MemoryEventType.MEMORY_SECURITY_REJECTED, limit=100)
+            sec_events = self.service.store.get_events_by_type(
+                MemoryEventType.MEMORY_SECURITY_REJECTED, limit=100
+            )
             dtos = [self._event_to_dto(e).to_dict() for e in sec_events]
             return {
                 "total_security_rejections": len(sec_events),
@@ -254,18 +276,23 @@ class MemoryObservabilityAPI:
                 "events": [],
             }
 
-    def get_privacy_event_statistics(self) -> Dict[str, Any]:
+    def get_privacy_event_statistics(self) -> dict[str, Any]:
         """
         Calculates aggregate privacy state transition metrics.
         """
         try:
             enabled_cnt = self.service.count_events(MemoryEventType.PRIVACY_ENABLED)
             disabled_cnt = self.service.count_events(MemoryEventType.PRIVACY_DISABLED)
-            changed_cnt = self.service.count_events(MemoryEventType.PRIVACY_SETTING_CHANGED)
+            changed_cnt = self.service.count_events(
+                MemoryEventType.PRIVACY_SETTING_CHANGED
+            )
             retention_cnt = self.service.count_events(MemoryEventType.RETENTION_CHECKED)
 
             return {
-                "total_privacy_events": enabled_cnt + disabled_cnt + changed_cnt + retention_cnt,
+                "total_privacy_events": enabled_cnt
+                + disabled_cnt
+                + changed_cnt
+                + retention_cnt,
                 "privacy_enabled_count": enabled_cnt,
                 "privacy_disabled_count": disabled_cnt,
                 "privacy_setting_changed_count": changed_cnt,
@@ -280,7 +307,7 @@ class MemoryObservabilityAPI:
                 "retention_checked_count": 0,
             }
 
-    def get_summary(self) -> Dict[str, Any]:
+    def get_summary(self) -> dict[str, Any]:
         """
         Returns a comprehensive aggregate summary of the memory subsystem observability state.
         """

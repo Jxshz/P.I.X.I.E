@@ -1,8 +1,9 @@
 import time
+
 import pytest
+
 from backend.memory import (
     MemoryCategory,
-    MemoryMatch,
     MemoryRecord,
     MemoryRetriever,
     MemoryService,
@@ -189,16 +190,16 @@ def test_result_limit_enforcement(retriever, memory_service):
 
 def test_deterministic_ordering_and_tiebreaking(retriever, memory_service):
     """11 & 12. Verifies deterministic sorting and tie-breaking by score, updated_at, id."""
-    now = time.time()
+    time.time()
 
     # Create records with identical lexical score
-    m1 = memory_service.create_memory(
+    memory_service.create_memory(
         category=MemoryCategory.USER_FACT,
         key="tag_a",
         value="shared_keyword",
         memory_id="a-uuid",
     )
-    m2 = memory_service.create_memory(
+    memory_service.create_memory(
         category=MemoryCategory.USER_FACT,
         key="tag_b",
         value="shared_keyword",
@@ -282,8 +283,8 @@ def test_very_long_query_handled_safely(retriever, memory_service):
 
 def test_old_relevant_vs_new_irrelevant(retriever, memory_service):
     """22. Verifies old relevant memory outranks new irrelevant memory."""
-    t_old = time.time() - 100000.0
-    t_new = time.time()
+    time.time() - 100000.0
+    time.time()
 
     # Old relevant memory
     memory_service.create_memory(

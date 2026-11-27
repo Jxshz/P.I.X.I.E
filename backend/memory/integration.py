@@ -1,8 +1,8 @@
 import logging
-from typing import Any, Dict, List, Optional, Union
+from typing import Any
 
 from backend.memory.boundaries import format_memory_context_untrusted
-from backend.memory.models import MemoryCategory, MemoryRecord
+from backend.memory.models import MemoryCategory
 from backend.memory.retrieval import MemoryMatch, MemoryRetriever
 
 logger = logging.getLogger(__name__)
@@ -15,9 +15,9 @@ class MemoryContextBuilder:
     exposes observability metrics, and handles retrieval failures gracefully without interrupting agent execution.
     """
 
-    def __init__(self, retriever: Optional[MemoryRetriever] = None):
+    def __init__(self, retriever: MemoryRetriever | None = None):
         self.retriever = retriever
-        self.last_retrieval_stats: Dict[str, Any] = {
+        self.last_retrieval_stats: dict[str, Any] = {
             "retrieved": False,
             "count": 0,
             "relevance_scores": [],
@@ -29,7 +29,7 @@ class MemoryContextBuilder:
     def build_memory_context(
         self,
         query: str,
-        category: Optional[Union[MemoryCategory, str]] = None,
+        category: MemoryCategory | str | None = None,
         limit: int = 5,
         min_confidence: float = 0.0,
     ) -> str:
@@ -47,11 +47,16 @@ class MemoryContextBuilder:
             "retrieval_failed": False,
         }
 
-        if not self.retriever or not query or not isinstance(query, str) or not query.strip():
+        if (
+            not self.retriever
+            or not query
+            or not isinstance(query, str)
+            or not query.strip()
+        ):
             return ""
 
         try:
-            matches: List[MemoryMatch] = self.retriever.retrieve(
+            matches: list[MemoryMatch] = self.retriever.retrieve(
                 query=query,
                 category=category,
                 limit=limit,

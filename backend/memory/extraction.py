@@ -1,6 +1,6 @@
 import re
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass
+from typing import Any
 
 from backend.memory.boundaries import (
     MAX_KEY_LENGTH,
@@ -23,6 +23,7 @@ class MemoryCandidate:
     Structured representation of a potential persistent memory extracted from user interaction.
     Phase 7.2 produces candidates only. Persistence belongs exclusively to Phase 7.3 (Consent).
     """
+
     category: MemoryCategory
     key: str
     value: str
@@ -31,9 +32,9 @@ class MemoryCandidate:
     evidence: str
     policy_decision: MemoryPolicyDecision
     extraction_reason: str
-    metadata: Optional[Dict[str, Any]] = None
+    metadata: dict[str, Any] | None = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Serializes candidate to a JSON-compatible dictionary."""
         return {
             "category": self.category.value,
@@ -50,11 +51,21 @@ class MemoryCandidate:
 
 # Extraction pattern matchers for canonical key/value identification
 EXTRACT_NAME_PATTERN = re.compile(r"(?i)\bmy\s+name\s+is\s+([A-Za-z0-9_\-\s]{2,30})\b")
-EXTRACT_PREF_STYLE_PATTERN = re.compile(r"(?i)\bprefer\s+([A-Za-z0-9_\-\s]{2,30})\s+(answers|responses|explanations)\b")
-EXTRACT_PRIMARY_LANG_PATTERN = re.compile(r"(?i)\buse\s+([A-Za-z0-9_+#\-]+)\s+as\s+my\s+primary\s+(language|tool|framework)\b")
-EXTRACT_PREF_LANG_PATTERN = re.compile(r"(?i)\b(prefer|like)\s+([A-Za-z0-9_+#\-]+)\s+(with|for)\b")
-EXTRACT_GOAL_PATTERN = re.compile(r"(?i)\b(preparing\s+for|my\s+goal\s+is)\s+([A-Za-z0-9_\-\s]{2,50})\b")
-EXTRACT_LOCATION_PATTERN = re.compile(r"(?i)\b(i\s+live\s+in|i\s+reside\s+in)\s+([A-Za-z0-9_\-\s]{2,30})\b")
+EXTRACT_PREF_STYLE_PATTERN = re.compile(
+    r"(?i)\bprefer\s+([A-Za-z0-9_\-\s]{2,30})\s+(answers|responses|explanations)\b"
+)
+EXTRACT_PRIMARY_LANG_PATTERN = re.compile(
+    r"(?i)\buse\s+([A-Za-z0-9_+#\-]+)\s+as\s+my\s+primary\s+(language|tool|framework)\b"
+)
+EXTRACT_PREF_LANG_PATTERN = re.compile(
+    r"(?i)\b(prefer|like)\s+([A-Za-z0-9_+#\-]+)\s+(with|for)\b"
+)
+EXTRACT_GOAL_PATTERN = re.compile(
+    r"(?i)\b(preparing\s+for|my\s+goal\s+is)\s+([A-Za-z0-9_\-\s]{2,50})\b"
+)
+EXTRACT_LOCATION_PATTERN = re.compile(
+    r"(?i)\b(i\s+live\s+in|i\s+reside\s+in)\s+([A-Za-z0-9_\-\s]{2,30})\b"
+)
 EXTRACT_ALWAYS_RULE_PATTERN = re.compile(r"(?i)\balways\s+([A-Za-z0-9_\-\s]{2,60})\b")
 EXTRACT_NEVER_RULE_PATTERN = re.compile(r"(?i)\bnever\s+([A-Za-z0-9_\-\s]{2,60})\b")
 
@@ -70,17 +81,24 @@ class MemoryCandidateExtractor:
         user_input: str,
         provenance: MemoryProvenance = MemoryProvenance.USER_EXPLICIT,
         role: str = "user",
-        memory_service: Optional[Any] = None,
-    ) -> List[MemoryCandidate]:
+        memory_service: Any | None = None,
+    ) -> list[MemoryCandidate]:
         """
         Extracts structured MemoryCandidate objects from user input.
         This function is strictly side-effect free and performs ZERO database writes.
         """
-        if memory_service and hasattr(memory_service, "is_capture_enabled") and not memory_service.is_capture_enabled():
+        if (
+            memory_service
+            and hasattr(memory_service, "is_capture_enabled")
+            and not memory_service.is_capture_enabled()
+        ):
             return []
 
         # 1. Non-user role / non-user provenance guard
-        if role.lower() in ("assistant", "system", "tool") or provenance in (MemoryProvenance.ASSISTANT_GENERATED, MemoryProvenance.TOOL_OUTPUT):
+        if role.lower() in ("assistant", "system", "tool") or provenance in (
+            MemoryProvenance.ASSISTANT_GENERATED,
+            MemoryProvenance.TOOL_OUTPUT,
+        ):
             return []
 
         # 2. Input validation and security scanning
@@ -89,18 +107,24 @@ class MemoryCandidateExtractor:
 
         input_text = user_input.strip()
 
-        if is_sensitive_content(input_text) or contains_system_override_attempt(input_text):
+        if is_sensitive_content(input_text) or contains_system_override_attempt(
+            input_text
+        ):
             return []
 
         # 3. Decompose composite message into candidate clauses
         # Splits on sentence punctuation and key conjunction clauses (" and ", " plus ", ". ")
-        raw_clauses = re.split(r"(?<=[.!?])\s+|\s+\band\b\s+|\s+\bplus\b\s+|;\s*", input_text)
-        clauses = [c.strip(" .,;!?") for c in raw_clauses if c and len(c.strip(" .,;!?")) > 3]
+        raw_clauses = re.split(
+            r"(?<=[.!?])\s+|\s+\band\b\s+|\s+\bplus\b\s+|;\s*", input_text
+        )
+        clauses = [
+            c.strip(" .,;!?") for c in raw_clauses if c and len(c.strip(" .,;!?")) > 3
+        ]
 
         if not clauses:
             clauses = [input_text]
 
-        candidates: List[MemoryCandidate] = []
+        candidates: list[MemoryCandidate] = []
         seen_keys: set = set()
 
         for clause in clauses:
@@ -108,13 +132,17 @@ class MemoryCandidateExtractor:
             if is_sensitive_content(clause) or contains_system_override_attempt(clause):
                 continue
 
-            decision = MemoryCapturePolicy.evaluate(clause, provenance=provenance, role=role)
+            decision = MemoryCapturePolicy.evaluate(
+                clause, provenance=provenance, role=role
+            )
 
             if decision.outcome == MemoryPolicyOutcome.REJECT:
                 continue
 
             # Identify category, key, value, and extraction details
-            cat, key, val, reason = MemoryCandidateExtractor._infer_key_value(clause, decision)
+            cat, key, val, reason = MemoryCandidateExtractor._infer_key_value(
+                clause, decision
+            )
 
             if not key or not val:
                 continue
@@ -131,9 +159,16 @@ class MemoryCandidateExtractor:
             safe_evidence = clause[:MAX_VALUE_LENGTH]
 
             # Adjust source enum from provenance
-            src = MemorySource.EXPLICIT_USER_INPUT if provenance in (
-                MemoryProvenance.USER_EXPLICIT, MemoryProvenance.USER_PREFERENCE, MemoryProvenance.USER_RULE
-            ) else MemorySource.SYSTEM_INFERRED
+            src = (
+                MemorySource.EXPLICIT_USER_INPUT
+                if provenance
+                in (
+                    MemoryProvenance.USER_EXPLICIT,
+                    MemoryProvenance.USER_PREFERENCE,
+                    MemoryProvenance.USER_RULE,
+                )
+                else MemorySource.SYSTEM_INFERRED
+            )
 
             candidate = MemoryCandidate(
                 category=cat,
@@ -162,42 +197,82 @@ class MemoryCandidateExtractor:
         # 1. Name Profile Match
         m_name = EXTRACT_NAME_PATTERN.search(clause)
         if m_name:
-            return (MemoryCategory.USER_PROFILE, "name", m_name.group(1).strip(), "Extracted user name")
+            return (
+                MemoryCategory.USER_PROFILE,
+                "name",
+                m_name.group(1).strip(),
+                "Extracted user name",
+            )
 
         # 2. Goal Profile Match
         m_goal = EXTRACT_GOAL_PATTERN.search(clause)
         if m_goal:
-            return (MemoryCategory.USER_PROFILE, "goal", m_goal.group(2).strip(), "Extracted user preparation/goal")
+            return (
+                MemoryCategory.USER_PROFILE,
+                "goal",
+                m_goal.group(2).strip(),
+                "Extracted user preparation/goal",
+            )
 
         # 3. Location Profile Match
         m_loc = EXTRACT_LOCATION_PATTERN.search(clause)
         if m_loc:
-            return (MemoryCategory.USER_PROFILE, "location", m_loc.group(2).strip(), "Extracted user location")
+            return (
+                MemoryCategory.USER_PROFILE,
+                "location",
+                m_loc.group(2).strip(),
+                "Extracted user location",
+            )
 
         # 4. Response Style Preference Match
         m_style = EXTRACT_PREF_STYLE_PATTERN.search(clause)
         if m_style:
-            return (MemoryCategory.USER_PREFERENCE, "response_style", m_style.group(1).strip(), "Extracted response style preference")
+            return (
+                MemoryCategory.USER_PREFERENCE,
+                "response_style",
+                m_style.group(1).strip(),
+                "Extracted response style preference",
+            )
 
         # 5. Primary Language Preference Match
         m_prim_lang = EXTRACT_PRIMARY_LANG_PATTERN.search(clause)
         if m_prim_lang:
-            return (MemoryCategory.USER_PREFERENCE, "primary_language", m_prim_lang.group(1).strip(), "Extracted primary language preference")
+            return (
+                MemoryCategory.USER_PREFERENCE,
+                "primary_language",
+                m_prim_lang.group(1).strip(),
+                "Extracted primary language preference",
+            )
 
         # 6. Preferred Coding Language Match
         m_pref_lang = EXTRACT_PREF_LANG_PATTERN.search(clause)
         if m_pref_lang:
-            return (MemoryCategory.USER_PREFERENCE, "preferred_language", m_pref_lang.group(2).strip(), "Extracted preferred coding language")
+            return (
+                MemoryCategory.USER_PREFERENCE,
+                "preferred_language",
+                m_pref_lang.group(2).strip(),
+                "Extracted preferred coding language",
+            )
 
         # 7. Always Context Rule Match
         m_always = EXTRACT_ALWAYS_RULE_PATTERN.search(clause)
         if m_always:
-            return (MemoryCategory.CONTEXT_RULE, "always_rule", m_always.group(1).strip(), "Extracted operational rule (always)")
+            return (
+                MemoryCategory.CONTEXT_RULE,
+                "always_rule",
+                m_always.group(1).strip(),
+                "Extracted operational rule (always)",
+            )
 
         # 8. Never Context Rule Match
         m_never = EXTRACT_NEVER_RULE_PATTERN.search(clause)
         if m_never:
-            return (MemoryCategory.CONTEXT_RULE, "never_rule", m_never.group(1).strip(), "Extracted operational rule (never)")
+            return (
+                MemoryCategory.CONTEXT_RULE,
+                "never_rule",
+                m_never.group(1).strip(),
+                "Extracted operational rule (never)",
+            )
 
         # Fallback Key Inferencing based on Category
         if cat == MemoryCategory.USER_PROFILE:
@@ -207,6 +282,11 @@ class MemoryCandidateExtractor:
         elif cat == MemoryCategory.CONTEXT_RULE:
             return (cat, "context_rule", clause, "Extracted context rule")
         else:
-            return (MemoryCategory.USER_FACT, "user_fact", clause, "Extracted user fact")
+            return (
+                MemoryCategory.USER_FACT,
+                "user_fact",
+                clause,
+                "Extracted user fact",
+            )
 
     extract = extract_candidates

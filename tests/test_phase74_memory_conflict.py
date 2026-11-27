@@ -1,4 +1,5 @@
 import time
+
 import pytest
 
 from backend.memory import (
@@ -6,7 +7,6 @@ from backend.memory import (
     MemoryCandidate,
     MemoryCandidateExtractor,
     MemoryCategory,
-    MemoryConflictDecision,
     MemoryConflictResolver,
     MemoryPolicyDecision,
     MemoryPolicyOutcome,
@@ -237,7 +237,9 @@ def test_10_multiple_existing_records(conflict_resolver):
     )
 
     cands = MemoryCandidateExtractor.extract("Use C++ as my primary language.")
-    decision = conflict_resolver.resolve(cands[0], existing_records=[inactive_rec, active_rec])
+    decision = conflict_resolver.resolve(
+        cands[0], existing_records=[inactive_rec, active_rec]
+    )
 
     assert decision.outcome == ConflictResolutionOutcome.SUPERSEDE_EXISTING
     assert decision.conflicting_record.id == active_rec.id

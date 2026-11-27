@@ -17,12 +17,10 @@ Covers:
   - Edge cases (empty string, whitespace, nested formatting)
 """
 
-import pytest
 from backend.agent.personality import format_display_response
 
 
 class TestDisplayFormatting:
-
     def test_bold_double_asterisk(self):
         text = "Hello **world**."
         assert format_display_response(text) == "Hello world."
@@ -196,15 +194,13 @@ class TestDisplayFormatting:
         assert "---" not in result
         assert not any(line.strip().startswith("- ") for line in result.split("\n"))
         assert "Physical premises — the building or space you need to plan." in result
-        assert "Logical premises — the assumptions or statements that form the basis of a plan." in result
+        assert (
+            "Logical premises — the assumptions or statements that form the basis of a plan."
+            in result
+        )
 
     def test_combined_heading_and_bold_bullets(self):
-        text = (
-            "### Manager\n"
-            "- **People**\n"
-            "- **Process**\n"
-            "- **Execution**"
-        )
+        text = "### Manager\n- **People**\n- **Process**\n- **Execution**"
         result = format_display_response(text)
         assert "###" not in result
         assert "**" not in result
@@ -216,8 +212,7 @@ class TestDisplayFormatting:
 
     def test_bold_definition_lines(self):
         text = (
-            "**Manager** — an existing organisation.\n"
-            "**Entrepreneur** — a new venture."
+            "**Manager** — an existing organisation.\n**Entrepreneur** — a new venture."
         )
         result = format_display_response(text)
         assert "**" not in result

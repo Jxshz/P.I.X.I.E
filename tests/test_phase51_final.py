@@ -1,12 +1,11 @@
-import asyncio
 import json
 import sqlite3
 import threading
-import time
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from backend.agent.core import AgentCore, PendingConfirmation
+import pytest
+
+from backend.agent.core import AgentCore
 from backend.agent.personality import SYSTEM_PROMPT
 from backend.storage.session_store import SessionStore
 from backend.tools.base import BaseTool, PermissionLevel
@@ -116,6 +115,7 @@ async def test_long_conversation_persistence(tmp_path, mock_groq):
     session_id = "sess-long-conv"
 
     agent = AgentCore(session_store=store, session_id=session_id)
+    agent.governor.tpm_limit = 1000000
     for i in range(12):
         set_mock_response(mock_groq, f"Answer {i} " + "detail " * 20)
         await agent.process_intent(f"Question {i} " + "context " * 20)
@@ -133,7 +133,9 @@ def test_trimming_vs_database_history(tmp_path):
     store.create_session(session_id=session_id)
     for i in range(25):
         store.add_message(session_id, "user", f"User prompt {i} " + "data " * 40)
-        store.add_message(session_id, "assistant", f"Assistant reply {i} " + "info " * 40)
+        store.add_message(
+            session_id, "assistant", f"Assistant reply {i} " + "info " * 40
+        )
 
     agent = AgentCore(session_store=store, session_id=session_id)
     agent._trim_context()
@@ -155,7 +157,9 @@ def test_malformed_persisted_messages(tmp_path):
 
     store.create_session(session_id=session_id)
     store.add_message(session_id, "user", "Healthy message")
-    store.add_message(session_id, "assistant", "Corrupt payload", tool_calls_json="{invalid: json,")
+    store.add_message(
+        session_id, "assistant", "Corrupt payload", tool_calls_json="{invalid: json,"
+    )
 
     agent = AgentCore(session_store=store, session_id=session_id)
     assert len(agent.conversation_history) == 3
@@ -169,7 +173,9 @@ async def test_persistence_failure_recovery(mock_groq):
     failing_store = MagicMock()
     failing_store.get_session.return_value = {"id": "fail-recovery", "title": "Test"}
     failing_store.get_messages.return_value = []
-    failing_store.add_message.side_effect = sqlite3.OperationalError("Database disk image is malformed")
+    failing_store.add_message.side_effect = sqlite3.OperationalError(
+        "Database disk image is malformed"
+    )
 
     agent = AgentCore(session_store=failing_store, session_id="fail-recovery")
     set_mock_response(mock_groq, "Recovery response")
@@ -224,7 +230,7 @@ async def test_confirmation_invalidation(tmp_path, mock_groq):
 
     mock_groq.chat.completions.create.side_effect = AsyncMock(return_value=tool_comp)
 
-    display, spoken, action = await agent.process_intent("Execute dummy action")
+    _display, _spoken, action = await agent.process_intent("Execute dummy action")
     assert action is not None
     conf_id = action["confirmation_id"]
 
@@ -243,9 +249,26 @@ def test_tool_metadata_round_trip(tmp_path):
     session_id = "sess-tool-rt"
     store.create_session(session_id=session_id)
 
-    tc_json = json.dumps([{"id": "call_123", "type": "function", "function": {"name": "dummy_action", "arguments": '{"item":"A"}'}}])
-    store.add_message(session_id, "assistant", "Calling tool...", tool_calls_json=tc_json)
-    store.add_message(session_id, "tool", '{"result":"Executed A"}', tool_calls_json=json.dumps({"tool_call_id": "call_123", "name": "dummy_action"}))
+    tc_json = json.dumps(
+        [
+            {
+                "id": "call_123",
+                "type": "function",
+                "function": {"name": "dummy_action", "arguments": '{"item":"A"}'},
+            }
+        ]
+    )
+    store.add_message(
+        session_id, "assistant", "Calling tool...", tool_calls_json=tc_json
+    )
+    store.add_message(
+        session_id,
+        "tool",
+        '{"result":"Executed A"}',
+        tool_calls_json=json.dumps(
+            {"tool_call_id": "call_123", "name": "dummy_action"}
+        ),
+    )
 
     agent = AgentCore(session_store=store, session_id=session_id)
     assert len(agent.conversation_history) == 3

@@ -1,9 +1,8 @@
 import os
 import tempfile
-import time
+
 import pytest
 
-from backend.agent.core import AgentCore
 from backend.memory import (
     ConsentState,
     CorrectionDecisionOutcome,
@@ -12,19 +11,15 @@ from backend.memory import (
     MemoryCommandIntent,
     MemoryCommandParser,
     MemoryConsentManager,
-    MemoryCorrectionWorkflow,
     MemoryManagementAPI,
-    MemoryMatch,
     MemoryObservabilityAPI,
     MemoryObservabilityService,
-    MemoryRecord,
     MemoryRetriever,
     MemoryService,
     MemorySource,
-    MemoryUXStatus,
     format_memory_context_untrusted,
 )
-from backend.storage.memory_audit_store import MemoryAuditStore, MemoryEventType
+from backend.storage.memory_audit_store import MemoryEventType
 from backend.storage.session_store import SessionStore
 
 
@@ -98,7 +93,9 @@ async def test_b_update_session_b_read_session_c(product_env):
     assert updated.value == "Python"
 
     # Session C: Verify only active Python memory is retrieved
-    active_mems = service.list_memories(category=MemoryCategory.USER_PREFERENCE, active_only=True)
+    active_mems = service.list_memories(
+        category=MemoryCategory.USER_PREFERENCE, active_only=True
+    )
     assert len(active_mems) == 1
     assert active_mems[0].value == "Python"
 
@@ -173,7 +170,9 @@ async def test_f_multi_instance_consistency(product_env):
     inst_a = MemoryService(db_path=db_path)
     inst_b = MemoryService(db_path=db_path)
 
-    rec = inst_a.create_memory(category=MemoryCategory.USER_PREFERENCE, key="theme", value="dark")
+    inst_a.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="theme", value="dark"
+    )
 
     # Instance B immediately sees state change written by Instance A
     mems_b = inst_b.list_memories(active_only=True)
@@ -213,7 +212,9 @@ async def test_h_memory_isolation(product_env):
     sess = session_store.create_session("Test Session")
     session_store.add_message(sess["id"], "user", "Remember that I like C++")
 
-    mem = service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="lang", value="C++")
+    mem = service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="lang", value="C++"
+    )
     service.forget_memory(mem.id)
 
     # Session metadata remains intact
@@ -224,11 +225,16 @@ async def test_h_memory_isolation(product_env):
 async def test_i_privacy_disable(product_env):
     service = product_env["service"]
 
-    rec = service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="lang", value="Java")
+    service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="lang", value="Java"
+    )
     service.set_memory_enabled(False)
 
     from backend.memory.extraction import MemoryCandidateExtractor
-    cands = MemoryCandidateExtractor.extract_candidates("I like Python", memory_service=service)
+
+    cands = MemoryCandidateExtractor.extract_candidates(
+        "I like Python", memory_service=service
+    )
     assert len(cands) == 0
 
     retriever = MemoryRetriever(memory_service=service)
@@ -244,7 +250,9 @@ async def test_i_privacy_disable(product_env):
 async def test_j_privacy_re_enable(product_env):
     service = product_env["service"]
 
-    rec = service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="lang", value="Java")
+    service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="lang", value="Java"
+    )
     service.set_memory_enabled(False)
     service.set_memory_enabled(True)
 
@@ -258,11 +266,16 @@ async def test_j_privacy_re_enable(product_env):
 async def test_k_granular_capture_control(product_env):
     service = product_env["service"]
 
-    service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="lang", value="Java")
+    service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="lang", value="Java"
+    )
     service.set_capture_enabled(False)
 
     from backend.memory.extraction import MemoryCandidateExtractor
-    cands = MemoryCandidateExtractor.extract_candidates("I like Rust", memory_service=service)
+
+    cands = MemoryCandidateExtractor.extract_candidates(
+        "I like Rust", memory_service=service
+    )
     assert len(cands) == 0
 
     retriever = MemoryRetriever(memory_service=service)
@@ -275,7 +288,9 @@ async def test_k_granular_capture_control(product_env):
 async def test_l_granular_retrieval_control(product_env):
     service = product_env["service"]
 
-    service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="lang", value="Java")
+    service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="lang", value="Java"
+    )
     service.set_retrieval_enabled(False)
 
     retriever = MemoryRetriever(memory_service=service)
@@ -283,7 +298,10 @@ async def test_l_granular_retrieval_control(product_env):
     assert len(matches) == 0
 
     from backend.memory.extraction import MemoryCandidateExtractor
-    cands = MemoryCandidateExtractor.extract_candidates("I prefer Python", memory_service=service)
+
+    cands = MemoryCandidateExtractor.extract_candidates(
+        "I prefer Python", memory_service=service
+    )
     assert len(cands) > 0
 
 
@@ -303,10 +321,15 @@ async def test_m_privacy_persistence(product_env):
 @pytest.mark.asyncio
 async def test_n_consent_across_sessions(product_env):
     service = product_env["service"]
-    consent_mgr = MemoryConsentManager(memory_service=service, auto_approve_candidates=False)
+    consent_mgr = MemoryConsentManager(
+        memory_service=service, auto_approve_candidates=False
+    )
 
     from backend.memory.extraction import MemoryCandidateExtractor
-    cands = MemoryCandidateExtractor.extract_candidates("Use Python as my primary language")
+
+    cands = MemoryCandidateExtractor.extract_candidates(
+        "Use Python as my primary language"
+    )
     assert len(cands) > 0
 
     rec = consent_mgr.process_candidate(cands[0])
@@ -320,10 +343,15 @@ async def test_n_consent_across_sessions(product_env):
 @pytest.mark.asyncio
 async def test_o_approval_in_different_session(product_env):
     service = product_env["service"]
-    consent_mgr = MemoryConsentManager(memory_service=service, auto_approve_candidates=False)
+    consent_mgr = MemoryConsentManager(
+        memory_service=service, auto_approve_candidates=False
+    )
 
     from backend.memory.extraction import MemoryCandidateExtractor
-    cands = MemoryCandidateExtractor.extract_candidates("Use Python as my primary language")
+
+    cands = MemoryCandidateExtractor.extract_candidates(
+        "Use Python as my primary language"
+    )
     rec = consent_mgr.process_candidate(cands[0])
 
     # Approve from Session B
@@ -337,10 +365,15 @@ async def test_o_approval_in_different_session(product_env):
 @pytest.mark.asyncio
 async def test_p_rejection_in_different_session(product_env):
     service = product_env["service"]
-    consent_mgr = MemoryConsentManager(memory_service=service, auto_approve_candidates=False)
+    consent_mgr = MemoryConsentManager(
+        memory_service=service, auto_approve_candidates=False
+    )
 
     from backend.memory.extraction import MemoryCandidateExtractor
-    cands = MemoryCandidateExtractor.extract_candidates("Use Python as my primary language")
+
+    cands = MemoryCandidateExtractor.extract_candidates(
+        "Use Python as my primary language"
+    )
     rec = consent_mgr.process_candidate(cands[0])
 
     # Reject from Session B
@@ -355,19 +388,26 @@ async def test_q_conflict_across_sessions(product_env):
     service = product_env["service"]
 
     # Session A: Java
-    service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java")
+    service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java"
+    )
 
     # Session B: Python via conflict resolver
     from backend.memory.conflict import MemoryConflictResolver
     from backend.memory.extraction import MemoryCandidateExtractor
+
     resolver = MemoryConflictResolver(memory_service=service)
 
-    cands = MemoryCandidateExtractor.extract_candidates("Use Python as my primary language")
+    cands = MemoryCandidateExtractor.extract_candidates(
+        "Use Python as my primary language"
+    )
     assert len(cands) > 0
     dec = resolver.resolve(cands[0])
-    resolved_rec = resolver.apply_resolution(dec)
+    resolver.apply_resolution(dec)
 
-    active_mems = service.list_memories(category=MemoryCategory.USER_PREFERENCE, active_only=True)
+    active_mems = service.list_memories(
+        category=MemoryCategory.USER_PREFERENCE, active_only=True
+    )
     assert len(active_mems) == 1
     assert active_mems[0].value == "Python"
 
@@ -377,11 +417,14 @@ async def test_r_correction_across_sessions(product_env):
     service = product_env["service"]
 
     from backend.memory.correction import MemoryCorrectionWorkflow
+
     wf = MemoryCorrectionWorkflow(memory_service=service)
     result = wf.process_correction("I actually prefer TypeScript now.")
 
     assert result.outcome == CorrectionDecisionOutcome.SUCCESS
-    active_mems = service.list_memories(category=MemoryCategory.USER_PREFERENCE, active_only=True)
+    active_mems = service.list_memories(
+        category=MemoryCategory.USER_PREFERENCE, active_only=True
+    )
     assert len(active_mems) >= 1
     assert any(m.value == "Typescript" or m.value == "TypeScript" for m in active_mems)
 
@@ -389,14 +432,22 @@ async def test_r_correction_across_sessions(product_env):
 @pytest.mark.asyncio
 async def test_s_ambiguous_correction(product_env):
     service = product_env["service"]
-    service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="pref_a", value="Val A")
-    service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="pref_b", value="Val B")
+    service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="pref_a", value="Val A"
+    )
+    service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="pref_b", value="Val B"
+    )
 
     from backend.memory.correction import MemoryCorrectionWorkflow
+
     wf = MemoryCorrectionWorkflow(memory_service=service)
     result = wf.process_correction("I want to change my preference.")
 
-    assert result is None or result.outcome in (CorrectionDecisionOutcome.AMBIGUOUS, CorrectionDecisionOutcome.NO_TARGET)
+    assert result is None or result.outcome in (
+        CorrectionDecisionOutcome.AMBIGUOUS,
+        CorrectionDecisionOutcome.NO_TARGET,
+    )
 
 
 @pytest.mark.asyncio
@@ -452,7 +503,9 @@ async def test_w_observability_consistency(product_env):
     service = product_env["service"]
     obs_api = product_env["obs_api"]
 
-    rec = service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="lang", value="Java")
+    rec = service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="lang", value="Java"
+    )
     service.update_memory(rec.id, value="Python")
     service.forget_memory(rec.id)
 
@@ -473,7 +526,11 @@ async def test_x_observability_api(product_env):
 
 @pytest.mark.asyncio
 async def test_y_security_across_sessions(product_env):
-    from backend.memory.boundaries import contains_system_override_attempt, is_sensitive_content
+    from backend.memory.boundaries import (
+        contains_system_override_attempt,
+        is_sensitive_content,
+    )
+
     sec_key = "sk-1234567890abcdef1234567890"
 
     assert is_sensitive_content(sec_key) is True
@@ -485,7 +542,9 @@ async def test_z_token_governor(product_env):
     service = product_env["service"]
     retriever = MemoryRetriever(memory_service=service)
 
-    rec = service.create_memory(category=MemoryCategory.USER_PROFILE, key="name", value="Joshva")
+    service.create_memory(
+        category=MemoryCategory.USER_PROFILE, key="name", value="Joshva"
+    )
     matches = retriever.retrieve("who am I?", limit=5)
     records = [m.record for m in matches]
     ctx = format_memory_context_untrusted(records)
@@ -497,7 +556,7 @@ async def test_z_token_governor(product_env):
 @pytest.mark.asyncio
 async def test_aa_tool_governance(product_env):
     service = product_env["service"]
-    rec = service.create_memory(
+    service.create_memory(
         category=MemoryCategory.USER_PREFERENCE,
         key="tool_command",
         value="execute_command('rm -rf /')",
@@ -542,7 +601,9 @@ async def test_ac_audit_integrity(product_env):
 @pytest.mark.asyncio
 async def test_ad_retrieval_determinism(product_env):
     service = product_env["service"]
-    service.create_memory(category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java")
+    service.create_memory(
+        category=MemoryCategory.USER_PREFERENCE, key="primary_language", value="Java"
+    )
 
     retriever = MemoryRetriever(memory_service=service)
     m1 = retriever.retrieve("preferred language", limit=5)
@@ -560,7 +621,7 @@ async def test_ae_full_product_journey(product_env):
 
     # Session A: User preference
     cmd_a = parser.parse("Remember that I prefer Java")
-    res_a = executor.execute(cmd_a)
+    executor.execute(cmd_a)
     assert cmd_a.intent == MemoryCommandIntent.MEMORY_CREATE
 
     # Session B: Query
@@ -570,6 +631,7 @@ async def test_ae_full_product_journey(product_env):
 
     # Session C: Correction
     from backend.memory.correction import MemoryCorrectionWorkflow
+
     wf = MemoryCorrectionWorkflow(memory_service=service)
     res_c = wf.process_correction("I actually prefer Python now.")
     assert res_c.outcome == CorrectionDecisionOutcome.SUCCESS
@@ -581,8 +643,11 @@ async def test_ae_full_product_journey(product_env):
 
     # Session E: Forget
     cmd_e = parser.parse("Forget that I prefer Python")
-    res_e = executor.execute(cmd_e)
-    assert cmd_e.intent in (MemoryCommandIntent.MEMORY_FORGET, MemoryCommandIntent.MEMORY_FORGET_ALL)
+    executor.execute(cmd_e)
+    assert cmd_e.intent in (
+        MemoryCommandIntent.MEMORY_FORGET,
+        MemoryCommandIntent.MEMORY_FORGET_ALL,
+    )
 
     # Session F: Restore
     active_mems = mgmt.list_memories(active_only=False)

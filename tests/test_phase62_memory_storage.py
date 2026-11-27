@@ -3,6 +3,7 @@ import tempfile
 import time
 
 import pytest
+
 from backend.memory import (
     MemoryCategory,
     MemoryRecord,
@@ -34,7 +35,9 @@ def temp_db_path():
 def test_db_initialization_and_schema(memory_store):
     """1 & 2. Verifies initialization and table/index schema creation."""
     conn = memory_store._get_connection()
-    cursor = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='memories'")
+    cursor = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='memories'"
+    )
     assert cursor.fetchone() is not None
 
     cursor = conn.execute("PRAGMA table_info(memories)")
@@ -140,7 +143,7 @@ def test_duplicate_logical_key_behaviour(memory_store):
     assert memory_store.count_memories() == 1
 
     r2 = MemoryRecord(
-        id="mem-id-2", # Different ID, same (category, key)
+        id="mem-id-2",  # Different ID, same (category, key)
         category=MemoryCategory.USER_FACT,
         key="employer",
         value="Company B",
@@ -162,16 +165,34 @@ def test_multiple_categories_and_filtering(memory_store):
     """15 & 16. Verifies handling multiple records and filtering by category."""
     now = time.time()
     r1 = MemoryRecord(
-        id="m1", category=MemoryCategory.USER_PROFILE, key="name", value="Alice",
-        source=MemorySource.EXPLICIT_USER_INPUT, confidence=1.0, created_at=now, updated_at=now
+        id="m1",
+        category=MemoryCategory.USER_PROFILE,
+        key="name",
+        value="Alice",
+        source=MemorySource.EXPLICIT_USER_INPUT,
+        confidence=1.0,
+        created_at=now,
+        updated_at=now,
     )
     r2 = MemoryRecord(
-        id="m2", category=MemoryCategory.CONTEXT_RULE, key="format", value="json",
-        source=MemorySource.EXPLICIT_USER_INPUT, confidence=1.0, created_at=now, updated_at=now
+        id="m2",
+        category=MemoryCategory.CONTEXT_RULE,
+        key="format",
+        value="json",
+        source=MemorySource.EXPLICIT_USER_INPUT,
+        confidence=1.0,
+        created_at=now,
+        updated_at=now,
     )
     r3 = MemoryRecord(
-        id="m3", category=MemoryCategory.USER_PROFILE, key="location", value="NY",
-        source=MemorySource.EXPLICIT_USER_INPUT, confidence=1.0, created_at=now, updated_at=now
+        id="m3",
+        category=MemoryCategory.USER_PROFILE,
+        key="location",
+        value="NY",
+        source=MemorySource.EXPLICIT_USER_INPUT,
+        confidence=1.0,
+        created_at=now,
+        updated_at=now,
     )
 
     memory_store.save_memory(r1)
@@ -289,16 +310,34 @@ def test_deterministic_ordering(memory_store):
     """23. Verifies listing memories returns deterministic ordering (updated_at DESC, id ASC)."""
     t0 = 1000.0
     r1 = MemoryRecord(
-        id="a-mem", category=MemoryCategory.USER_FACT, key="k1", value="v1",
-        source=MemorySource.EXPLICIT_USER_INPUT, confidence=1.0, created_at=t0, updated_at=t0 + 10
+        id="a-mem",
+        category=MemoryCategory.USER_FACT,
+        key="k1",
+        value="v1",
+        source=MemorySource.EXPLICIT_USER_INPUT,
+        confidence=1.0,
+        created_at=t0,
+        updated_at=t0 + 10,
     )
     r2 = MemoryRecord(
-        id="b-mem", category=MemoryCategory.USER_FACT, key="k2", value="v2",
-        source=MemorySource.EXPLICIT_USER_INPUT, confidence=1.0, created_at=t0, updated_at=t0 + 20
+        id="b-mem",
+        category=MemoryCategory.USER_FACT,
+        key="k2",
+        value="v2",
+        source=MemorySource.EXPLICIT_USER_INPUT,
+        confidence=1.0,
+        created_at=t0,
+        updated_at=t0 + 20,
     )
     r3 = MemoryRecord(
-        id="c-mem", category=MemoryCategory.USER_FACT, key="k3", value="v3",
-        source=MemorySource.EXPLICIT_USER_INPUT, confidence=1.0, created_at=t0, updated_at=t0 + 5
+        id="c-mem",
+        category=MemoryCategory.USER_FACT,
+        key="k3",
+        value="v3",
+        source=MemorySource.EXPLICIT_USER_INPUT,
+        confidence=1.0,
+        created_at=t0,
+        updated_at=t0 + 5,
     )
 
     memory_store.save_memory(r1)

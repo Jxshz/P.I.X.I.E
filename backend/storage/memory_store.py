@@ -1,16 +1,14 @@
-import json
 import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any
 
 from backend.memory.boundaries import MemoryBoundaryValidator
 from backend.memory.models import (
     MemoryCategory,
     MemoryRecord,
     MemorySource,
-    MemoryValidationError,
 )
 
 
@@ -20,7 +18,7 @@ class MemoryStore:
     Decoupled from SessionStore and session history.
     """
 
-    def __init__(self, db_path: Optional[str] = None):
+    def __init__(self, db_path: str | None = None):
         if db_path is None:
             db_path = str(Path(__file__).parent / "memory.db")
         self.db_path = db_path
@@ -30,9 +28,7 @@ class MemoryStore:
 
         if self._is_memory:
             # Shared connection for in-memory database across threads in testing
-            self._shared_conn = sqlite3.connect(
-                self.db_path, check_same_thread=False
-            )
+            self._shared_conn = sqlite3.connect(self.db_path, check_same_thread=False)
             self._shared_conn.row_factory = sqlite3.Row
             self._init_db(self._shared_conn)
         else:
@@ -107,7 +103,9 @@ class MemoryStore:
             confidence=float(data["confidence"]),
             created_at=float(data["created_at"]),
             updated_at=float(data["updated_at"]),
-            expires_at=float(data["expires_at"]) if data.get("expires_at") is not None else None,
+            expires_at=float(data["expires_at"])
+            if data.get("expires_at") is not None
+            else None,
             is_active=bool(data["is_active"]),
             metadata_json=data.get("metadata_json"),
         )
@@ -120,7 +118,11 @@ class MemoryStore:
         """
         # Validate record and boundary constraints before starting transaction
         record.validate()
-        cat_enum = record.category if isinstance(record.category, MemoryCategory) else MemoryCategory(record.category)
+        cat_enum = (
+            record.category
+            if isinstance(record.category, MemoryCategory)
+            else MemoryCategory(record.category)
+        )
         MemoryBoundaryValidator.validate_memory_candidate(
             key=record.key,
             value=record.value,
@@ -215,7 +217,7 @@ class MemoryStore:
             conn.rollback()
             raise
 
-    def get_memory(self, memory_id: str) -> Optional[MemoryRecord]:
+    def get_memory(self, memory_id: str) -> MemoryRecord | None:
         """Retrieves a MemoryRecord by its unique ID."""
         conn = self._get_connection()
         cursor = conn.execute(
@@ -233,10 +235,12 @@ class MemoryStore:
         return self._record_from_row(row)
 
     def get_memory_by_key(
-        self, category: Union[MemoryCategory, str], key: str, active_only: bool = True
-    ) -> Optional[MemoryRecord]:
+        self, category: MemoryCategory | str, key: str, active_only: bool = True
+    ) -> MemoryRecord | None:
         """Retrieves a MemoryRecord by category and logical key."""
-        cat_str = category.value if isinstance(category, MemoryCategory) else str(category)
+        cat_str = (
+            category.value if isinstance(category, MemoryCategory) else str(category)
+        )
         conn = self._get_connection()
         if active_only:
             now = time.time()
@@ -271,22 +275,28 @@ class MemoryStore:
 
     def list_memories(
         self,
-        category: Optional[Union[MemoryCategory, str]] = None,
+        category: MemoryCategory | str | None = None,
         active_only: bool = True,
         limit: int = 100,
-    ) -> List[MemoryRecord]:
+    ) -> list[MemoryRecord]:
         """
         Lists MemoryRecords ordered deterministically by updated_at DESC, id ASC.
         Filters by category and active/expiration state if specified.
         """
         conn = self._get_connection()
         now = time.time()
-        query_parts = ["SELECT id, category, key, value, source, confidence, created_at, updated_at, expires_at, is_active, metadata_json FROM memories"]
+        query_parts = [
+            "SELECT id, category, key, value, source, confidence, created_at, updated_at, expires_at, is_active, metadata_json FROM memories"
+        ]
         conditions = []
-        params: List[Any] = []
+        params: list[Any] = []
 
         if category is not None:
-            cat_str = category.value if isinstance(category, MemoryCategory) else str(category)
+            cat_str = (
+                category.value
+                if isinstance(category, MemoryCategory)
+                else str(category)
+            )
             conditions.append("category = ?")
             params.append(cat_str)
 
@@ -316,7 +326,9 @@ class MemoryStore:
             if hard_delete:
                 cursor = conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
             else:
-                cursor = conn.execute("UPDATE memories SET is_active = 0 WHERE id = ?", (memory_id,))
+                cursor = conn.execute(
+                    "UPDATE memories SET is_active = 0 WHERE id = ?", (memory_id,)
+                )
             conn.commit()
             return cursor.rowcount > 0
         except Exception:

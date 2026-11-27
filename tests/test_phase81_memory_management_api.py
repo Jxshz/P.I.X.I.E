@@ -1,12 +1,12 @@
 import os
 import tempfile
 import time
+
 import pytest
 
 from backend.memory import (
     MemoryCategory,
     MemoryManagementAPI,
-    MemoryRecord,
     MemoryService,
     MemorySource,
     MemoryValidationError,
@@ -115,13 +115,19 @@ def test_forget_and_reactivate_memory(temp_management_api):
 
     # Soft-deactivate (forget)
     assert api.forget_memory(created.id) is True
-    assert api.get_memory_by_key(MemoryCategory.USER_PROFILE, "role", active_only=True) is None
+    assert (
+        api.get_memory_by_key(MemoryCategory.USER_PROFILE, "role", active_only=True)
+        is None
+    )
 
     # Reactivate
     reactivated = api.reactivate_memory(created.id)
     assert reactivated is not None
     assert reactivated.is_active is True
-    assert api.get_memory_by_key(MemoryCategory.USER_PROFILE, "role", active_only=True) is not None
+    assert (
+        api.get_memory_by_key(MemoryCategory.USER_PROFILE, "role", active_only=True)
+        is not None
+    )
 
 
 def test_permanently_delete_memory(temp_management_api):

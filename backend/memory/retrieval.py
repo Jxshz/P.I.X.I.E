@@ -2,7 +2,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any
 
 from backend.memory.boundaries import is_sensitive_content
 from backend.memory.models import MemoryCategory, MemoryRecord, MemorySource
@@ -22,12 +22,13 @@ class MemoryMatch:
     Result of a memory retrieval query, exposing the matched record,
     calculated relevance score, and human-readable match signals.
     """
+
     record: MemoryRecord
     relevance_score: float
-    matched_signals: List[str] = field(default_factory=list)
+    matched_signals: list[str] = field(default_factory=list)
 
 
-def _tokenize(text: str) -> Set[str]:
+def _tokenize(text: str) -> set[str]:
     """Tokenizes and normalizes text into a set of lowercased alphanumeric words."""
     if not text:
         return set()
@@ -37,22 +38,32 @@ def _tokenize(text: str) -> Set[str]:
 
 # Intent Patterns for Query Intent Classification
 PROFILE_INTENT_PATTERNS = [
-    re.compile(r"(?i)\b(my\s+name|who\s+am\s+i|my\s+goal|my\s+occupation|my\s+job|my\s+location|where\s+do\s+i\s+live|my\s+identity)\b"),
+    re.compile(
+        r"(?i)\b(my\s+name|who\s+am\s+i|my\s+goal|my\s+occupation|my\s+job|my\s+location|where\s+do\s+i\s+live|my\s+identity)\b"
+    ),
     re.compile(r"(?i)\b(name\?|name\s+is\?|who\s+i\s+am)\b"),
 ]
 
 PREFERENCE_INTENT_PATTERNS = [
-    re.compile(r"(?i)\b(how\s+should\s+you\s+explain|what\s+language|preferred\s+language|primary\s+language|my\s+preference|coding\s+language|favorite|prefer)\b"),
-    re.compile(r"(?i)\b(what\s+language\s+should\s+we\s+use|how\s+do\s+i\s+like|style)\b"),
+    re.compile(
+        r"(?i)\b(how\s+should\s+you\s+explain|what\s+language|preferred\s+language|primary\s+language|my\s+preference|coding\s+language|favorite|prefer)\b"
+    ),
+    re.compile(
+        r"(?i)\b(what\s+language\s+should\s+we\s+use|how\s+do\s+i\s+like|style)\b"
+    ),
 ]
 
 RULE_INTENT_PATTERNS = [
-    re.compile(r"(?i)\b(format\s+answers|how\s+to\s+format|always\s+explain|never\s+use|coding\s+rule|instructions|remember\s+how\s+i\s+want)\b"),
+    re.compile(
+        r"(?i)\b(format\s+answers|how\s+to\s+format|always\s+explain|never\s+use|coding\s+rule|instructions|remember\s+how\s+i\s+want)\b"
+    ),
     re.compile(r"(?i)\b(always|never)\b"),
 ]
 
 FACT_INTENT_PATTERNS = [
-    re.compile(r"(?i)\b(what\s+facts|what\s+do\s+you\s+know|my\s+background|facts\s+about\s+me)\b"),
+    re.compile(
+        r"(?i)\b(what\s+facts|what\s+do\s+you\s+know|my\s+background|facts\s+about\s+me)\b"
+    ),
 ]
 
 
@@ -63,7 +74,7 @@ class QueryIntentAnalyzer:
     """
 
     @staticmethod
-    def analyze_intent(query: str) -> Dict[MemoryCategory, float]:
+    def analyze_intent(query: str) -> dict[MemoryCategory, float]:
         """
         Analyzes query intent and returns category boost weights.
         """
@@ -71,27 +82,37 @@ class QueryIntentAnalyzer:
             return {}
 
         query_clean = query.lower().strip()
-        boosts: Dict[MemoryCategory, float] = {}
+        boosts: dict[MemoryCategory, float] = {}
 
         for p in PROFILE_INTENT_PATTERNS:
             if p.search(query_clean):
-                boosts[MemoryCategory.USER_PROFILE] = boosts.get(MemoryCategory.USER_PROFILE, 0.0) + 1.5
+                boosts[MemoryCategory.USER_PROFILE] = (
+                    boosts.get(MemoryCategory.USER_PROFILE, 0.0) + 1.5
+                )
                 break
 
         for p in PREFERENCE_INTENT_PATTERNS:
             if p.search(query_clean):
-                boosts[MemoryCategory.USER_PREFERENCE] = boosts.get(MemoryCategory.USER_PREFERENCE, 0.0) + 1.5
+                boosts[MemoryCategory.USER_PREFERENCE] = (
+                    boosts.get(MemoryCategory.USER_PREFERENCE, 0.0) + 1.5
+                )
                 break
 
         for p in RULE_INTENT_PATTERNS:
             if p.search(query_clean):
-                boosts[MemoryCategory.CONTEXT_RULE] = boosts.get(MemoryCategory.CONTEXT_RULE, 0.0) + 1.5
-                boosts[MemoryCategory.USER_PREFERENCE] = boosts.get(MemoryCategory.USER_PREFERENCE, 0.0) + 0.5
+                boosts[MemoryCategory.CONTEXT_RULE] = (
+                    boosts.get(MemoryCategory.CONTEXT_RULE, 0.0) + 1.5
+                )
+                boosts[MemoryCategory.USER_PREFERENCE] = (
+                    boosts.get(MemoryCategory.USER_PREFERENCE, 0.0) + 0.5
+                )
                 break
 
         for p in FACT_INTENT_PATTERNS:
             if p.search(query_clean):
-                boosts[MemoryCategory.USER_FACT] = boosts.get(MemoryCategory.USER_FACT, 0.0) + 1.5
+                boosts[MemoryCategory.USER_FACT] = (
+                    boosts.get(MemoryCategory.USER_FACT, 0.0) + 1.5
+                )
                 break
 
         return boosts
@@ -106,10 +127,10 @@ class MemoryRetriever:
 
     def __init__(
         self,
-        memory_service: Optional[MemoryService] = None,
-        memory_store: Optional[MemoryStore] = None,
-        db_path: Optional[str] = None,
-        observability: Optional[Any] = None,
+        memory_service: MemoryService | None = None,
+        memory_store: MemoryStore | None = None,
+        db_path: str | None = None,
+        observability: Any | None = None,
     ):
         if memory_service:
             self.service = memory_service
@@ -117,7 +138,9 @@ class MemoryRetriever:
             self.service = MemoryService(memory_store=memory_store)
         else:
             self.service = MemoryService(db_path=db_path)
-        self.observability = observability or getattr(self.service, "observability", None)
+        self.observability = observability or getattr(
+            self.service, "observability", None
+        )
         self.last_retrieval_failed = False
 
     @property
@@ -129,15 +152,15 @@ class MemoryRetriever:
         self,
         query: str,
         record: MemoryRecord,
-        category_filter: Optional[Union[MemoryCategory, str]] = None,
-        intent_boosts: Optional[Dict[MemoryCategory, float]] = None,
-        now: Optional[float] = None,
+        category_filter: MemoryCategory | str | None = None,
+        intent_boosts: dict[MemoryCategory, float] | None = None,
+        now: float | None = None,
     ) -> MemoryMatch:
         """
         Calculates a deterministic relevance score for a MemoryRecord against a query string.
         """
         now = now or time.time()
-        matched_signals: List[str] = []
+        matched_signals: list[str] = []
         score = 0.0
 
         query_clean = query.lower().strip()
@@ -168,13 +191,17 @@ class MemoryRetriever:
         if key_overlap:
             key_token_score = len(key_overlap) * 1.0
             score += key_token_score
-            matched_signals.append(f"key_tokens_matched:{','.join(sorted(key_overlap))}")
+            matched_signals.append(
+                f"key_tokens_matched:{','.join(sorted(key_overlap))}"
+            )
             has_query_signal = True
 
         if val_overlap:
             val_token_score = len(val_overlap) * 0.5
             score += val_token_score
-            matched_signals.append(f"value_tokens_matched:{','.join(sorted(val_overlap))}")
+            matched_signals.append(
+                f"value_tokens_matched:{','.join(sorted(val_overlap))}"
+            )
             has_query_signal = True
 
         # 3. Substring / phrase match in value
@@ -191,7 +218,11 @@ class MemoryRetriever:
             has_query_signal = True
 
         if category_filter:
-            cat_str = category_filter.value if isinstance(category_filter, MemoryCategory) else str(category_filter)
+            cat_str = (
+                category_filter.value
+                if isinstance(category_filter, MemoryCategory)
+                else str(category_filter)
+            )
             if record.category.value == cat_str:
                 score += 0.5
                 matched_signals.append(f"category_match:{cat_str}")
@@ -235,11 +266,11 @@ class MemoryRetriever:
     def retrieve(
         self,
         query: str,
-        category: Optional[Union[MemoryCategory, str]] = None,
+        category: MemoryCategory | str | None = None,
         limit: int = DEFAULT_RETRIEVAL_LIMIT,
         min_confidence: float = 0.0,
         min_score: float = 0.1,
-    ) -> List[MemoryMatch]:
+    ) -> list[MemoryMatch]:
         """
         Retrieves relevant, active, non-expired memory records ranked deterministically.
         Strictly read-only and fail-safe.
@@ -248,7 +279,11 @@ class MemoryRetriever:
         if not query or not isinstance(query, str) or not query.strip():
             return []
 
-        if self.service and hasattr(self.service, "is_retrieval_enabled") and not self.service.is_retrieval_enabled():
+        if (
+            self.service
+            and hasattr(self.service, "is_retrieval_enabled")
+            and not self.service.is_retrieval_enabled()
+        ):
             return []
 
         try:
@@ -259,11 +294,13 @@ class MemoryRetriever:
             intent_boosts = QueryIntentAnalyzer.analyze_intent(safe_query)
 
             # Fetch candidate active memories from MemoryService
-            candidates = self.service.list_memories(category=category, active_only=True, limit=200)
+            candidates = self.service.list_memories(
+                category=category, active_only=True, limit=200
+            )
 
             now = time.time()
-            valid_matches: List[MemoryMatch] = []
-            seen_logical_keys: Dict[str, MemoryMatch] = {}
+            valid_matches: list[MemoryMatch] = []
+            seen_logical_keys: dict[str, MemoryMatch] = {}
 
             for record in candidates:
                 # Exclude inactive memories
@@ -279,11 +316,17 @@ class MemoryRetriever:
                     continue
 
                 # Defense-in-depth: Exclude secrets/sensitive content
-                if is_sensitive_content(record.key) or is_sensitive_content(record.value):
+                if is_sensitive_content(record.key) or is_sensitive_content(
+                    record.value
+                ):
                     continue
 
                 match = self.calculate_relevance(
-                    safe_query, record, category_filter=category, intent_boosts=intent_boosts, now=now
+                    safe_query,
+                    record,
+                    category_filter=category,
+                    intent_boosts=intent_boosts,
+                    now=now,
                 )
 
                 if match.relevance_score < min_score or not match.matched_signals:
@@ -308,9 +351,12 @@ class MemoryRetriever:
             )
 
             # Diversity selection if result set is large and limit >= 3
-            final_selection = self._apply_diversity_selection(valid_matches, safe_limit)[:safe_limit]
+            final_selection = self._apply_diversity_selection(
+                valid_matches, safe_limit
+            )[:safe_limit]
             if self.observability:
                 from backend.storage.memory_audit_store import MemoryEventType
+
                 if final_selection:
                     self.observability.record_event(
                         MemoryEventType.MEMORY_RETRIEVED,
@@ -318,11 +364,15 @@ class MemoryRetriever:
                             "selected_count": len(final_selection),
                             "max_score": final_selection[0].relevance_score,
                             "selected_ids": [m.record.id for m in final_selection],
-                            "categories": [m.record.category.value for m in final_selection],
+                            "categories": [
+                                m.record.category.value for m in final_selection
+                            ],
                         },
                     )
                 else:
-                    self.observability.record_event(MemoryEventType.MEMORY_RETRIEVAL_EMPTY)
+                    self.observability.record_event(
+                        MemoryEventType.MEMORY_RETRIEVAL_EMPTY
+                    )
 
             return final_selection
 
@@ -330,11 +380,16 @@ class MemoryRetriever:
             self.last_retrieval_failed = True
             if self.observability:
                 from backend.storage.memory_audit_store import MemoryEventType
-                self.observability.record_event(MemoryEventType.MEMORY_RETRIEVAL_FAILED, reason=str(e))
+
+                self.observability.record_event(
+                    MemoryEventType.MEMORY_RETRIEVAL_FAILED, reason=str(e)
+                )
             logger.warning(f"Fail-safe memory retrieval fallback triggered: {e}")
             return []
 
-    def _apply_diversity_selection(self, sorted_matches: List[MemoryMatch], limit: int) -> List[MemoryMatch]:
+    def _apply_diversity_selection(
+        self, sorted_matches: list[MemoryMatch], limit: int
+    ) -> list[MemoryMatch]:
         """
         Ensures final results contain a balanced mix across categories if multiple distinct categories exist.
         Never displaces top 2 highest scoring matches.
@@ -342,8 +397,8 @@ class MemoryRetriever:
         if len(sorted_matches) <= limit or limit < 3:
             return sorted_matches[:limit]
 
-        selected: List[MemoryMatch] = []
-        selected_ids: Set[str] = set()
+        selected: list[MemoryMatch] = []
+        selected_ids: set[str] = set()
 
         # Always retain top 2 highest scoring matches regardless of category
         for m in sorted_matches[:2]:
@@ -355,7 +410,10 @@ class MemoryRetriever:
         for m in sorted_matches[2:]:
             if len(selected) >= limit:
                 break
-            if m.record.category not in existing_cats and m.record.id not in selected_ids:
+            if (
+                m.record.category not in existing_cats
+                and m.record.id not in selected_ids
+            ):
                 selected.append(m)
                 selected_ids.add(m.record.id)
                 existing_cats.add(m.record.category)
@@ -368,7 +426,9 @@ class MemoryRetriever:
                 selected.append(m)
                 selected_ids.add(m.record.id)
 
-        selected.sort(key=lambda m: (-m.relevance_score, -m.record.updated_at, m.record.id))
+        selected.sort(
+            key=lambda m: (-m.relevance_score, -m.record.updated_at, m.record.id)
+        )
         return selected
 
     def close(self) -> None:

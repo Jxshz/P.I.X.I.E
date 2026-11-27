@@ -1,11 +1,10 @@
-import json
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 from fastapi.testclient import TestClient
 
-import backend.main as main_module
-from backend.main import app
 from backend.agent.session_manager import SessionManager
+from backend.main import app
 from backend.storage.session_store import SessionStore
 
 
@@ -28,7 +27,9 @@ def mock_groq():
         client_instance = MagicMock()
         mock_groq_cls.return_value = client_instance
 
-        def make_completion(content_text="Mocked response for 5.3.2 UI Refinement test."):
+        def make_completion(
+            content_text="Mocked response for 5.3.2 UI Refinement test.",
+        ):
             mock_comp = MagicMock()
             mock_choice = MagicMock()
             mock_msg = MagicMock()
@@ -40,7 +41,11 @@ def mock_groq():
             return mock_comp
 
         async def async_create(**kwargs):
-            resp_text = getattr(client_instance, "_custom_response", "Mocked response for 5.3.2 UI Refinement test.")
+            resp_text = getattr(
+                client_instance,
+                "_custom_response",
+                "Mocked response for 5.3.2 UI Refinement test.",
+            )
             return make_completion(resp_text)
 
         client_instance.chat.completions.create = AsyncMock(side_effect=async_create)
@@ -101,7 +106,7 @@ def test_6_new_chat_functional(client):
 
 # 7. Session switching remains functional.
 def test_7_session_switching_functional(client):
-    s1 = client.post("/sessions", json={"title": "S1"}).json()
+    client.post("/sessions", json={"title": "S1"}).json()
     s2 = client.post("/sessions", json={"title": "S2"}).json()
     res = client.get(f"/sessions/{s2['id']}")
     assert res.status_code == 200
@@ -194,7 +199,9 @@ def test_16_voice_continues_using_current_session_id(client, mock_groq):
 # 17. /confirm continues using currentSessionId.
 def test_17_confirm_continues_using_current_session_id(client):
     s = client.post("/sessions", json={"title": "Confirm Session"}).json()["id"]
-    res = client.post("/confirm", json={"confirmation_id": "c1", "approved": True, "session_id": s})
+    res = client.post(
+        "/confirm", json={"confirmation_id": "c1", "approved": True, "session_id": s}
+    )
     assert res.status_code == 200
 
 

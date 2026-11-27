@@ -1,0 +1,95 @@
+"""
+OAuth 2.0 flow abstraction for Gmail API.
+Ensures tokens are managed securely without polluting application memory.
+"""
+
+import json
+import os
+from pathlib import Path
+
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+
+from .scopes import GMAIL_SCOPES
+
+
+class GmailAuthenticator:
+    """Manages the lifecycle of Gmail OAuth2 credentials securely."""
+
+    def __init__(self, token_path: str = ".gmail_token.json"):
+        # We store the token in the root of the project to isolate from SQLite state
+        self.token_path = Path(token_path).resolve()
+
+    def _get_client_config(self) -> dict:
+        """Constructs the client config from environment variables."""
+        client_id = os.getenv("GMAIL_CLIENT_ID")
+        client_secret = os.getenv("GMAIL_CLIENT_SECRET")
+
+        if not client_id or not client_secret:
+            raise ValueError(
+                "GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET must be set in the environment."
+            )
+
+        return {
+            "installed": {
+                "client_id": client_id,
+                "project_id": "pixie-gmail-integration",
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+                "client_secret": client_secret,
+                "redirect_uris": ["http://localhost"],
+            }
+        }
+
+    def _load_credentials(self) -> Credentials | None:
+        """Loads existing credentials from the secure local file."""
+        if self.token_path.exists():
+            try:
+                # Enforce file permissions check (skip on Windows, but this is a macOS target)
+                if hasattr(os, "stat"):
+                    st_mode = os.stat(self.token_path).st_mode
+                    # Check if others have read/write/execute permissions (0o077)
+                    if st_mode & 0o077:
+                        # Log a warning or automatically fix it. Let's fix it.
+                        self.token_path.chmod(0o600)
+
+                with open(self.token_path, "r", encoding="utf-8") as f:
+                    creds_data = json.load(f)
+                    return Credentials.from_authorized_user_info(
+                        creds_data, GMAIL_SCOPES
+                    )
+            except Exception:
+                return None
+        return None
+
+    def _save_credentials(self, creds: Credentials) -> None:
+        """Saves the credentials to the secure local file with restrictive permissions."""
+        with open(self.token_path, "w", encoding="utf-8") as f:
+            f.write(creds.to_json())
+
+        # Enforce 0o600 permissions so only the owner can read/write the token
+        if hasattr(os, "chmod"):
+            self.token_path.chmod(0o600)
+
+    def get_credentials(self) -> Credentials:
+        """
+        Retrieves valid Gmail credentials.
+        Refreshes them if expired. Initiates the OAuth flow if they don't exist.
+        """
+        creds = self._load_credentials()
+
+        if not creds or not creds.valid:
+            if creds and creds.expired and creds.refresh_token:
+                creds.refresh(Request())
+            else:
+                client_config = self._get_client_config()
+                flow = InstalledAppFlow.from_client_config(client_config, GMAIL_SCOPES)
+                # Run local server on port 0 to find a free port
+                creds = flow.run_local_server(port=0)
+
+            # Save the valid credentials
+            self._save_credentials(creds)
+
+        return creds

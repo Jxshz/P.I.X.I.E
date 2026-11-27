@@ -1,8 +1,6 @@
-import json
-import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Union
+from typing import Any
 
 from backend.memory.boundaries import (
     contains_system_override_attempt,
@@ -30,7 +28,7 @@ class MemoryUXStatus(str, Enum):
     UNKNOWN = "UNKNOWN"
 
 
-def format_confidence_level(confidence: Optional[float]) -> str:
+def format_confidence_level(confidence: float | None) -> str:
     """
     Converts floating-point confidence scores into stable human-readable levels:
     0.00–0.39 -> Low
@@ -46,7 +44,7 @@ def format_confidence_level(confidence: Optional[float]) -> str:
     return "High"
 
 
-def format_provenance_source(source: Optional[Union[MemorySource, str]]) -> str:
+def format_provenance_source(source: MemorySource | str | None) -> str:
     """
     Converts internal memory source provenance into natural user explanations.
     """
@@ -67,13 +65,13 @@ class MemoryUXResponse:
     intent: MemoryCommandIntent
     status: MemoryUXStatus
     response_text: str
-    memories: List[Dict[str, Any]] = field(default_factory=list)
-    actions: List[Dict[str, str]] = field(default_factory=list)
+    memories: list[dict[str, Any]] = field(default_factory=list)
+    actions: list[dict[str, str]] = field(default_factory=list)
     confirmation_required: bool = False
-    confirmation_token: Optional[str] = None
-    explanation: Optional[Dict[str, Any]] = None
-    error: Optional[str] = None
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    confirmation_token: str | None = None
+    explanation: dict[str, Any] | None = None
+    error: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
     def status_description(self) -> str:
@@ -108,7 +106,11 @@ class MemoryUXFormatter:
 
         # 1. Security Violation / Rejection
         if not result.success and "Security Violation" in (result.message or ""):
-            safe_msg = "I can't save that because it appears to contain sensitive credential information." if "sensitive" in result.message.lower() else "I can't process that as a memory instruction."
+            safe_msg = (
+                "I can't save that because it appears to contain sensitive credential information."
+                if "sensitive" in result.message.lower()
+                else "I can't process that as a memory instruction."
+            )
             return MemoryUXResponse(
                 intent=result.intent,
                 status=MemoryUXStatus.SECURITY_REJECTED,
@@ -117,7 +119,10 @@ class MemoryUXFormatter:
             )
 
         # 2. Destructive Bulk Deletion Confirmation Required
-        if result.confirmation_required and result.intent == MemoryCommandIntent.MEMORY_FORGET_ALL:
+        if (
+            result.confirmation_required
+            and result.intent == MemoryCommandIntent.MEMORY_FORGET_ALL
+        ):
             prompt_text = (
                 "This will remove all active memories.\n"
                 "Please confirm if you'd like me to continue.\n\n"
@@ -154,14 +159,22 @@ class MemoryUXFormatter:
                 msg = self._sanitize_error(result.message)
             return MemoryUXResponse(
                 intent=result.intent,
-                status=MemoryUXStatus.ERROR if result.intent not in (MemoryCommandIntent.MEMORY_SEARCH, MemoryCommandIntent.MEMORY_UPDATE) else MemoryUXStatus.EMPTY,
+                status=MemoryUXStatus.ERROR
+                if result.intent
+                not in (
+                    MemoryCommandIntent.MEMORY_SEARCH,
+                    MemoryCommandIntent.MEMORY_UPDATE,
+                )
+                else MemoryUXStatus.EMPTY,
                 response_text=msg,
                 error=msg,
             )
 
         # 5. MEMORY_LIST
         if result.intent == MemoryCommandIntent.MEMORY_LIST:
-            recs: List[MemoryRecord] = result.data if isinstance(result.data, list) else []
+            recs: list[MemoryRecord] = (
+                result.data if isinstance(result.data, list) else []
+            )
             if not recs:
                 return MemoryUXResponse(
                     intent=result.intent,
@@ -172,8 +185,15 @@ class MemoryUXFormatter:
             return self._format_list_response(recs, result.intent)
 
         # 6. MEMORY_SEARCH / MEMORY_LOOKUP
-        if result.intent in (MemoryCommandIntent.MEMORY_SEARCH, MemoryCommandIntent.MEMORY_LOOKUP):
-            recs = result.data if isinstance(result.data, list) else ([result.data] if isinstance(result.data, MemoryRecord) else [])
+        if result.intent in (
+            MemoryCommandIntent.MEMORY_SEARCH,
+            MemoryCommandIntent.MEMORY_LOOKUP,
+        ):
+            recs = (
+                result.data
+                if isinstance(result.data, list)
+                else ([result.data] if isinstance(result.data, MemoryRecord) else [])
+            )
             if not recs:
                 return MemoryUXResponse(
                     intent=result.intent,
@@ -187,7 +207,11 @@ class MemoryUXFormatter:
         if result.intent == MemoryCommandIntent.MEMORY_CREATE:
             rec = result.data if isinstance(result.data, MemoryRecord) else None
             val_str = self._sanitize_value(rec.value) if rec else ""
-            msg = f"I'll remember that you prefer {val_str}." if val_str else "I'll remember that."
+            msg = (
+                f"I'll remember that you prefer {val_str}."
+                if val_str
+                else "I'll remember that."
+            )
             return MemoryUXResponse(
                 intent=result.intent,
                 status=MemoryUXStatus.SUCCESS,
@@ -197,7 +221,11 @@ class MemoryUXFormatter:
 
         # 8. MEMORY_UPDATE (Correction)
         if result.intent == MemoryCommandIntent.MEMORY_UPDATE:
-            msg = result.message if result.message and "updated" in result.message.lower() else "I've updated your preferred preference."
+            msg = (
+                result.message
+                if result.message and "updated" in result.message.lower()
+                else "I've updated your preferred preference."
+            )
             rec = result.data if isinstance(result.data, MemoryRecord) else None
             return MemoryUXResponse(
                 intent=result.intent,
@@ -210,7 +238,11 @@ class MemoryUXFormatter:
         if result.intent == MemoryCommandIntent.MEMORY_FORGET:
             rec = result.data if isinstance(result.data, MemoryRecord) else None
             key_str = rec.key.replace("_", " ") if rec else "that"
-            msg = f"I've forgotten your {key_str} preference." if key_str != "that" else "Done. I won't use that preference anymore."
+            msg = (
+                f"I've forgotten your {key_str} preference."
+                if key_str != "that"
+                else "Done. I won't use that preference anymore."
+            )
             return MemoryUXResponse(
                 intent=result.intent,
                 status=MemoryUXStatus.FORGOTTEN,
@@ -238,14 +270,26 @@ class MemoryUXFormatter:
             )
 
         # 12. MEMORY_EXPLAIN / MEMORY_CONFIDENCE / MEMORY_EXPIRATION
-        if result.intent in (MemoryCommandIntent.MEMORY_EXPLAIN, MemoryCommandIntent.MEMORY_CONFIDENCE, MemoryCommandIntent.MEMORY_EXPIRATION):
+        if result.intent in (
+            MemoryCommandIntent.MEMORY_EXPLAIN,
+            MemoryCommandIntent.MEMORY_CONFIDENCE,
+            MemoryCommandIntent.MEMORY_EXPIRATION,
+        ):
             details = result.data if isinstance(result.data, list) else []
             return self._format_explanation_response(details, result.intent)
 
         # 13. PRIVACY STATUS
         if result.intent == MemoryCommandIntent.MEMORY_PRIVACY_STATUS:
-            is_enabled = result.data.get("memory_enabled", True) if isinstance(result.data, dict) else True
-            msg = "Memory is currently enabled." if is_enabled else "Memory is currently disabled. I won't save or use personal memories until you turn it back on."
+            is_enabled = (
+                result.data.get("memory_enabled", True)
+                if isinstance(result.data, dict)
+                else True
+            )
+            msg = (
+                "Memory is currently enabled."
+                if is_enabled
+                else "Memory is currently disabled. I won't save or use personal memories until you turn it back on."
+            )
             return MemoryUXResponse(
                 intent=result.intent,
                 status=MemoryUXStatus.SUCCESS,
@@ -290,7 +334,9 @@ class MemoryUXFormatter:
             response_text=result.message or "Operation completed.",
         )
 
-    def format_candidate_approval_request(self, category: str, key: str, value: str) -> MemoryUXResponse:
+    def format_candidate_approval_request(
+        self, category: str, key: str, value: str
+    ) -> MemoryUXResponse:
         """
         Formats candidate approval requests for Phase 7.1/7.3 consent candidates.
         """
@@ -311,16 +357,18 @@ class MemoryUXFormatter:
             actions=actions,
         )
 
-    def _format_list_response(self, recs: List[MemoryRecord], intent: MemoryCommandIntent) -> MemoryUXResponse:
+    def _format_list_response(
+        self, recs: list[MemoryRecord], intent: MemoryCommandIntent
+    ) -> MemoryUXResponse:
         """Formats records grouped by human category sections."""
-        grouped: Dict[MemoryCategory, List[MemoryRecord]] = {}
-        dtos: List[Dict[str, Any]] = []
+        grouped: dict[MemoryCategory, list[MemoryRecord]] = {}
+        dtos: list[dict[str, Any]] = []
 
         for r in recs:
             dtos.append(self._record_to_dto(r))
             grouped.setdefault(r.category, []).append(r)
 
-        lines: List[str] = [f"You currently have {len(recs)} active memories:\n"]
+        lines: list[str] = [f"You currently have {len(recs)} active memories:\n"]
         cat_order = [
             MemoryCategory.USER_PROFILE,
             MemoryCategory.USER_PREFERENCE,
@@ -329,7 +377,7 @@ class MemoryUXFormatter:
         ]
 
         for cat in cat_order:
-            if cat in grouped and grouped[cat]:
+            if grouped.get(cat):
                 title = self.CATEGORY_TITLES.get(cat, cat.value.upper())
                 lines.append(f"{title}")
                 for r in grouped[cat]:
@@ -344,7 +392,9 @@ class MemoryUXFormatter:
             memories=dtos,
         )
 
-    def _format_explanation_response(self, details: List[Dict[str, Any]], intent: MemoryCommandIntent) -> MemoryUXResponse:
+    def _format_explanation_response(
+        self, details: list[dict[str, Any]], intent: MemoryCommandIntent
+    ) -> MemoryUXResponse:
         """Formats provenance, confidence, and expiration metadata into human assistant text."""
         if not details:
             return MemoryUXResponse(
@@ -353,14 +403,16 @@ class MemoryUXFormatter:
                 response_text="No detailed memory metadata available to display.",
             )
 
-        lines: List[str] = ["Memory Explanation:\n"]
+        lines: list[str] = ["Memory Explanation:\n"]
         for d in details[:5]:
-            key_name = (d.get("key") or d.get("id") or "Record").replace("_", " ").capitalize()
+            (d.get("key") or d.get("id") or "Record").replace("_", " ").capitalize()
             conf_level = format_confidence_level(d.get("confidence"))
             src_text = format_provenance_source(d.get("source"))
             exp_text = "Status: Expired" if d.get("is_expired") else "Status: Active"
 
-            lines.append(f"I remember this because you {src_text}\nConfidence: {conf_level}.\n{exp_text}")
+            lines.append(
+                f"I remember this because you {src_text}\nConfidence: {conf_level}.\n{exp_text}"
+            )
 
         return MemoryUXResponse(
             intent=intent,
@@ -369,18 +421,24 @@ class MemoryUXFormatter:
             explanation={"details": details},
         )
 
-    def _record_to_dto(self, record: Optional[MemoryRecord]) -> Dict[str, Any]:
+    def _record_to_dto(self, record: MemoryRecord | None) -> dict[str, Any]:
         if not record:
             return {}
         return {
             "id": record.id,
-            "category": record.category.value if hasattr(record.category, "value") else str(record.category),
+            "category": record.category.value
+            if hasattr(record.category, "value")
+            else str(record.category),
             "key": record.key,
             "value": self._sanitize_value(record.value),
-            "source": record.source.value if hasattr(record.source, "value") else str(record.source),
+            "source": record.source.value
+            if hasattr(record.source, "value")
+            else str(record.source),
             "confidence": record.confidence,
             "confidence_level": format_confidence_level(record.confidence),
-            "status": MemoryUXStatus.SUCCESS.value if record.is_active else MemoryUXStatus.FORGOTTEN.value,
+            "status": MemoryUXStatus.SUCCESS.value
+            if record.is_active
+            else MemoryUXStatus.FORGOTTEN.value,
         }
 
     def _sanitize_value(self, val: str) -> str:
@@ -393,6 +451,9 @@ class MemoryUXFormatter:
     def _sanitize_error(self, err_msg: str) -> str:
         if not err_msg or not isinstance(err_msg, str):
             return "An unexpected memory error occurred."
-        if any(term in err_msg.lower() for term in ["sqlite", ".db", "traceback", "exception", "/users/", "c:\\"]):
+        if any(
+            term in err_msg.lower()
+            for term in ["sqlite", ".db", "traceback", "exception", "/users/", "c:\\"]
+        ):
             return "A storage or memory processing error occurred."
         return err_msg

@@ -1,19 +1,16 @@
 import time
 from unittest.mock import MagicMock
+
 import pytest
 
 from backend.agent.core import AgentCore
 from backend.memory import (
     AuditEvent,
-    ConsentState,
     MemoryCategory,
-    MemoryConsentManager,
     MemoryEventType,
     MemoryObservabilityService,
-    MemoryRecord,
     MemoryRetriever,
     MemoryService,
-    MemorySource,
     MemoryValidationError,
     sanitize_audit_text,
 )
@@ -63,7 +60,7 @@ def test_2_event_ids_are_unique(obs_service):
 
 def test_3_events_deterministic_ordering(obs_service):
     """3. Verifies event querying returns deterministic timestamp DESC order."""
-    now = time.time()
+    time.time()
     obs_service.record_event(MemoryEventType.MEMORY_CREATED, key="first")
     time.sleep(0.01)
     obs_service.record_event(MemoryEventType.MEMORY_UPDATED, key="second")
@@ -162,7 +159,7 @@ def test_9_forget_and_delete_produce_audit_events(memory_service, obs_service):
 
 def test_10_supersession_produces_audit_event(memory_service, obs_service):
     """10. Verifies MemoryService.supersede_memory produces a MEMORY_SUPERSEDED event."""
-    rec1 = memory_service.create_memory(
+    memory_service.create_memory(
         category=MemoryCategory.USER_PREFERENCE,
         key="primary_language",
         value="Java",
@@ -185,7 +182,9 @@ def test_11_retrieval_produces_safe_metrics(memory_service, obs_service):
         key="primary_language",
         value="Java",
     )
-    retriever = MemoryRetriever(memory_service=memory_service, observability=obs_service)
+    retriever = MemoryRetriever(
+        memory_service=memory_service, observability=obs_service
+    )
     matches = retriever.retrieve("What language should I use for coding?")
 
     assert len(matches) == 1
@@ -197,7 +196,9 @@ def test_11_retrieval_produces_safe_metrics(memory_service, obs_service):
 
 def test_12_empty_retrieval_is_observable(memory_service, obs_service):
     """12. Verifies retrieval with no matching memories logs MEMORY_RETRIEVAL_EMPTY."""
-    retriever = MemoryRetriever(memory_service=memory_service, observability=obs_service)
+    retriever = MemoryRetriever(
+        memory_service=memory_service, observability=obs_service
+    )
     retriever.retrieve("What is quantum physics?")
 
     events = obs_service.get_events_by_type(MemoryEventType.MEMORY_RETRIEVAL_EMPTY)
@@ -206,7 +207,9 @@ def test_12_empty_retrieval_is_observable(memory_service, obs_service):
 
 def test_13_retrieval_failure_is_observable(memory_service, obs_service):
     """13. Verifies retrieval internal exception logs MEMORY_RETRIEVAL_FAILED."""
-    retriever = MemoryRetriever(memory_service=memory_service, observability=obs_service)
+    retriever = MemoryRetriever(
+        memory_service=memory_service, observability=obs_service
+    )
     retriever.service = None  # Force failure
 
     retriever.retrieve("primary_language")
@@ -257,7 +260,9 @@ def test_16_security_rejection_is_observable(memory_service, obs_service):
 
 def test_17_audit_failure_does_not_break_memory_ops(memory_service, obs_service):
     """17. Verifies audit store write exceptions swallow safely without breaking CRUD."""
-    obs_service.store.append_event = MagicMock(side_effect=Exception("DB write failure"))
+    obs_service.store.append_event = MagicMock(
+        side_effect=Exception("DB write failure")
+    )
 
     # Operations must succeed cleanly
     rec = memory_service.create_memory(
@@ -271,9 +276,13 @@ def test_17_audit_failure_does_not_break_memory_ops(memory_service, obs_service)
 
 def test_18_audit_failure_does_not_break_agent(memory_service, obs_service):
     """18. Verifies audit store write failure does not break AgentCore inference setup."""
-    obs_service.store.append_event = MagicMock(side_effect=Exception("DB write failure"))
+    obs_service.store.append_event = MagicMock(
+        side_effect=Exception("DB write failure")
+    )
 
-    retriever = MemoryRetriever(memory_service=memory_service, observability=obs_service)
+    retriever = MemoryRetriever(
+        memory_service=memory_service, observability=obs_service
+    )
     agent = AgentCore(memory_retriever=retriever, enable_memory=True)
     agent.conversation_history.append({"role": "user", "content": "primary_language"})
 
@@ -285,7 +294,12 @@ def test_19_audit_storage_isolated_from_sessions():
     """19. Verifies MemoryAuditStore writes strictly to memory_audit_events table."""
     store = MemoryAuditStore(db_path=":memory:")
     conn = store._get_connection()
-    tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()]
+    tables = [
+        r[0]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table';"
+        ).fetchall()
+    ]
 
     assert "memory_audit_events" in tables
     assert "sessions" not in tables
@@ -297,7 +311,12 @@ def test_20_audit_storage_isolated_from_memories():
     """20. Verifies MemoryAuditStore does not create or pollute memories table."""
     store = MemoryAuditStore(db_path=":memory:")
     conn = store._get_connection()
-    tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()]
+    tables = [
+        r[0]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table';"
+        ).fetchall()
+    ]
 
     assert "memory_audit_events" in tables
     assert "memories" not in tables
@@ -343,12 +362,14 @@ def test_24_phase6_security_invariants_intact(memory_service):
 
 def test_25_phase7_subsystems_intact(memory_service, obs_service):
     """25. Verifies end-to-end extraction, consent, conflict, retrieval, and response context."""
-    rec = memory_service.create_memory(
+    memory_service.create_memory(
         category=MemoryCategory.USER_PREFERENCE,
         key="primary_language",
         value="Java",
     )
-    retriever = MemoryRetriever(memory_service=memory_service, observability=obs_service)
+    retriever = MemoryRetriever(
+        memory_service=memory_service, observability=obs_service
+    )
     matches = retriever.retrieve("What language should I use for coding?")
 
     assert len(matches) == 1

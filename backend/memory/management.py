@@ -1,6 +1,6 @@
 import json
 import time
-from typing import Any, Dict, List, Optional, Union
+from typing import Any
 
 from backend.memory.boundaries import (
     contains_system_override_attempt,
@@ -10,7 +10,6 @@ from backend.memory.models import (
     MemoryCategory,
     MemoryRecord,
     MemorySource,
-    MemoryValidationError,
 )
 from backend.memory.service import MemoryService
 
@@ -24,8 +23,8 @@ class MemoryManagementAPI:
 
     def __init__(
         self,
-        memory_service: Optional[MemoryService] = None,
-        db_path: Optional[str] = None,
+        memory_service: MemoryService | None = None,
+        db_path: str | None = None,
     ):
         self.memory_service = memory_service or MemoryService(db_path=db_path)
         self._observability_api = None
@@ -35,8 +34,11 @@ class MemoryManagementAPI:
         """Lazy-loaded instance of MemoryObservabilityAPI."""
         if self._observability_api is None:
             from backend.memory.observability_api import MemoryObservabilityAPI
+
             obs_service = getattr(self.memory_service, "observability", None)
-            self._observability_api = MemoryObservabilityAPI(observability_service=obs_service)
+            self._observability_api = MemoryObservabilityAPI(
+                observability_service=obs_service
+            )
         return self._observability_api
 
     # ------------------------------------------------------------------
@@ -45,10 +47,10 @@ class MemoryManagementAPI:
 
     def list_memories(
         self,
-        category: Optional[Union[MemoryCategory, str]] = None,
+        category: MemoryCategory | str | None = None,
         active_only: bool = True,
         limit: int = 100,
-    ) -> List[MemoryRecord]:
+    ) -> list[MemoryRecord]:
         """
         Lists persistent memory records with optional category and active filtering.
         """
@@ -62,9 +64,9 @@ class MemoryManagementAPI:
     def search_memories(
         self,
         query: str,
-        category: Optional[Union[MemoryCategory, str]] = None,
+        category: MemoryCategory | str | None = None,
         limit: int = 20,
-    ) -> List[MemoryRecord]:
+    ) -> list[MemoryRecord]:
         """
         Searches memories by matching query keywords in memory key or value.
         Only returns non-sensitive active memories.
@@ -74,11 +76,15 @@ class MemoryManagementAPI:
 
         try:
             query_lower = query.strip().lower()
-            all_memories = self.list_memories(category=category, active_only=True, limit=1000)
+            all_memories = self.list_memories(
+                category=category, active_only=True, limit=1000
+            )
 
-            matched: List[MemoryRecord] = []
+            matched: list[MemoryRecord] = []
             for rec in all_memories:
-                if is_sensitive_content(rec.value) or contains_system_override_attempt(rec.value):
+                if is_sensitive_content(rec.value) or contains_system_override_attempt(
+                    rec.value
+                ):
                     continue
 
                 if query_lower in rec.key.lower() or query_lower in rec.value.lower():
@@ -90,7 +96,7 @@ class MemoryManagementAPI:
         except Exception:
             return []
 
-    def get_memory_by_id(self, memory_id: str) -> Optional[MemoryRecord]:
+    def get_memory_by_id(self, memory_id: str) -> MemoryRecord | None:
         """Retrieves a memory record by ID."""
         if not memory_id or not isinstance(memory_id, str):
             return None
@@ -101,10 +107,10 @@ class MemoryManagementAPI:
 
     def get_memory_by_key(
         self,
-        category: Union[MemoryCategory, str],
+        category: MemoryCategory | str,
         key: str,
         active_only: bool = True,
-    ) -> Optional[MemoryRecord]:
+    ) -> MemoryRecord | None:
         """Retrieves a memory record by category and logical key."""
         if not key or not isinstance(key, str):
             return None
@@ -121,13 +127,13 @@ class MemoryManagementAPI:
 
     def create_memory(
         self,
-        category: Union[MemoryCategory, str],
+        category: MemoryCategory | str,
         key: str,
         value: str,
-        source: Union[MemorySource, str] = MemorySource.EXPLICIT_USER_INPUT,
+        source: MemorySource | str = MemorySource.EXPLICIT_USER_INPUT,
         confidence: float = 1.0,
-        metadata_json: Optional[str] = None,
-        expires_at: Optional[float] = None,
+        metadata_json: str | None = None,
+        expires_at: float | None = None,
         is_active: bool = True,
     ) -> MemoryRecord:
         """
@@ -147,12 +153,12 @@ class MemoryManagementAPI:
     def update_memory(
         self,
         memory_id: str,
-        value: Optional[str] = None,
-        metadata_json: Optional[str] = None,
-        confidence: Optional[float] = None,
-        expires_at: Optional[float] = None,
-        is_active: Optional[bool] = None,
-    ) -> Optional[MemoryRecord]:
+        value: str | None = None,
+        metadata_json: str | None = None,
+        confidence: float | None = None,
+        expires_at: float | None = None,
+        is_active: bool | None = None,
+    ) -> MemoryRecord | None:
         """
         Updates fields of an existing memory record.
         """
@@ -171,15 +177,13 @@ class MemoryManagementAPI:
         """
         return self.memory_service.forget_memory(memory_id)
 
-    def forget_memory_by_key(
-        self, category: Union[MemoryCategory, str], key: str
-    ) -> bool:
+    def forget_memory_by_key(self, category: MemoryCategory | str, key: str) -> bool:
         """
         Soft-deactivates a memory record by category and logical key.
         """
         return self.memory_service.forget_memory_by_key(category, key)
 
-    def reactivate_memory(self, memory_id: str) -> Optional[MemoryRecord]:
+    def reactivate_memory(self, memory_id: str) -> MemoryRecord | None:
         """
         Reactivates a soft-deactivated memory record.
         """
@@ -195,7 +199,7 @@ class MemoryManagementAPI:
     # Inspection & Audit Methods
     # ------------------------------------------------------------------
 
-    def inspect_memory_metadata(self, memory_id: str) -> Dict[str, Any]:
+    def inspect_memory_metadata(self, memory_id: str) -> dict[str, Any]:
         """
         Parses and returns the metadata dictionary for a memory record.
         """
@@ -209,7 +213,7 @@ class MemoryManagementAPI:
         except Exception:
             return {}
 
-    def inspect_memory_confidence_source(self, memory_id: str) -> Dict[str, Any]:
+    def inspect_memory_confidence_source(self, memory_id: str) -> dict[str, Any]:
         """
         Inspects memory confidence, source provenance, and recency timestamps.
         """
@@ -226,15 +230,19 @@ class MemoryManagementAPI:
         return {
             "exists": True,
             "id": rec.id,
-            "category": rec.category.value if hasattr(rec.category, "value") else str(rec.category),
+            "category": rec.category.value
+            if hasattr(rec.category, "value")
+            else str(rec.category),
             "key": rec.key,
             "confidence": rec.confidence,
-            "source": rec.source.value if hasattr(rec.source, "value") else str(rec.source),
+            "source": rec.source.value
+            if hasattr(rec.source, "value")
+            else str(rec.source),
             "created_at": rec.created_at,
             "updated_at": rec.updated_at,
         }
 
-    def inspect_expiration(self, memory_id: str) -> Dict[str, Any]:
+    def inspect_expiration(self, memory_id: str) -> dict[str, Any]:
         """
         Inspects memory expiration state, calculating remaining TTL seconds.
         """
@@ -266,7 +274,7 @@ class MemoryManagementAPI:
             "remaining_seconds": remaining,
         }
 
-    def inspect_supersession_state(self, memory_id: str) -> Dict[str, Any]:
+    def inspect_supersession_state(self, memory_id: str) -> dict[str, Any]:
         """
         Inspects whether a memory record is the active record for its logical key or superseded.
         """
@@ -300,7 +308,7 @@ class MemoryManagementAPI:
     # Privacy Controls Interface
     # ------------------------------------------------------------------
 
-    def get_privacy_settings(self) -> Dict[str, Any]:
+    def get_privacy_settings(self) -> dict[str, Any]:
         """Returns current privacy settings and active memory metrics."""
         try:
             return self.memory_service.get_privacy_summary()

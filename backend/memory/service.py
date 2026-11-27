@@ -1,8 +1,7 @@
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Union
+from typing import Any
 
-from backend.memory.boundaries import MemoryBoundaryValidator
 from backend.memory.models import (
     MemoryCategory,
     MemoryRecord,
@@ -22,43 +21,55 @@ class MemoryService:
 
     def __init__(
         self,
-        db_path: Optional[str] = None,
-        memory_store: Optional[MemoryStore] = None,
-        observability: Optional[MemoryObservabilityService] = None,
+        db_path: str | None = None,
+        memory_store: MemoryStore | None = None,
+        observability: MemoryObservabilityService | None = None,
     ):
         self.store = memory_store or MemoryStore(db_path=db_path)
         self.observability = observability
 
     def create_memory(
         self,
-        category: Union[MemoryCategory, str],
+        category: MemoryCategory | str,
         key: str,
         value: str,
-        source: Union[MemorySource, str] = MemorySource.EXPLICIT_USER_INPUT,
+        source: MemorySource | str = MemorySource.EXPLICIT_USER_INPUT,
         confidence: float = 1.0,
-        metadata_json: Optional[str] = None,
-        expires_at: Optional[float] = None,
+        metadata_json: str | None = None,
+        expires_at: float | None = None,
         is_active: bool = True,
-        memory_id: Optional[str] = None,
+        memory_id: str | None = None,
     ) -> MemoryRecord:
         """
         Creates and persists a new memory record after boundary and schema validation.
         """
         try:
-            cat_enum = category if isinstance(category, MemoryCategory) else MemoryCategory(category)
+            cat_enum = (
+                category
+                if isinstance(category, MemoryCategory)
+                else MemoryCategory(category)
+            )
         except ValueError as e:
             if self.observability:
                 self.observability.record_event(
-                    MemoryEventType.MEMORY_REJECTED, key=key, category=str(category), reason=str(e)
+                    MemoryEventType.MEMORY_REJECTED,
+                    key=key,
+                    category=str(category),
+                    reason=str(e),
                 )
             raise MemoryValidationError(f"Invalid memory category: {category}") from e
 
         try:
-            src_enum = source if isinstance(source, MemorySource) else MemorySource(source)
+            src_enum = (
+                source if isinstance(source, MemorySource) else MemorySource(source)
+            )
         except ValueError as e:
             if self.observability:
                 self.observability.record_event(
-                    MemoryEventType.MEMORY_REJECTED, key=key, category=cat_enum.value, reason=str(e)
+                    MemoryEventType.MEMORY_REJECTED,
+                    key=key,
+                    category=cat_enum.value,
+                    reason=str(e),
                 )
             raise MemoryValidationError(f"Invalid memory source: {source}") from e
 
@@ -102,15 +113,15 @@ class MemoryService:
                 )
             raise
 
-    def get_memory(self, memory_id: str) -> Optional[MemoryRecord]:
+    def get_memory(self, memory_id: str) -> MemoryRecord | None:
         """Retrieves a memory record by ID."""
         if not memory_id or not isinstance(memory_id, str):
             return None
         return self.store.get_memory(memory_id)
 
     def get_memory_by_key(
-        self, category: Union[MemoryCategory, str], key: str, active_only: bool = True
-    ) -> Optional[MemoryRecord]:
+        self, category: MemoryCategory | str, key: str, active_only: bool = True
+    ) -> MemoryRecord | None:
         """Retrieves a memory record by its logical category and key."""
         if not key or not isinstance(key, str):
             return None
@@ -118,23 +129,25 @@ class MemoryService:
 
     def list_memories(
         self,
-        category: Optional[Union[MemoryCategory, str]] = None,
+        category: MemoryCategory | str | None = None,
         active_only: bool = True,
         limit: int = 100,
-    ) -> List[MemoryRecord]:
+    ) -> list[MemoryRecord]:
         """Lists stored memories with optional category/active filtering."""
-        return self.store.list_memories(category=category, active_only=active_only, limit=limit)
+        return self.store.list_memories(
+            category=category, active_only=active_only, limit=limit
+        )
 
     def update_memory(
         self,
         memory_id: str,
-        value: Optional[str] = None,
-        source: Optional[Union[MemorySource, str]] = None,
-        metadata_json: Optional[str] = None,
-        confidence: Optional[float] = None,
-        expires_at: Optional[float] = None,
-        is_active: Optional[bool] = None,
-    ) -> Optional[MemoryRecord]:
+        value: str | None = None,
+        source: MemorySource | str | None = None,
+        metadata_json: str | None = None,
+        confidence: float | None = None,
+        expires_at: float | None = None,
+        is_active: bool | None = None,
+    ) -> MemoryRecord | None:
         """
         Updates fields of an existing memory record.
         Re-validates updated values against schema and security boundaries before saving.
@@ -144,8 +157,14 @@ class MemoryService:
             return None
 
         new_value = value if value is not None else existing.value
-        new_source = MemorySource(source) if isinstance(source, str) else (source if source is not None else existing.source)
-        new_metadata_json = metadata_json if metadata_json is not None else existing.metadata_json
+        new_source = (
+            MemorySource(source)
+            if isinstance(source, str)
+            else (source if source is not None else existing.source)
+        )
+        new_metadata_json = (
+            metadata_json if metadata_json is not None else existing.metadata_json
+        )
         new_confidence = confidence if confidence is not None else existing.confidence
         new_expires_at = expires_at if expires_at is not None else existing.expires_at
         new_is_active = is_active if is_active is not None else existing.is_active
@@ -188,13 +207,13 @@ class MemoryService:
 
     def supersede_memory(
         self,
-        category: Union[MemoryCategory, str],
+        category: MemoryCategory | str,
         key: str,
         value: str,
-        source: Union[MemorySource, str] = MemorySource.EXPLICIT_USER_INPUT,
+        source: MemorySource | str = MemorySource.EXPLICIT_USER_INPUT,
         confidence: float = 1.0,
-        metadata_json: Optional[str] = None,
-        expires_at: Optional[float] = None,
+        metadata_json: str | None = None,
+        expires_at: float | None = None,
     ) -> MemoryRecord:
         """
         Supersedes an existing logical memory for (category, key) with a new value.
@@ -212,7 +231,9 @@ class MemoryService:
                 is_active=True,
             )
             if updated is None:
-                raise MemoryValidationError(f"Failed to supersede memory with key: {key}")
+                raise MemoryValidationError(
+                    f"Failed to supersede memory with key: {key}"
+                )
             if self.observability:
                 self.observability.record_event(
                     MemoryEventType.MEMORY_SUPERSEDED,
@@ -261,7 +282,7 @@ class MemoryService:
             )
         return success
 
-    def forget_memory_by_key(self, category: Union[MemoryCategory, str], key: str) -> bool:
+    def forget_memory_by_key(self, category: MemoryCategory | str, key: str) -> bool:
         """
         Soft-deactivates an active memory record by category and logical key.
         """
@@ -270,7 +291,7 @@ class MemoryService:
             return False
         return self.forget_memory(existing.id)
 
-    def reactivate_memory(self, memory_id: str) -> Optional[MemoryRecord]:
+    def reactivate_memory(self, memory_id: str) -> MemoryRecord | None:
         """
         Explicitly reactivates a forgotten/inactive memory record (is_active = True).
         """
@@ -319,7 +340,11 @@ class MemoryService:
         rec = self.get_memory(memory_id)
         success = self.store.delete_memory(memory_id, hard_delete=hard_delete)
         if success and self.observability and rec:
-            evt = MemoryEventType.MEMORY_DELETED if hard_delete else MemoryEventType.MEMORY_FORGOTTEN
+            evt = (
+                MemoryEventType.MEMORY_DELETED
+                if hard_delete
+                else MemoryEventType.MEMORY_FORGOTTEN
+            )
             self.observability.record_event(
                 evt,
                 memory_id=memory_id,
@@ -342,14 +367,18 @@ class MemoryService:
         """Returns True if memory capture is enabled."""
         if not self.is_memory_enabled():
             return False
-        val = self.store.get_privacy_setting("memory_capture_enabled", default_value="true")
+        val = self.store.get_privacy_setting(
+            "memory_capture_enabled", default_value="true"
+        )
         return str(val).lower() == "true"
 
     def is_retrieval_enabled(self) -> bool:
         """Returns True if memory retrieval/context injection is enabled."""
         if not self.is_memory_enabled():
             return False
-        val = self.store.get_privacy_setting("memory_retrieval_enabled", default_value="true")
+        val = self.store.get_privacy_setting(
+            "memory_retrieval_enabled", default_value="true"
+        )
         return str(val).lower() == "true"
 
     def set_memory_enabled(self, enabled: bool) -> bool:
@@ -357,7 +386,11 @@ class MemoryService:
         val_str = "true" if enabled else "false"
         success = self.store.set_privacy_setting("memory_enabled", val_str)
         if success and self.observability:
-            evt = MemoryEventType.PRIVACY_ENABLED if enabled else MemoryEventType.PRIVACY_DISABLED
+            evt = (
+                MemoryEventType.PRIVACY_ENABLED
+                if enabled
+                else MemoryEventType.PRIVACY_DISABLED
+            )
             self.observability.record_event(
                 evt,
                 reason="user_privacy_command",
@@ -389,7 +422,7 @@ class MemoryService:
             )
         return success
 
-    def get_privacy_summary(self) -> Dict[str, Any]:
+    def get_privacy_summary(self) -> dict[str, Any]:
         """Returns a privacy summary dictionary."""
         return {
             "memory_enabled": self.is_memory_enabled(),
