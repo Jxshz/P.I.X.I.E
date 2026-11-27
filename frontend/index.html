@@ -128,6 +128,25 @@
                     </div>
                 </div>
 
+                <div class="dashboard-section connection-section">
+                    <h3 class="section-heading">CONNECTION</h3>
+                    <div class="metric-group">
+                        <div class="metric-row">
+                            <span>SERVER TARGET</span>
+                            <span id="connection-target" class="connection-value">http://127.0.0.1:8000</span>
+                        </div>
+                        <div class="metric-row">
+                            <span>DEVICE TOKEN</span>
+                            <span id="token-status-label" class="connection-value">NOT SET</span>
+                        </div>
+                        <div class="connection-actions">
+                            <button id="edit-server-btn" class="connection-action-btn" type="button">Edit Server</button>
+                            <button id="edit-token-btn" class="connection-action-btn" type="button">Set Token</button>
+                            <button id="reset-connection-btn" class="connection-action-btn" type="button">Reset</button>
+                        </div>
+                    </div>
+                </div>
+
                 <div class="dashboard-footer">
                     <span class="secondary-text">SYSTEM MODEL: <span id="active-model">UNKNOWN</span></span>
                 </div>

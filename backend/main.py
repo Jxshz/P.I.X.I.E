@@ -65,11 +65,16 @@ async def lifespan(app: FastAPI):
         execution_store.close()
 
 
+ALWAYS_ALLOWED_TAURI_ORIGINS = (
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+)
 DEFAULT_ALLOWED_ORIGINS = (
     "http://127.0.0.1:8000,"
     "http://localhost:8000,"
     "tauri://localhost,"
-    "http://tauri.localhost"
+    "http://tauri.localhost,"
+    "https://tauri.localhost"
 )
 _FRONTEND_DIR = (Path(__file__).resolve().parent.parent / "frontend").resolve()
 
@@ -77,7 +82,13 @@ _FRONTEND_DIR = (Path(__file__).resolve().parent.parent / "frontend").resolve()
 def _get_allowed_origins() -> list[str]:
     raw = os.getenv("PIXIE_ALLOWED_ORIGINS", DEFAULT_ALLOWED_ORIGINS)
     origins = [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
-    return origins or [o.strip() for o in DEFAULT_ALLOWED_ORIGINS.split(",")]
+    if not origins:
+        origins = [o.strip() for o in DEFAULT_ALLOWED_ORIGINS.split(",")]
+    if "*" not in origins:
+        for tauri_origin in ALWAYS_ALLOWED_TAURI_ORIGINS:
+            if tauri_origin not in origins:
+                origins.append(tauri_origin)
+    return origins
 
 
 def _is_auth_exempt(method: str, path: str) -> bool:

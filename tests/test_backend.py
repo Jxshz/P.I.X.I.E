@@ -694,6 +694,7 @@ def test_p04_cors_hardening(monkeypatch):
         "http://localhost:8000",
         "tauri://localhost",
         "http://tauri.localhost",
+        "https://tauri.localhost",
     ]
 
     monkeypatch.setenv(
@@ -703,6 +704,8 @@ def test_p04_cors_hardening(monkeypatch):
     assert _get_allowed_origins() == [
         "http://100.64.1.2:8000",
         "https://pixie.tailnet.ts.net",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
     ]
 
     # Allowed origin receives CORS headers on GET and preflight OPTIONS
@@ -710,6 +713,8 @@ def test_p04_cors_hardening(monkeypatch):
         "http://127.0.0.1:8000",
         "http://localhost:8000",
         "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
     ):
         r_get = client.get("/health", headers={"Origin": origin})
         assert r_get.headers.get("access-control-allow-origin") == origin
