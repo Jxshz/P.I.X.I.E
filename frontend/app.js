@@ -54,27 +54,8 @@ function setStoredServerUrl(url) {
 
 let serverPromptDismissed = false;
 let pendingServerPrompt = null;
-
-function promptForServerUrl(message = 'Enter Mac Tailscale server URL (e.g. http://100.x.x.x:8000):') {
-    let candidate = getStoredServerUrl() || 'http://100.';
-    while (true) {
-        const entered = window.prompt(message, candidate);
-        if (entered === null) {
-            serverPromptDismissed = true;
-            return '';
-        }
-        const normalized = normalizeServerUrl(entered);
-        if (normalized) {
-            setStoredServerUrl(normalized);
-            API_BASE = normalized;
-            serverPromptDismissed = false;
-            updateConnectionUI();
-            return normalized;
-        }
-        candidate = entered.trim();
-        message = 'Invalid URL. Enter an http:// or https:// Mac Tailscale URL (e.g. http://100.64.0.5:8000):';
-    }
-}
+let authPromptDismissed = false;
+let pendingAuthPrompt = null;
 
 function resolveInitialApiBase() {
     const stored = getStoredServerUrl();
@@ -91,13 +72,6 @@ function resolveInitialApiBase() {
         return 'http://127.0.0.1:8000';
     }
 
-    if (isAndroidClient && (window.location.hostname === 'tauri.localhost' || window.location.hostname.endsWith('.tauri.localhost'))) {
-        const configured = promptForServerUrl('Connect P.I.X.I.E. to your Mac Tailscale URL (e.g. http://100.x.x.x:8000):');
-        if (configured) {
-            return configured;
-        }
-    }
-
     if (!isTauriEnv && window.location.protocol.startsWith('http') && window.location.port !== '8081') {
         return window.location.origin;
     }
@@ -106,9 +80,6 @@ function resolveInitialApiBase() {
 }
 
 let API_BASE = resolveInitialApiBase();
-
-let authPromptDismissed = false;
-let pendingAuthPrompt = null;
 
 function getStoredApiToken() {
     try {
@@ -150,6 +121,94 @@ function rewriteUrlBase(url, nextBase) {
     return `${nextBase}${url.startsWith('/') ? '' : '/'}${url}`;
 }
 
+let activeBannerMode = null;
+let activeBannerResolve = null;
+
+function hideConnectionBanner(resolvedValue = null) {
+    const banner = document.getElementById('connection-banner');
+    const errorEl = document.getElementById('connection-banner-error');
+    const inputEl = document.getElementById('connection-banner-input');
+    if (banner) {
+        banner.classList.add('hidden');
+    }
+    if (errorEl) {
+        errorEl.textContent = '';
+        errorEl.classList.add('hidden');
+    }
+    if (inputEl) {
+        inputEl.value = '';
+    }
+    const resolver = activeBannerResolve;
+    activeBannerMode = null;
+    activeBannerResolve = null;
+    if (resolver) {
+        resolver(resolvedValue);
+    }
+}
+
+function requestViaConnectionBanner(mode, message) {
+    const banner = document.getElementById('connection-banner');
+    const msgEl = document.getElementById('connection-banner-message');
+    const inputEl = document.getElementById('connection-banner-input');
+    const errorEl = document.getElementById('connection-banner-error');
+    if (!banner || !msgEl || !inputEl) {
+        return Promise.resolve(null);
+    }
+
+    if (activeBannerResolve) {
+        const prevResolve = activeBannerResolve;
+        activeBannerResolve = null;
+        prevResolve(null);
+    }
+
+    activeBannerMode = mode;
+    msgEl.textContent = message;
+    if (errorEl) {
+        errorEl.textContent = '';
+        errorEl.classList.add('hidden');
+    }
+
+    if (mode === 'server') {
+        inputEl.type = 'text';
+        inputEl.placeholder = 'http://100.x.x.x:8000';
+        inputEl.value = getStoredServerUrl() || (isAndroidClient ? 'http://100.' : API_BASE);
+    } else {
+        inputEl.type = 'password';
+        inputEl.placeholder = 'Enter PIXIE_API_TOKEN';
+        inputEl.value = '';
+    }
+
+    banner.classList.remove('hidden');
+    setTimeout(() => {
+        inputEl.focus();
+        if (mode === 'server' && typeof inputEl.select === 'function') {
+            inputEl.select();
+        }
+    }, 20);
+
+    return new Promise((resolve) => {
+        activeBannerResolve = resolve;
+    });
+}
+
+function promptForServerUrl(message = 'Enter Mac Tailscale URL (e.g. http://100.x.x.x:8000):') {
+    if (!pendingServerPrompt) {
+        pendingServerPrompt = requestViaConnectionBanner('server', message).finally(() => {
+            pendingServerPrompt = null;
+        });
+    }
+    return pendingServerPrompt;
+}
+
+function promptForApiToken(message = 'P.I.X.I.E. API token required:') {
+    if (!pendingAuthPrompt) {
+        pendingAuthPrompt = requestViaConnectionBanner('token', message).finally(() => {
+            pendingAuthPrompt = null;
+        });
+    }
+    return pendingAuthPrompt;
+}
+
 async function apiFetch(url, options = {}, allowPrompt = true) {
     const headers = new Headers(options.headers || {});
     const token = getStoredApiToken();
@@ -165,14 +224,9 @@ async function apiFetch(url, options = {}, allowPrompt = true) {
         if (!allowPrompt || serverPromptDismissed) {
             throw networkErr;
         }
-        if (!pendingServerPrompt) {
-            pendingServerPrompt = Promise.resolve().then(() =>
-                promptForServerUrl('Cannot reach P.I.X.I.E. server. Enter Mac Tailscale URL (e.g. http://100.x.x.x:8000):')
-            ).finally(() => {
-                pendingServerPrompt = null;
-            });
-        }
-        const nextBase = await pendingServerPrompt;
+        const nextBase = await promptForServerUrl(
+            'Cannot reach P.I.X.I.E. server. Enter Mac Tailscale URL (e.g. http://100.x.x.x:8000):'
+        );
         if (!nextBase) {
             throw networkErr;
         }
@@ -184,21 +238,7 @@ async function apiFetch(url, options = {}, allowPrompt = true) {
         if (token) {
             setStoredApiToken('');
         }
-        if (!pendingAuthPrompt) {
-            pendingAuthPrompt = Promise.resolve().then(() => {
-                const entered = window.prompt('P.I.X.I.E. API token required:');
-                if (entered && entered.trim()) {
-                    authPromptDismissed = false;
-                    setStoredApiToken(entered.trim());
-                    return entered.trim();
-                }
-                authPromptDismissed = true;
-                return null;
-            }).finally(() => {
-                pendingAuthPrompt = null;
-            });
-        }
-        const newToken = await pendingAuthPrompt;
+        const newToken = await promptForApiToken('P.I.X.I.E. API token required:');
         if (newToken) {
             const retryHeaders = new Headers(options.headers || {});
             retryHeaders.set('Authorization', `Bearer ${newToken}`);
@@ -1130,26 +1170,185 @@ async function updateDashboard() {
 const editServerBtn = document.getElementById('edit-server-btn');
 const editTokenBtn = document.getElementById('edit-token-btn');
 const resetConnectionBtn = document.getElementById('reset-connection-btn');
+const connectionEditor = document.getElementById('connection-editor');
+const connectionEditorLabel = document.getElementById('connection-editor-label');
+const connectionEditorInput = document.getElementById('connection-editor-input');
+const connectionEditorSave = document.getElementById('connection-editor-save');
+const connectionEditorCancel = document.getElementById('connection-editor-cancel');
+const connectionEditorError = document.getElementById('connection-editor-error');
+const connectionBannerInput = document.getElementById('connection-banner-input');
+const connectionBannerSave = document.getElementById('connection-banner-save');
+const connectionBannerDismiss = document.getElementById('connection-banner-dismiss');
+const connectionBannerError = document.getElementById('connection-banner-error');
+
+let activeDrawerEditorMode = null;
+
+function openDrawerEditor(mode) {
+    if (!connectionEditor || !connectionEditorLabel || !connectionEditorInput) return;
+    activeDrawerEditorMode = mode;
+    if (connectionEditorError) {
+        connectionEditorError.textContent = '';
+        connectionEditorError.classList.add('hidden');
+    }
+    if (mode === 'server') {
+        connectionEditorLabel.textContent = 'MAC SERVER URL';
+        connectionEditorInput.type = 'text';
+        connectionEditorInput.placeholder = 'http://100.x.x.x:8000';
+        connectionEditorInput.value = getStoredServerUrl() || API_BASE;
+    } else {
+        connectionEditorLabel.textContent = 'DEVICE API TOKEN';
+        connectionEditorInput.type = 'password';
+        connectionEditorInput.placeholder = 'Paste PIXIE_API_TOKEN (blank to clear)';
+        connectionEditorInput.value = '';
+    }
+    connectionEditor.classList.remove('hidden');
+    connectionEditorInput.focus();
+    if (mode === 'server' && typeof connectionEditorInput.select === 'function') {
+        connectionEditorInput.select();
+    }
+}
+
+function closeDrawerEditor() {
+    activeDrawerEditorMode = null;
+    if (connectionEditor) {
+        connectionEditor.classList.add('hidden');
+    }
+    if (connectionEditorError) {
+        connectionEditorError.textContent = '';
+        connectionEditorError.classList.add('hidden');
+    }
+    if (connectionEditorInput) {
+        connectionEditorInput.value = '';
+    }
+}
+
+async function saveDrawerEditor() {
+    if (!connectionEditorInput || !activeDrawerEditorMode) return;
+    const raw = connectionEditorInput.value;
+    if (activeDrawerEditorMode === 'server') {
+        const normalized = normalizeServerUrl(raw);
+        if (!normalized) {
+            if (connectionEditorError) {
+                connectionEditorError.textContent = 'Enter a valid http:// or https:// URL (e.g. http://100.64.0.5:8000).';
+                connectionEditorError.classList.remove('hidden');
+            }
+            return;
+        }
+        setStoredServerUrl(normalized);
+        API_BASE = normalized;
+        serverPromptDismissed = false;
+        authPromptDismissed = false;
+        closeDrawerEditor();
+        hideConnectionBanner(normalized);
+        updateConnectionUI();
+        await initializeSession();
+        await updateDashboard();
+    } else {
+        setStoredApiToken(raw.trim());
+        authPromptDismissed = false;
+        closeDrawerEditor();
+        hideConnectionBanner(raw.trim() || null);
+        await initializeSession();
+        await updateDashboard();
+    }
+}
+
+async function saveBannerInput() {
+    if (!connectionBannerInput || !activeBannerMode) return;
+    const raw = connectionBannerInput.value;
+    if (activeBannerMode === 'server') {
+        const normalized = normalizeServerUrl(raw);
+        if (!normalized) {
+            if (connectionBannerError) {
+                connectionBannerError.textContent = 'Enter a valid http:// or https:// URL (e.g. http://100.64.0.5:8000).';
+                connectionBannerError.classList.remove('hidden');
+            }
+            return;
+        }
+        setStoredServerUrl(normalized);
+        API_BASE = normalized;
+        serverPromptDismissed = false;
+        updateConnectionUI();
+        const hadPendingCall = Boolean(activeBannerResolve);
+        hideConnectionBanner(normalized);
+        if (!hadPendingCall) {
+            await initializeSession();
+        }
+    } else {
+        const trimmed = raw.trim();
+        if (!trimmed) {
+            if (connectionBannerError) {
+                connectionBannerError.textContent = 'Enter a valid API token or click dismiss.';
+                connectionBannerError.classList.remove('hidden');
+            }
+            return;
+        }
+        setStoredApiToken(trimmed);
+        authPromptDismissed = false;
+        const hadPendingCall = Boolean(activeBannerResolve);
+        hideConnectionBanner(trimmed);
+        if (!hadPendingCall) {
+            await initializeSession();
+        }
+    }
+}
 
 if (editServerBtn) {
-    editServerBtn.addEventListener('click', async () => {
-        const updated = promptForServerUrl('Set Mac Tailscale Server URL (e.g. http://100.x.x.x:8000):');
-        if (updated) {
-            authPromptDismissed = false;
-            await initializeSession();
-            await updateDashboard();
+    editServerBtn.addEventListener('click', () => openDrawerEditor('server'));
+}
+
+if (editTokenBtn) {
+    editTokenBtn.addEventListener('click', () => openDrawerEditor('token'));
+}
+
+if (connectionEditorSave) {
+    connectionEditorSave.addEventListener('click', () => saveDrawerEditor());
+}
+
+if (connectionEditorCancel) {
+    connectionEditorCancel.addEventListener('click', () => closeDrawerEditor());
+}
+
+if (connectionEditorInput) {
+    connectionEditorInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            saveDrawerEditor();
+        } else if (e.key === 'Escape') {
+            e.stopPropagation();
+            closeDrawerEditor();
         }
     });
 }
 
-if (editTokenBtn) {
-    editTokenBtn.addEventListener('click', async () => {
-        const entered = window.prompt('Set P.I.X.I.E. API Token (leave blank to clear):', '');
-        if (entered !== null) {
-            setStoredApiToken(entered.trim());
-            authPromptDismissed = false;
-            await initializeSession();
-            await updateDashboard();
+if (connectionBannerSave) {
+    connectionBannerSave.addEventListener('click', () => saveBannerInput());
+}
+
+if (connectionBannerDismiss) {
+    connectionBannerDismiss.addEventListener('click', () => {
+        if (activeBannerMode === 'server') {
+            serverPromptDismissed = true;
+        } else if (activeBannerMode === 'token') {
+            authPromptDismissed = true;
+        }
+        hideConnectionBanner(null);
+    });
+}
+
+if (connectionBannerInput) {
+    connectionBannerInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            saveBannerInput();
+        } else if (e.key === 'Escape') {
+            e.stopPropagation();
+            if (activeBannerMode === 'server') {
+                serverPromptDismissed = true;
+            } else if (activeBannerMode === 'token') {
+                authPromptDismissed = true;
+            }
+            hideConnectionBanner(null);
         }
     });
 }
@@ -1160,6 +1359,8 @@ if (resetConnectionBtn) {
         setStoredApiToken('');
         serverPromptDismissed = false;
         authPromptDismissed = false;
+        closeDrawerEditor();
+        hideConnectionBanner(null);
         API_BASE = resolveInitialApiBase();
         updateConnectionUI();
         await initializeSession();
@@ -1168,3 +1369,11 @@ if (resetConnectionBtn) {
 }
 
 updateConnectionUI();
+
+if (
+    isAndroidClient &&
+    (window.location.hostname === 'tauri.localhost' || window.location.hostname.endsWith('.tauri.localhost')) &&
+    !getStoredServerUrl()
+) {
+    promptForServerUrl('Connect P.I.X.I.E. to your Mac Tailscale URL (e.g. http://100.x.x.x:8000):');
+}

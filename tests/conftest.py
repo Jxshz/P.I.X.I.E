@@ -166,6 +166,7 @@ def isolate_gmail_oauth_for_tests():
     env = env_patch.start()
     env.pop("GMAIL_CLIENT_ID", None)
     env.pop("GMAIL_CLIENT_SECRET", None)
+    env.pop("PIXIE_API_TOKEN", None)
     env["DISABLE_SCHEDULER"] = "1"
 
     oauth_patch = patch(

@@ -40,6 +40,18 @@
 
         <div class="main-layout">
             <div class="content-wrapper">
+                <div id="connection-banner" class="connection-banner hidden" role="status" aria-live="polite">
+                    <div class="connection-banner-header">
+                        <span id="connection-banner-message" class="connection-banner-message"></span>
+                        <button id="connection-banner-dismiss" class="connection-banner-dismiss" type="button" aria-label="Dismiss">&times;</button>
+                    </div>
+                    <div class="connection-banner-controls">
+                        <input id="connection-banner-input" class="connection-editor-input" type="text" autocomplete="off" spellcheck="false" />
+                        <button id="connection-banner-save" class="connection-action-btn primary-action-btn" type="button">Save</button>
+                    </div>
+                    <div id="connection-banner-error" class="connection-editor-error hidden"></div>
+                </div>
+
                 <main class="chat-area" id="chat-box">
                     <!-- Chat messages will be appended here -->
                     <div class="message system-msg">
@@ -143,6 +155,15 @@
                             <button id="edit-server-btn" class="connection-action-btn" type="button">Edit Server</button>
                             <button id="edit-token-btn" class="connection-action-btn" type="button">Set Token</button>
                             <button id="reset-connection-btn" class="connection-action-btn" type="button">Reset</button>
+                        </div>
+                        <div id="connection-editor" class="connection-editor hidden">
+                            <div id="connection-editor-label" class="connection-editor-label">SERVER URL</div>
+                            <div class="connection-editor-row">
+                                <input id="connection-editor-input" class="connection-editor-input" type="text" autocomplete="off" spellcheck="false" />
+                                <button id="connection-editor-save" class="connection-action-btn primary-action-btn" type="button">Save</button>
+                                <button id="connection-editor-cancel" class="connection-action-btn" type="button">Cancel</button>
+                            </div>
+                            <div id="connection-editor-error" class="connection-editor-error hidden"></div>
                         </div>
                     </div>
                 </div>

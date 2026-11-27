@@ -12,7 +12,8 @@ def test_frontend_mobile_and_desktop_endpoint_config():
     html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
     css = (ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
 
-    # API_BASE configuration and validation
+    # API_BASE configuration, inline connection UI, and no WKWebView-blocked window.prompt()
+    assert "window.prompt" not in js
     assert "pixie_server_url" in js
     assert "normalizeServerUrl" in js
     assert "http://127.0.0.1:8000" in js
@@ -21,17 +22,26 @@ def test_frontend_mobile_and_desktop_endpoint_config():
     assert "tauri.localhost" in js
     assert "rewriteUrlBase" in js
 
-    # Connection controls reside inside Status/Usage modal (not main header bar)
+    # Connection controls & inline editors reside inside Status/Usage modal & chat banner (not main header bar)
     header_part = html.split("</header>", 1)[0]
     dashboard_part = html.split('id="usage-dashboard"', 1)[1].split("</section>", 1)[0]
     assert 'id="connection-target"' not in header_part
     assert 'id="edit-server-btn"' not in header_part
+    assert 'id="connection-banner"' in html
+    assert 'id="connection-banner-input"' in html
+    assert 'id="connection-banner-save"' in html
     assert 'id="connection-target"' in dashboard_part
     assert 'id="token-status-label"' in dashboard_part
     assert 'id="edit-server-btn"' in dashboard_part
     assert 'id="edit-token-btn"' in dashboard_part
     assert 'id="reset-connection-btn"' in dashboard_part
+    assert 'id="connection-editor"' in dashboard_part
+    assert 'id="connection-editor-input"' in dashboard_part
+    assert 'id="connection-editor-save"' in dashboard_part
+    assert 'id="connection-editor-cancel"' in dashboard_part
     assert ".connection-action-btn" in css
+    assert ".connection-banner" in css
+    assert ".connection-editor" in css
 
 
 def test_tauri_android_compatibility_and_manifest_scaffold():
