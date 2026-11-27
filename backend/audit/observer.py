@@ -54,3 +54,8 @@ class AuditObserver:
             duration_ms=duration_ms,
             error_classification=error_classification,
         )
+
+    def close(self) -> None:
+        """Closes the underlying audit store connection cleanly."""
+        if hasattr(self.store, "close"):
+            self.store.close()

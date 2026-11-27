@@ -1,9 +1,11 @@
 import re
+import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
 from backend.audit.observer import AuditEventType
+from backend.tools.permissions import PermissionLevel
 from backend.tools.registry import ConfirmationRequiredException, ToolRegistry
 
 
@@ -37,6 +39,7 @@ class ActionStep:
 @dataclass
 class ActionPlan:
     steps: list[ActionStep]
+    plan_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
 
 class OrchestrationException(Exception):
@@ -64,13 +67,23 @@ class ActionOrchestrator:
         if not plan.steps:
             raise OrchestrationException("ActionPlan is empty")
 
+        is_multi_step = len(plan.steps) > 1
         step_map = {step.step_id: step for step in plan.steps}
         for step in plan.steps:
             try:
-                self.tool_registry.get_tool(step.tool_name)
+                tool = self.tool_registry.get_tool(step.tool_name)
             except KeyError:
                 raise OrchestrationException(
                     f"Unknown tool '{step.tool_name}' in step '{step.step_id}'"
+                )
+            if is_multi_step and tool.permission in (
+                PermissionLevel.CONFIRM_REQUIRED,
+                PermissionLevel.PRIVILEGED,
+            ):
+                raise OrchestrationException(
+                    f"Multi-step action plans cannot include {tool.permission.value.upper()} "
+                    f"tool '{step.tool_name}' (step '{step.step_id}'). Execute mutating or "
+                    "privileged actions as a single-step execution until multi-step HITL resume is implemented."
                 )
             for dep in step.dependencies:
                 if dep not in step_map:
@@ -167,6 +180,7 @@ class ActionOrchestrator:
                 self.tool_registry.audit.log(
                     AuditEventType.CANCELLED,
                     tool_name=step.tool_name,
+                    plan_id=plan.plan_id,
                     step_id=step.step_id,
                     correlation_id=context.tool_call_id,
                 )
@@ -185,6 +199,7 @@ class ActionOrchestrator:
                 self.tool_registry.audit.log(
                     AuditEventType.SKIPPED,
                     tool_name=step.tool_name,
+                    plan_id=plan.plan_id,
                     step_id=step.step_id,
                     correlation_id=context.tool_call_id,
                 )
@@ -227,7 +242,7 @@ class ActionOrchestrator:
                     tool_call_id=context.tool_call_id,
                     is_confirmed=context.is_confirmed,
                     session_id=context.session_id,
-                    audit_metadata={"step_id": step.step_id},
+                    audit_metadata={"plan_id": plan.plan_id, "step_id": step.step_id},
                 )
                 result_data = json.loads(result_str)
                 if result_data.get("status") == "success":

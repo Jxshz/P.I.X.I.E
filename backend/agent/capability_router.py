@@ -56,7 +56,7 @@ class CapabilityRouter:
         "set_task_priority": "reminders",
         "set_reminder_recurrence": "reminders",
         # Orchestration
-        "execute_plan": "orchestration",
+        "execute_action_plan": "orchestration",
     }
 
     DOMAIN_KEYWORDS = {

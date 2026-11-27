@@ -183,3 +183,37 @@ def test_planner_tool_adversarial_injection(monkeypatch):
             events_json=events_json,
             reminders_json="[]",
         )
+
+
+def test_planner_prompt_uses_actual_tool_argument_keys(monkeypatch):
+    from backend.tools.calendar_planning import SYSTEM_PROMPT
+
+    assert "start_iso" in SYSTEM_PROMPT
+    assert "end_iso" in SYSTEM_PROMPT
+    assert "due_iso" in SYSTEM_PROMPT
+    assert "attendees" not in SYSTEM_PROMPT
+    assert "due_date" not in SYSTEM_PROMPT
+    assert "(title, start, end" not in SYSTEM_PROMPT
+
+    planner = ProposeCalendarActionPlanTool()
+    mock = MockGroqResponse(
+        {
+            "status": "valid",
+            "steps": [
+                {
+                    "step_id": "s1",
+                    "tool_name": "create_reminder",
+                    "arguments": {"title": "Naive", "due_iso": "2026-09-15T15:00:00"},
+                }
+            ],
+        }
+    )
+    mock.patch_call_groq(monkeypatch)
+
+    with pytest.raises(ActionExecutionError, match="must be timezone-aware"):
+        planner.execute(
+            ExecutionContext(tool_call_id="test", is_confirmed=False),
+            intent="Create reminder",
+            events_json="[]",
+            reminders_json="[]",
+        )

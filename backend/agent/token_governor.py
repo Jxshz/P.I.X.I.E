@@ -151,16 +151,18 @@ class TokenGovernor:
 
             tokens = reservation.tokens
 
-            # Extract actual usage if present
+            # Extract actual usage if present (guard against non-int mocks/bools)
             if (
                 actual_usage
                 and hasattr(actual_usage, "total_tokens")
-                and actual_usage.total_tokens is not None
+                and isinstance(actual_usage.total_tokens, int)
+                and not isinstance(actual_usage.total_tokens, bool)
             ):
                 tokens = actual_usage.total_tokens
             elif (
                 isinstance(actual_usage, dict)
-                and actual_usage.get("total_tokens") is not None
+                and isinstance(actual_usage.get("total_tokens"), int)
+                and not isinstance(actual_usage.get("total_tokens"), bool)
             ):
                 tokens = actual_usage["total_tokens"]
 

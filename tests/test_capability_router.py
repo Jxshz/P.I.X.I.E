@@ -72,6 +72,35 @@ def test_contextual_routing():
 def test_tool_allowance():
     router = CapabilityRouter()
     assert router.is_tool_allowed("list_events", {"calendar", "orchestration"}) is True
-    assert router.is_tool_allowed("list_events", {"gmail", "orchestration"}) is False
-    assert router.is_tool_allowed("execute_plan", {"orchestration"}) is True
+    assert (
+        router.is_tool_allowed("list_events", {"gmail_read", "orchestration"}) is False
+    )
+    assert router.is_tool_allowed("execute_action_plan", {"orchestration"}) is True
+    assert router.is_tool_allowed("execute_plan", {"orchestration"}) is False
     assert router.is_tool_allowed("unknown_tool", {"calendar"}) is False
+
+
+def test_capability_router_matches_real_tool_registry():
+    from backend.agent.core import AgentCore
+
+    router = CapabilityRouter()
+    agent = AgentCore(enable_memory=False)
+    registered_names = set(agent.tool_registry._tools.keys())
+    mapped_names = set(router.TOOL_CAPABILITIES.keys())
+
+    # Every registered tool in ToolRegistry must have a capability mapping, and vice versa
+    assert registered_names == mapped_names
+
+    # Explicit verification of real ToolRegistry tool names across key domains
+    for tool_name, expected_cap in (
+        ("execute_action_plan", "orchestration"),
+        ("propose_calendar_action_plan", "calendar"),
+        ("summarize_email", "gmail_read"),
+        ("send_email", "gmail_write"),
+        ("create_event", "calendar"),
+        ("create_reminder", "reminders"),
+        ("read_file", "filesystem"),
+        ("system_diagnostics", "system"),
+    ):
+        assert tool_name in registered_names
+        assert router.is_tool_allowed(tool_name, {expected_cap}) is True

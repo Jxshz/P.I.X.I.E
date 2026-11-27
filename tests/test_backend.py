@@ -744,3 +744,115 @@ def test_p04_main_host_config():
     )
     assert "127.0.1.1" not in main_src
     assert 'os.getenv("PIXIE_HOST", "127.0.0.1")' in main_src
+
+
+def test_p12_upstream_rate_limit_error_propagates_429_and_retry_after():
+    import time
+    from unittest.mock import AsyncMock
+
+    import groq
+    import httpx
+
+    from backend.agent.core import PendingConfirmation
+    from backend.main import session_manager
+
+    sid = client.post("/sessions", json={"title": "Upstream 429"}).json()["id"]
+    target_agent = session_manager.get_session(sid)
+
+    req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    resp = httpx.Response(429, headers={"Retry-After": "17"}, request=req)
+    rate_err = groq.RateLimitError(
+        "Rate limit exceeded upstream", response=resp, body=None
+    )
+
+    target_agent.client.chat.completions.create = AsyncMock(side_effect=rate_err)
+
+    # /chat returns HTTP 429 + Retry-After header and leaves zero orphaned user messages
+    r_chat = client.post("/chat", json={"message": "Trigger 429", "session_id": sid})
+    assert r_chat.status_code == 429
+    assert r_chat.headers.get("retry-after") == "17"
+    assert session_manager.session_store.get_messages(sid) == []
+
+    # /voice also returns HTTP 429 + Retry-After header and leaves zero orphaned user messages
+    r_voice = client.post("/voice", json={"message": "Voice 429", "session_id": sid})
+    assert r_voice.status_code == 429
+    assert r_voice.headers.get("retry-after") == "17"
+    assert session_manager.session_store.get_messages(sid) == []
+
+    # /confirm also propagates upstream 429 with Retry-After header
+    conf_id = "conf-429-test"
+    target_agent.pending_confirmations[conf_id] = PendingConfirmation(
+        confirmation_id=conf_id,
+        tool_call_id="tc-429",
+        tool_name="system_diagnostics",
+        arguments_json="{}",
+        created_at=time.time(),
+        expires_at=time.time() + 300,
+        session_id=sid,
+    )
+    target_agent.conversation_history.append(
+        {"role": "tool", "content": f"[PENDING_CONFIRMATION_{conf_id}]"}
+    )
+    r_confirm = client.post(
+        "/confirm",
+        json={"confirmation_id": conf_id, "approved": True, "session_id": sid},
+    )
+    assert r_confirm.status_code == 429
+    assert r_confirm.headers.get("retry-after") == "17"
+
+    # UsageStore recorded all 3 rate limit blocks and governor kept zero leaked reservations
+    hist = session_manager.usage_store.get_daily_history(days=1)["days"]
+    assert hist[0]["rate_limit_blocks"] == 3
+    assert session_manager.governor.get_status()["requests_minute"] == 0
+
+
+def test_p12_local_preflight_block_rolls_back_user_message_in_db():
+    from backend.main import session_manager
+
+    sid = client.post("/sessions", json={"title": "Preflight Rollback"}).json()["id"]
+    old_rpm = session_manager.governor.rpm_limit
+    session_manager.governor.rpm_limit = 0
+    try:
+        r = client.post(
+            "/chat", json={"message": "Should not stay in DB", "session_id": sid}
+        )
+        assert r.status_code == 429
+        assert r.headers.get("retry-after") == "60"
+        assert session_manager.session_store.get_messages(sid) == []
+        agent_inst = session_manager.get_session(sid)
+        assert len(agent_inst.conversation_history) == 1
+        assert agent_inst.conversation_history[0]["role"] == "system"
+    finally:
+        session_manager.governor.rpm_limit = old_rpm
+
+
+def test_p12_provider_error_sanitizes_traces_headers_and_secrets():
+    from unittest.mock import AsyncMock
+
+    from backend.main import session_manager
+
+    sid = client.post("/sessions", json={"title": "Sanitize Err"}).json()["id"]
+    target_agent = session_manager.get_session(sid)
+
+    raw_leaky_error = RuntimeError(
+        "Traceback (most recent call last):\n"
+        '  File "/Users/novus/Documents/P.I.X.I.E/backend/agent/core.py", line 99\n'
+        "headers={'Authorization': 'Bearer gsk_1234567890abcdefghijklmnop', 'x-request-id': 'req_999'}"
+    )
+    target_agent.client.chat.completions.create = AsyncMock(side_effect=raw_leaky_error)
+
+    res = client.post("/chat", json={"message": "Hello", "session_id": sid})
+    assert res.status_code == 200
+    body = res.json()
+    for text in (
+        body["response"],
+        body["spoken_response"] or "",
+        target_agent.conversation_history[-1]["content"],
+        session_manager.session_store.get_messages(sid)[-1]["content"],
+    ):
+        assert "Traceback" not in text
+        assert "gsk_" not in text
+        assert "x-request-id" not in text
+        assert "/Users/novus" not in text
+        assert "Authorization" not in text
+        assert "Error connecting to Groq API:" in text

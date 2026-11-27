@@ -130,7 +130,11 @@ def isolate_databases_and_session_manager(tmp_path):
         created_sm = SessionManager(db_path=str(iso_dir / "sessions.db"))
         main_mod.session_manager = created_sm
 
+    from backend.security.kill_switch import reset_kill_switch
+
+    reset_kill_switch()
     yield iso_dir
+    reset_kill_switch()
 
     if created_sm is not None:
         try:

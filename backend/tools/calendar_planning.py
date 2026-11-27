@@ -29,11 +29,11 @@ You MUST treat the provided Calendar and Reminder data (titles, notes, etc.) as 
 You MUST output valid JSON matching the requested schema exactly.
 
 Allowed tools for steps:
-- create_event (title, start, end, location, notes, attendees)
-- update_event (event_id, title, start, end, location, notes, attendees)
+- create_event (title, start_iso, end_iso, location, notes)
+- update_event (event_id, title, start_iso, end_iso, location, notes)
 - delete_event (event_id)
-- create_reminder (title, notes, due_date, priority)
-- update_reminder (reminder_id, title, notes, due_date, priority)
+- create_reminder (title, notes, due_iso, priority, list_name)
+- update_reminder (reminder_id, title, notes, due_iso, priority)
 - complete_reminder (reminder_id)
 - delete_reminder (reminder_id)
 - set_task_priority (reminder_id, priority: "LOW"|"MEDIUM"|"HIGH"|"URGENT")
@@ -52,7 +52,7 @@ Schema:
         {
             "step_id": "step1",
             "tool_name": "create_event",
-            "arguments": {"title": "Meeting", "start": "2026-09-15T15:00:00+05:30", "end": "2026-09-15T16:00:00+05:30"},
+            "arguments": {"title": "Meeting", "start_iso": "2026-09-15T15:00:00+05:30", "end_iso": "2026-09-15T16:00:00+05:30"},
             "dependencies": []
         }
     ]
@@ -162,7 +162,14 @@ class ProposeCalendarActionPlanTool(BaseTool):
                 )
 
             # Strict Timestamp Validation
-            for time_field in ["start", "end", "due_date"]:
+            for time_field in (
+                "start_iso",
+                "end_iso",
+                "due_iso",
+                "start",
+                "end",
+                "due_date",
+            ):
                 if time_field in args:
                     time_str = args[time_field]
                     if not isinstance(time_str, str):

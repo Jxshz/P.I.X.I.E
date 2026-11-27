@@ -1,6 +1,8 @@
 import asyncio
+import gc
 import os
 import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +12,11 @@ from backend.agent.core import (
     generate_spoken_response,
 )
 from backend.agent.token_governor import TokenGovernor
+from backend.llm import (
+    LLMProvider,
+    bind_shared_governance,
+    unbind_shared_governance,
+)
 from backend.memory import MemoryObservabilityService, MemoryService
 from backend.storage.memory_audit_store import MemoryAuditStore
 from backend.storage.memory_store import MemoryStore
@@ -33,6 +40,7 @@ class SessionManager:
         memory_audit_db_path: str | None = None,
         governor: TokenGovernor | None = None,
         usage_store: UsageStore | None = None,
+        max_cached_sessions: int | None = None,
     ):
         self.session_store = session_store or SessionStore(db_path=db_path)
         self.model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
@@ -71,6 +79,12 @@ class SessionManager:
             if usage_store is not None
             else UsageStore(db_path=resolved_usage_db)
         )
+        self.llm_provider = LLMProvider(
+            governor=self.governor,
+            usage_store=self.usage_store,
+            model=self.model,
+        )
+        bind_shared_governance(self.governor, self.usage_store)
         self.memory_audit_store = MemoryAuditStore(db_path=resolved_memory_audit_db)
         self.memory_observability = MemoryObservabilityService(
             audit_store=self.memory_audit_store
@@ -80,9 +94,43 @@ class SessionManager:
             memory_store=self.memory_store, observability=self.memory_observability
         )
 
-        self._active_agents: dict[str, AgentCore] = {}
+        self.max_cached_sessions = self._resolve_max_cached_sessions(
+            max_cached_sessions
+        )
+        self._active_agents: OrderedDict[str, AgentCore] = OrderedDict()
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _resolve_max_cached_sessions(explicit: int | None) -> int:
+        if explicit is not None:
+            return max(1, int(explicit))
+        raw = os.getenv("PIXIE_MAX_CACHED_SESSIONS", "10").strip()
+        try:
+            val = int(raw)
+            return val if val >= 1 else 10
+        except ValueError:
+            return 10
+
+    def _evict_lru_locked(self, protected_session_id: str | None = None) -> bool:
+        evicted = False
+        if len(self._active_agents) <= self.max_cached_sessions:
+            return False
+
+        for candidate_sid in list(self._active_agents.keys()):
+            if len(self._active_agents) <= self.max_cached_sessions:
+                break
+            if candidate_sid == protected_session_id:
+                continue
+            lock = self._session_locks.get(candidate_sid)
+            if lock is not None and lock.locked():
+                continue
+            evicted_agent = self._active_agents.pop(candidate_sid, None)
+            if evicted_agent and hasattr(evicted_agent, "close"):
+                evicted_agent.close()
+            self._session_locks.pop(candidate_sid, None)
+            evicted = True
+        return evicted
 
     def _build_agent(self, session_id: str) -> AgentCore:
         return AgentCore(
@@ -93,6 +141,7 @@ class SessionManager:
             memory_audit_db_path=self.memory_audit_store.db_path,
             governor=self.governor,
             usage_store=self.usage_store,
+            llm_provider=self.llm_provider,
         )
 
     def get_session_lock(self, session_id: str) -> asyncio.Lock:
@@ -110,22 +159,29 @@ class SessionManager:
         """
         Persists a new session in SessionStore and initializes its AgentCore instance.
         """
+        evicted = False
         with self._lock:
             meta = self.session_store.create_session(title=title, session_id=session_id)
             sid = meta["id"]
             agent = self._build_agent(sid)
             self._active_agents[sid] = agent
+            self._active_agents.move_to_end(sid)
             if sid not in self._session_locks:
                 self._session_locks[sid] = asyncio.Lock()
-            return agent
+            evicted = self._evict_lru_locked(protected_session_id=sid)
+        if evicted:
+            gc.collect()
+        return agent
 
     def get_session(self, session_id: str) -> AgentCore | None:
         """
         Retrieves the AgentCore instance for a given session_id.
         Returns None if the session does not exist in SessionStore.
         """
+        evicted = False
         with self._lock:
             if session_id in self._active_agents:
+                self._active_agents.move_to_end(session_id)
                 return self._active_agents[session_id]
 
             meta = self.session_store.get_session(session_id)
@@ -134,9 +190,13 @@ class SessionManager:
 
             agent = self._build_agent(session_id)
             self._active_agents[session_id] = agent
+            self._active_agents.move_to_end(session_id)
             if session_id not in self._session_locks:
                 self._session_locks[session_id] = asyncio.Lock()
-            return agent
+            evicted = self._evict_lru_locked(protected_session_id=session_id)
+        if evicted:
+            gc.collect()
+        return agent
 
     def get_or_create_session(
         self, session_id: str | None = None, title: str = "New Chat"
@@ -181,7 +241,9 @@ class SessionManager:
         Removes active AgentCore instance & lock from memory and deletes session from SessionStore.
         """
         with self._lock:
-            self._active_agents.pop(session_id, None)
+            removed = self._active_agents.pop(session_id, None)
+            if removed and hasattr(removed, "close"):
+                removed.close()
             self._session_locks.pop(session_id, None)
             return self.session_store.delete_session(session_id)
 
@@ -191,9 +253,14 @@ class SessionManager:
         """
         with self._lock:
             if session_id:
-                self._active_agents.pop(session_id, None)
+                removed = self._active_agents.pop(session_id, None)
+                if removed and hasattr(removed, "close"):
+                    removed.close()
                 self._session_locks.pop(session_id, None)
             else:
+                for agent in self._active_agents.values():
+                    if hasattr(agent, "close"):
+                        agent.close()
                 self._active_agents.clear()
                 self._session_locks.clear()
 
@@ -208,8 +275,12 @@ class SessionManager:
         Clears cached agents and locks, and closes underlying stores cleanly.
         """
         with self._lock:
+            for agent in self._active_agents.values():
+                if hasattr(agent, "close"):
+                    agent.close()
             self._active_agents.clear()
             self._session_locks.clear()
+            unbind_shared_governance(self.governor, self.usage_store)
             self.session_store.close()
             self.usage_store.close()
             self.memory_service.close()

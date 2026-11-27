@@ -12,26 +12,19 @@ class UsageStore:
             # Store in the same directory as this file by default
             db_path = str(Path(__file__).parent / "usage.db")
         self.db_path = db_path
-        self._local = threading.local()
         self._lock = threading.Lock()
         self._is_memory = db_path == ":memory:" or "mode=memory" in db_path
-
-        if self._is_memory:
-            self._shared_conn = sqlite3.connect(self.db_path, check_same_thread=False)
-            self._shared_conn.row_factory = sqlite3.Row
-            self._init_db(self._shared_conn)
-        else:
-            self._init_db(self._get_connection())
+        self._conn: sqlite3.Connection | None = None
+        self._init_db()
 
     def _get_connection(self) -> sqlite3.Connection:
-        if self._is_memory:
-            return self._shared_conn
-        if not hasattr(self._local, "conn"):
-            # Enable WAL mode for better concurrency and performance
-            self._local.conn = sqlite3.connect(self.db_path, timeout=10.0)
-            self._local.conn.row_factory = sqlite3.Row
-            self._local.conn.execute("PRAGMA journal_mode=WAL")
-        return self._local.conn
+        if self._conn is None:
+            conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            if not self._is_memory:
+                conn.execute("PRAGMA journal_mode=WAL")
+            self._conn = conn
+        return self._conn
 
     def _init_db(self, conn: sqlite3.Connection | None = None):
         with self._lock:
@@ -123,17 +116,11 @@ class UsageStore:
             return {"days": results}
 
     def close(self) -> None:
-        """Closes database connections cleanly."""
+        """Closes database connection cleanly."""
         with self._lock:
-            if self._is_memory and hasattr(self, "_shared_conn") and self._shared_conn:
+            if self._conn is not None:
                 try:
-                    self._shared_conn.close()
+                    self._conn.close()
                 except Exception:
                     pass
-                self._shared_conn = None
-            elif hasattr(self._local, "conn") and self._local.conn:
-                try:
-                    self._local.conn.close()
-                except Exception:
-                    pass
-                delattr(self._local, "conn")
+                self._conn = None

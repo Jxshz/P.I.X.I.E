@@ -1,5 +1,7 @@
+import asyncio
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -7,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import groq
 from dotenv import load_dotenv
 from groq import AsyncGroq
 
@@ -18,6 +21,8 @@ from backend.agent.personality import (
 )
 from backend.agent.token_governor import TokenGovernor
 from backend.audit.observer import AuditEventType
+from backend.llm import LLMProvider, ProviderRateLimitError, get_groq_timeout
+from backend.llm.provider import extract_retry_after_seconds
 from backend.memory import (
     MemoryCommandExecutor,
     MemoryCommandIntent,
@@ -41,11 +46,46 @@ load_dotenv(dotenv_path=env_path)
 
 
 class RateLimitException(Exception):
-    """Raised when the Token Governor blocks a request."""
+    """Raised when the Token Governor or upstream LLM provider blocks a request."""
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, retry_after: int | None = None):
         self.message = message
+        self.retry_after = retry_after if retry_after and retry_after > 0 else 60
         super().__init__(self.message)
+
+
+_SENSITIVE_ERROR_PATTERN = re.compile(
+    r"(traceback|file\s+\"|headers\s*=|x-request-id|authorization|bearer\s+"
+    r"|cookie|api[_-]?key|gsk_[A-Za-z0-9]{10,}|sk-[A-Za-z0-9]{10,}"
+    r"|https?://|<!doctype|<html|\{|\}|[\r\n]|(?:/[\w.\-]+){2,})",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_provider_error(exc: Exception) -> str:
+    """Formats a provider error safely without leaking stack traces, headers, paths, or keys."""
+    if isinstance(exc, (groq.APITimeoutError, TimeoutError, asyncio.TimeoutError)):
+        detail = "Request to the AI provider timed out. Please try again."
+    elif isinstance(exc, groq.APIConnectionError):
+        detail = "Unable to reach the AI provider. Please try again."
+    elif isinstance(exc, groq.AuthenticationError):
+        detail = "AI provider authentication failed. Please verify configuration."
+    elif isinstance(exc, groq.InternalServerError):
+        detail = "The AI provider is temporarily unavailable. Please try again."
+    elif isinstance(exc, groq.APIStatusError):
+        status_code = getattr(exc, "status_code", None)
+        detail = (
+            f"AI provider returned an error (status {status_code})."
+            if isinstance(status_code, int)
+            else "AI provider returned an error response."
+        )
+    else:
+        raw = str(exc or "").strip()
+        if not raw or len(raw) > 140 or _SENSITIVE_ERROR_PATTERN.search(raw):
+            detail = "Unexpected provider error. Please try again."
+        else:
+            detail = raw
+    return f"Error connecting to Groq API: {detail}"
 
 
 @dataclass
@@ -72,15 +112,26 @@ class AgentCore:
         memory_audit_db_path: str | None = None,
         governor: TokenGovernor | None = None,
         usage_store: UsageStore | None = None,
+        llm_provider: LLMProvider | None = None,
     ):
         # AsyncGroq automatically picks up GROQ_API_KEY from env
-        self.client = AsyncGroq()
+        self.client = AsyncGroq(timeout=get_groq_timeout())
         # Use model from environment, fallback to the confirmed working model
         self.model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 
         self.governor = governor if governor is not None else TokenGovernor()
         self.usage_store = (
             usage_store if usage_store is not None else UsageStore(db_path=db_path)
+        )
+        self.llm_provider = (
+            llm_provider
+            if llm_provider is not None
+            else LLMProvider(
+                governor=self.governor,
+                usage_store=self.usage_store,
+                model=self.model,
+                async_client=self.client,
+            )
         )
         self.tool_registry = ToolRegistry()
 
@@ -362,20 +413,33 @@ class AgentCore:
 
     def _persist_message(
         self, role: str, content: str, tool_calls_json: str | None = None
-    ):
+    ) -> str | None:
         """Helper to persist a message to session_store safely."""
         if not self.session_store or not self.session_id:
-            return
+            return None
         try:
-            self.session_store.add_message(
+            saved = self.session_store.add_message(
                 session_id=self.session_id,
                 role=role,
                 content=content,
                 tool_calls_json=tool_calls_json,
             )
+            if isinstance(saved, dict):
+                return saved.get("id")
         except Exception:
             # Persistence failures must not corrupt in-memory history or crash flow
             pass
+        return None
+
+    def _rollback_pending_user_turn(self, pending_user_msg_id: str | None) -> None:
+        """Removes an unfulfilled iteration-0 turn from RAM and SessionStore."""
+        if len(self.conversation_history) > 1:
+            self.conversation_history.pop()
+        if pending_user_msg_id and self.session_store:
+            try:
+                self.session_store.delete_message(pending_user_msg_id)
+            except Exception:
+                pass
 
     @property
     def context_lock(self):
@@ -488,8 +552,9 @@ class AgentCore:
                     tool_name=pending.tool_name,
                     correlation_id=pending.tool_call_id,
                 )
-                # Re-check and execute tool (lock is released so we can execute safely)
-                tool_result_str = self.tool_registry.execute_tool(
+                # Re-check and execute tool (offloaded off event loop so sync osascript/API calls don't block)
+                tool_result_str = await asyncio.to_thread(
+                    self.tool_registry.execute_tool,
                     name=pending.tool_name,
                     arguments_json=pending.arguments_json,
                     tool_call_id=pending.tool_call_id,
@@ -563,8 +628,8 @@ class AgentCore:
                     return display_msg, spoken_msg, None
 
             self.conversation_history.append({"role": "user", "content": user_input})
-            self._persist_message("user", user_input)
-            return await self._resume_loop()
+            pending_user_msg_id = self._persist_message("user", user_input)
+            return await self._resume_loop(pending_user_msg_id=pending_user_msg_id)
 
     def _get_llm_messages(self) -> list[dict[str, Any]]:
         """
@@ -602,7 +667,9 @@ class AgentCore:
 
         return llm_msgs
 
-    async def _resume_loop(self) -> tuple[str, str, dict[str, Any] | None]:
+    async def _resume_loop(
+        self, pending_user_msg_id: str | None = None
+    ) -> tuple[str, str, dict[str, Any] | None]:
         """
         Internal loop to run inference.
         """
@@ -630,8 +697,8 @@ class AgentCore:
                     llm_messages, tools=tools
                 )
             except Exception:
-                if iteration == 0 and len(self.conversation_history) > 1:
-                    self.conversation_history.pop()
+                if iteration == 0:
+                    self._rollback_pending_user_turn(pending_user_msg_id)
                 msg = "Sir, my token governor is currently experiencing issues. Please try again in a moment."
                 self.conversation_history.append({"role": "assistant", "content": msg})
                 self._persist_message("assistant", msg)
@@ -640,37 +707,23 @@ class AgentCore:
                 return display_msg, spoken_msg, None
 
             if not is_allowed:
-                if iteration == 0 and len(self.conversation_history) > 1:
-                    self.conversation_history.pop()
+                if iteration == 0:
+                    self._rollback_pending_user_turn(pending_user_msg_id)
                 self.usage_store.record_rate_limit(self.model)
                 raise RateLimitException(error_msg)
 
             try:
-                kwargs = {
-                    "messages": llm_messages,
-                    "model": self.model,
-                    "temperature": 0.7,
-                    "max_tokens": self.governor.max_completion_tokens,
-                }
-                if tools:
-                    kwargs["tools"] = tools
-                    kwargs["tool_choice"] = "auto"
-
-                chat_completion = await self.client.chat.completions.create(**kwargs)
-
-                usage = getattr(chat_completion, "usage", None)
-                self.governor.record_usage(reservation, usage, failed=False)
-
-                if usage:
-                    req_tokens = getattr(usage, "prompt_tokens", None)
-                    tot_tokens = getattr(usage, "total_tokens", 0)
-                    self.usage_store.record_success(
-                        self.model, total_tokens=tot_tokens, request_tokens=req_tokens
-                    )
-                else:
-                    self.usage_store.record_success(
-                        self.model, total_tokens=0, request_tokens=None
-                    )
+                chat_completion = await self.llm_provider.achat_completion(
+                    messages=llm_messages,
+                    tools=tools or None,
+                    model=self.model,
+                    temperature=0.7,
+                    max_tokens=self.governor.max_completion_tokens,
+                    reservation=reservation,
+                    governor=self.governor,
+                    usage_store=self.usage_store,
+                    client=self.client,
+                )
 
                 message = chat_completion.choices[0].message
 
@@ -740,7 +793,8 @@ class AgentCore:
                         continue
 
                     try:
-                        tool_result_str = self.tool_registry.execute_tool(
+                        tool_result_str = await asyncio.to_thread(
+                            self.tool_registry.execute_tool,
                             name,
                             arguments,
                             tool_call_id=tc.id,
@@ -811,9 +865,24 @@ class AgentCore:
                     spoken_response = generate_spoken_response(msg)
                     return display_response, spoken_response, action_required
 
+            except groq.RateLimitError as exc:
+                self.governor.record_usage(reservation, failed=True)
+                self.usage_store.record_rate_limit(self.model)
+                if iteration == 0:
+                    self._rollback_pending_user_turn(pending_user_msg_id)
+                raise RateLimitException(
+                    "Sir, my AI provider rate limit has been reached. Please give me a moment.",
+                    retry_after=extract_retry_after_seconds(exc),
+                ) from exc
+            except ProviderRateLimitError as exc:
+                if iteration == 0:
+                    self._rollback_pending_user_turn(pending_user_msg_id)
+                raise RateLimitException(
+                    exc.message, retry_after=exc.retry_after
+                ) from exc
             except Exception as e:
                 self.governor.record_usage(reservation, failed=True)
-                error_msg = f"Error connecting to Groq API: {e!s}"
+                error_msg = _sanitize_provider_error(e)
                 self.conversation_history.append(
                     {"role": "assistant", "content": error_msg}
                 )
@@ -856,3 +925,8 @@ class AgentCore:
     def get_status(self) -> dict[str, Any]:
         """Returns the current status of the Token Governor."""
         return self.governor.get_status()
+
+    def close(self) -> None:
+        """Releases session-owned resources such as tool audit connections."""
+        if hasattr(self.tool_registry, "close"):
+            self.tool_registry.close()

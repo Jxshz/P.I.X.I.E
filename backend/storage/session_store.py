@@ -151,10 +151,19 @@ class SessionStore:
 
     def delete_session(self, session_id: str) -> bool:
         """Deletes a session and all its associated messages via cascade."""
-        conn = self._get_connection()
-        cursor = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-        conn.commit()
-        return cursor.rowcount > 0
+        with self._lock:
+            conn = self._get_connection()
+            cursor = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def delete_message(self, message_id: str) -> bool:
+        """Deletes a single message record by ID cleanly."""
+        with self._lock:
+            conn = self._get_connection()
+            cursor = conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
+            conn.commit()
+            return cursor.rowcount > 0
 
     def add_message(
         self,

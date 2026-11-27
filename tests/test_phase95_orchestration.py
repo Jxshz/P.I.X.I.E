@@ -227,3 +227,53 @@ def test_execute_plan_cancellation(orchestrator, context):
     assert result["status"] == "partial_failure"
     assert result["steps"][0]["state"] == "cancelled"
     assert result["steps"][1]["state"] == "cancelled"
+
+
+def test_action_plan_has_default_plan_id_and_argument_error_audits_cleanly(
+    orchestrator, context
+):
+    plan = ActionPlan(
+        [
+            ActionStep("1", "dummy_safe", {"val": "Hello"}),
+            ActionStep(
+                "2", "dummy_safe", {"val": "$1.missing_key"}, dependencies=["1"]
+            ),
+        ]
+    )
+    assert isinstance(plan.plan_id, str) and len(plan.plan_id) > 0
+    result = orchestrator.execute_plan(context, plan)
+    assert result["status"] == "partial_failure"
+    assert result["steps"][1]["state"] == "failed"
+    assert "Argument resolution failed" in result["steps"][1]["error"]
+
+
+def test_multi_step_plan_rejects_confirm_required_and_privileged_steps(registry):
+    class DummyPrivilegedTool(BaseTool):
+        name = "dummy_priv"
+        description = "Privileged dummy tool"
+        permission = PermissionLevel.PRIVILEGED
+        schema = {"type": "object", "properties": {}}
+
+        def execute(self, context, **kwargs):
+            return {"ok": True}
+
+    registry.register(DummyPrivilegedTool())
+    orch = ActionOrchestrator(registry)
+
+    confirm_plan = ActionPlan(
+        [
+            ActionStep("1", "dummy_safe", {}),
+            ActionStep("2", "dummy_confirm", {}, dependencies=["1"]),
+        ]
+    )
+    with pytest.raises(OrchestrationException, match="single-step"):
+        orch.validate_plan(confirm_plan)
+
+    priv_plan = ActionPlan(
+        [
+            ActionStep("1", "dummy_safe", {}),
+            ActionStep("2", "dummy_priv", {}, dependencies=["1"]),
+        ]
+    )
+    with pytest.raises(OrchestrationException, match="single-step"):
+        orch.validate_plan(priv_plan)

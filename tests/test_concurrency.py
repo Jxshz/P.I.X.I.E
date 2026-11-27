@@ -348,3 +348,113 @@ async def test_clear_context_clears_pending_and_history(agent):
     assert len(agent.conversation_history) == 1
     assert agent.conversation_history[0]["role"] == "system"
     assert len(agent.pending_confirmations) == 0
+
+
+@pytest.mark.asyncio
+async def test_p15_sync_tool_execution_offloaded_off_event_loop(agent, monkeypatch):
+    """
+    Verifies slow synchronous tool execution in both _resume_loop and handle_confirmation
+    runs via asyncio.to_thread without blocking concurrent event-loop tasks.
+    """
+    from backend.tools.base import BaseTool
+    from backend.tools.permissions import PermissionLevel
+
+    class SlowConfirmTool(BaseTool):
+        name = "slow_sync_confirm"
+        description = "Sleeps synchronously to verify thread offloading"
+        permission = PermissionLevel.CONFIRM_REQUIRED
+        schema = {"type": "object", "properties": {}}
+
+        def execute(self, context, **kwargs):
+            time.sleep(0.25)
+            return "Slow confirm completed"
+
+    class SlowSafeTool(BaseTool):
+        name = "slow_sync_safe"
+        description = "Sleeps synchronously in _resume_loop"
+        permission = PermissionLevel.SAFE
+        schema = {"type": "object", "properties": {}}
+
+        def execute(self, context, **kwargs):
+            time.sleep(0.25)
+            return "Slow safe completed"
+
+    agent.tool_registry.register(SlowSafeTool())
+    agent.tool_registry.register(SlowConfirmTool())
+    monkeypatch.setitem(
+        agent.capability_router.TOOL_CAPABILITIES, "slow_sync_safe", "system"
+    )
+    monkeypatch.setitem(
+        agent.capability_router.TOOL_CAPABILITIES, "slow_sync_confirm", "system"
+    )
+
+    call_idx = 0
+
+    async def mock_create(**kwargs):
+        nonlocal call_idx
+        call_idx += 1
+
+        class MockMsg:
+            pass
+
+        msg = MockMsg()
+        if call_idx == 1:
+
+            class Fn:
+                name = "slow_sync_safe"
+                arguments = "{}"
+
+            class TC:
+                id = "tc_safe"
+                function = Fn()
+
+            msg.content = None
+            msg.tool_calls = [TC()]
+        else:
+            msg.content = "Done after tool"
+            msg.tool_calls = None
+
+        class Choice:
+            message = msg
+
+        class Comp:
+            choices = [Choice()]
+            usage = None
+
+        return Comp()
+
+    monkeypatch.setattr(agent.client.chat.completions, "create", mock_create)
+
+    loop_ticks = 0
+
+    async def heartbeat():
+        nonlocal loop_ticks
+        for _ in range(10):
+            await asyncio.sleep(0.02)
+            loop_ticks += 1
+
+    # 1. Slow tool inside process_intent/_resume_loop leaves event loop responsive
+    t_chat = asyncio.create_task(agent.process_intent("Check system slow_sync_safe"))
+    t_beat = asyncio.create_task(heartbeat())
+    await asyncio.gather(t_chat, t_beat)
+    assert loop_ticks == 10
+
+    # 2. Slow tool inside handle_confirmation leaves event loop responsive
+    conf_id = "conf-slow-thread"
+    agent.pending_confirmations[conf_id] = PendingConfirmation(
+        confirmation_id=conf_id,
+        tool_call_id="tc_slow_conf",
+        tool_name="slow_sync_confirm",
+        arguments_json="{}",
+        created_at=time.time(),
+        expires_at=time.time() + 300,
+    )
+    agent.conversation_history.append(
+        {"role": "tool", "content": f"[PENDING_CONFIRMATION_{conf_id}]"}
+    )
+    loop_ticks = 0
+    t_conf = asyncio.create_task(agent.handle_confirmation(conf_id, approved=True))
+    t_beat2 = asyncio.create_task(heartbeat())
+    res_disp, _, _ = (await asyncio.gather(t_conf, t_beat2))[0]
+    assert loop_ticks == 10
+    assert "Done after tool" in res_disp

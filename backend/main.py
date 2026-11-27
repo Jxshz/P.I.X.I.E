@@ -13,6 +13,11 @@ from pydantic import BaseModel
 from backend.agent.core import RateLimitException
 from backend.agent.session_manager import SessionManager
 from backend.automation.scheduler import TriggerScheduler
+from backend.security.kill_switch import (
+    is_killed,
+    reset_kill_switch,
+    trigger_kill_switch,
+)
 from backend.storage.automation_store import AutomationStore
 from backend.storage.execution_store import ExecutionStore
 
@@ -41,7 +46,9 @@ async def lifespan(app: FastAPI):
     if os.getenv("DISABLE_SCHEDULER") != "1":
         automation_store = AutomationStore()
         execution_store = ExecutionStore()
-        scheduler = TriggerScheduler(automation_store, execution_store)
+        scheduler = TriggerScheduler(
+            automation_store, execution_store, has_worker=False
+        )
         scheduler.start()
 
         # automation_worker = AutomationWorker(execution_store, scheduler.queue)
@@ -156,6 +163,12 @@ class ClearRequest(BaseModel):
     session_id: str | None = None
 
 
+class KillSwitchRequest(BaseModel):
+    action: str | None = None
+    active: bool | None = None
+    halted: bool | None = None
+
+
 class CreateSessionRequest(BaseModel):
     title: str | None = "New Chat"
     session_id: str | None = None
@@ -192,6 +205,15 @@ def health_check():
     return {"status": "ok"}
 
 
+def _rate_limit_json_response(exc: RateLimitException) -> JSONResponse:
+    retry_after = str(exc.retry_after or 60)
+    return JSONResponse(
+        status_code=429,
+        content={"response": exc.message, "spoken_response": exc.message},
+        headers={"Retry-After": retry_after},
+    )
+
+
 @app.post("/chat", response_model=ChatResponse)
 async def chat_endpoint(request: ChatRequest):
     """
@@ -212,10 +234,7 @@ async def chat_endpoint(request: ChatRequest):
             else None,
         )
     except RateLimitException as e:
-        return JSONResponse(
-            status_code=429,
-            content={"response": e.message, "spoken_response": e.message},
-        )
+        return _rate_limit_json_response(e)
 
 
 @app.post("/voice", response_model=ChatResponse)
@@ -238,10 +257,7 @@ async def voice_endpoint(request: ChatRequest):
             else None,
         )
     except RateLimitException as e:
-        return JSONResponse(
-            status_code=429,
-            content={"response": e.message, "spoken_response": e.message},
-        )
+        return _rate_limit_json_response(e)
 
 
 @app.post("/confirm", response_model=ChatResponse)
@@ -266,10 +282,7 @@ async def confirm_endpoint(request: ConfirmRequest):
             else None,
         )
     except RateLimitException as e:
-        return JSONResponse(
-            status_code=429,
-            content={"response": e.message, "spoken_response": e.message},
-        )
+        return _rate_limit_json_response(e)
 
 
 @app.get("/status")
@@ -289,8 +302,11 @@ def status_endpoint():
     req_day = gov_status["requests_day"]
     tok_day = gov_status["tokens_day"]
 
+    halted = is_killed()
     return {
         "status": "online",
+        "system_status": "HALTED" if halted else "ACTIVE",
+        "killed": halted,
         "model": session_manager.model,
         "requests_minute": req_min,
         "tokens_minute": tok_min,
@@ -325,6 +341,42 @@ def clear_context(request: ClearRequest | None = None):
     if target_agent:
         target_agent.clear_context()
     return {"status": "Context cleared"}
+
+
+@app.post("/api/kill-switch")
+def kill_switch_endpoint(request: KillSwitchRequest | None = None):
+    """
+    Activates or resets the global emergency kill switch halting all tool execution
+    and background scheduler polling.
+    """
+    should_halt = True
+    if request is not None:
+        if request.action is not None:
+            norm = request.action.strip().lower()
+            if norm in ("halt", "trigger", "activate", "stop", "kill"):
+                should_halt = True
+            elif norm in ("reset", "resume", "deactivate", "clear"):
+                should_halt = False
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid kill-switch action. Use 'halt' or 'reset'.",
+                )
+        elif request.active is not None:
+            should_halt = bool(request.active)
+        elif request.halted is not None:
+            should_halt = bool(request.halted)
+
+    if should_halt:
+        trigger_kill_switch()
+    else:
+        reset_kill_switch()
+
+    halted = is_killed()
+    return {
+        "system_status": "HALTED" if halted else "ACTIVE",
+        "killed": halted,
+    }
 
 
 # ==========================================

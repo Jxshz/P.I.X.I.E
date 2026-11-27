@@ -5,6 +5,7 @@ import time
 
 from backend.automation.evaluator import TimeTriggerEvaluator
 from backend.automation.models import ExecutionRecord
+from backend.security.kill_switch import is_killed
 from backend.storage.automation_store import AutomationStore
 from backend.storage.execution_store import ExecutionStore
 
@@ -18,11 +19,14 @@ class TriggerScheduler:
         execution_store: ExecutionStore,
         queue: asyncio.Queue[ExecutionRecord] | None = None,
         tick_interval_seconds: float = 60.0,
+        has_worker: bool | None = None,
     ):
         self.automation_store = automation_store
         self.execution_store = execution_store
         self.queue = queue or asyncio.Queue(maxsize=1000)
         self.tick_interval_seconds = tick_interval_seconds
+        # Only accumulate triggered records in queue when a worker consumer is active
+        self.has_worker = (queue is not None) if has_worker is None else has_worker
 
         self.evaluator = TimeTriggerEvaluator(execution_store)
 
@@ -72,6 +76,18 @@ class TriggerScheduler:
         Executes a single evaluation tick.
         Fetches automations and uses TimeTriggerEvaluator to find and claim due occurrences.
         """
+        if is_killed():
+            logger.warning("TriggerScheduler paused: emergency kill switch is active.")
+            return
+
+        if not self.has_worker:
+            while not self.queue.empty():
+                try:
+                    self.queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            return
+
         try:
             automations = self.automation_store.list_automations()
         except sqlite3.Error as e:

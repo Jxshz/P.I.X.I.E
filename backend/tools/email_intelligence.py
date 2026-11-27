@@ -1,9 +1,9 @@
 import json
-import os
 from typing import Any
 
 from groq import Groq
 
+from backend.llm import ProviderRateLimitError, get_shared_provider
 from backend.tools.base import BaseTool
 from backend.tools.execution import ActionExecutionError, ExecutionContext
 from backend.tools.permissions import PermissionLevel
@@ -22,31 +22,23 @@ Never invent facts, dates, people, or deadlines that are not explicitly stated i
 
 def _call_groq_json(system_prompt: str, content: str) -> dict:
     try:
-        client = Groq()
-        model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
-
-        completion = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"<EMAIL_DATA>\n{content}\n</EMAIL_DATA>"},
-            ],
-            response_format={"type": "json_object"},
+        return get_shared_provider().chat_json(
+            system_prompt=system_prompt,
+            user_content=f"<EMAIL_DATA>\n{content}\n</EMAIL_DATA>",
             max_completion_tokens=1024,
             temperature=0.0,
+            client_factory=Groq,
         )
-        response_text = completion.choices[0].message.content
-        if not response_text:
-            return {}
-        return json.loads(response_text)
-    except json.JSONDecodeError:
+    except ProviderRateLimitError as exc:
+        raise ActionExecutionError("rate_limit_exceeded", exc.message) from exc
+    except json.JSONDecodeError as exc:
         raise ActionExecutionError(
             "invalid_model_output", "Failed to parse structured JSON from model."
-        )
-    except Exception:
+        ) from exc
+    except Exception as exc:
         raise ActionExecutionError(
             "groq_api_error", "Model execution failed due to an API or network error."
-        )
+        ) from exc
 
 
 class SummarizeEmailTool(BaseTool):

@@ -164,15 +164,19 @@ async def test_exact_argument_immutability():
 
 def test_multi_action_confirmation():
     """
-    6. MULTI-ACTION CONFIRMATION
+    6. MULTI-ACTION CONFIRMATION BOUNDARY
+    Verifies multi-step plans explicitly reject CONFIRM_REQUIRED steps until multi-step
+    HITL resume is implemented, while single-step confirmation stays enforced.
     """
+    from backend.agent.orchestration import OrchestrationException
+
     registry = ToolRegistry()
     registry.register(DummyCreateEventTool())
     registry.register(DummyCreateReminderTool())
     registry.audit = MagicMock()
 
     orch = ActionOrchestrator(registry)
-    plan = ActionPlan(
+    multi_plan = ActionPlan(
         steps=[
             ActionStep(
                 step_id="1", tool_name="test_create_event", arguments={"title": "Event"}
@@ -188,61 +192,57 @@ def test_multi_action_confirmation():
 
     ctx = ExecutionContext(tool_call_id="call_multi", is_confirmed=False)
 
-    # Initial execution -> hits step 1 confirmation
+    with pytest.raises(OrchestrationException, match="single-step"):
+        orch.execute_plan(ctx, multi_plan)
+
+    single_plan = ActionPlan(
+        steps=[
+            ActionStep(
+                step_id="1", tool_name="test_create_event", arguments={"title": "Event"}
+            ),
+        ]
+    )
     with pytest.raises(ConfirmationRequiredException) as exc1:
-        orch.execute_plan(ctx, plan)
-
+        orch.execute_plan(ctx, single_plan)
     assert exc1.value.tool_name == "test_create_event"
-    assert plan.steps[0].state == StepState.WAITING_CONFIRMATION
-    assert plan.steps[1].state == StepState.PENDING
-
-    # Approve step 1
-    plan.steps[0].result = {"status": "success", "data": "created Event"}
-    plan.steps[0].state = StepState.SUCCESS
-
-    # Execute again (step 1 is done, now step 2 should run and hit confirmation)
-    with pytest.raises(ConfirmationRequiredException) as exc2:
-        orch.execute_plan(ctx, plan)
-
-    assert exc2.value.tool_name == "create_reminder"
-    assert plan.steps[1].state == StepState.WAITING_CONFIRMATION
+    assert single_plan.steps[0].state == StepState.WAITING_CONFIRMATION
 
 
 def test_rejection_partial_execution():
     """
     7. REJECTION / PARTIAL EXECUTION
     """
+
+    class DummyFailingSafeTool(BaseTool):
+        name = "failing_safe_step"
+        description = "Failing safe tool"
+        schema = {"type": "object", "properties": {}}
+        permission = PermissionLevel.SAFE
+
+        def execute(self, context, **kwargs):
+            from backend.tools.execution import ActionExecutionError
+
+            raise ActionExecutionError("step_failed", "Simulated failure")
+
     registry = ToolRegistry()
-    registry.register(DummyCreateEventTool())
-    registry.register(DummyCreateReminderTool())
+    registry.register(DummyFailingSafeTool())
+    registry.register(DummyListEventsTool())
     registry.audit = MagicMock()
 
     orch = ActionOrchestrator(registry)
     plan = ActionPlan(
         steps=[
-            ActionStep(
-                step_id="1", tool_name="test_create_event", arguments={"title": "Event"}
-            ),
+            ActionStep(step_id="1", tool_name="failing_safe_step", arguments={}),
             ActionStep(
                 step_id="2",
-                tool_name="create_reminder",
-                arguments={"title": "Reminder"},
+                tool_name="list_events",
+                arguments={},
                 dependencies=["1"],
             ),
         ]
     )
 
-    ctx = ExecutionContext(tool_call_id="call_multi", is_confirmed=False)
-
-    # Initial execution -> hits step 1 confirmation
-    with pytest.raises(ConfirmationRequiredException):
-        orch.execute_plan(ctx, plan)
-
-    # User rejects step 1
-    plan.steps[0].state = StepState.FAILED
-    plan.steps[0].error = "User rejected confirmation"
-
-    # Run plan again
+    ctx = ExecutionContext(tool_call_id="call_partial", is_confirmed=False)
     res = orch.execute_plan(ctx, plan)
 
     assert res["status"] == "partial_failure"

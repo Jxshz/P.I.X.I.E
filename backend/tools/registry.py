@@ -4,12 +4,26 @@ import os
 from typing import Any
 
 from backend.audit.observer import AuditEventType, AuditObserver
+from backend.security.kill_switch import (
+    is_killed,
+    reset_kill_switch,
+    trigger_kill_switch,
+)
 from backend.tools.base import BaseTool
 from backend.tools.execution import (
     ActionExecutionError,
     ExecutionContext,
 )
 from backend.tools.permissions import PermissionLevel
+
+__all__ = [
+    "ConfirmationRequiredException",
+    "ToolExecutionError",
+    "ToolRegistry",
+    "is_killed",
+    "reset_kill_switch",
+    "trigger_kill_switch",
+]
 
 
 class ToolExecutionError(Exception):
@@ -39,6 +53,11 @@ class ToolRegistry:
             os.getenv("REQUIRE_CONFIRMATION", "true").lower() == "true"
         )
         self.audit = AuditObserver()
+
+    def close(self) -> None:
+        """Releases registry resources such as audit SQLite connections."""
+        if hasattr(self.audit, "close"):
+            self.audit.close()
 
     def register(self, tool: BaseTool) -> None:
         """Register a new tool."""
@@ -88,6 +107,23 @@ class ToolRegistry:
         """
         plan_id = audit_metadata.get("plan_id") if audit_metadata else None
         step_id = audit_metadata.get("step_id") if audit_metadata else None
+
+        if is_killed():
+            self.audit.log(
+                AuditEventType.FAILED,
+                tool_name=name,
+                plan_id=plan_id,
+                step_id=step_id,
+                correlation_id=tool_call_id,
+                error_classification="kill_switch_active",
+            )
+            return json.dumps(
+                {
+                    "status": "error",
+                    "error": "kill_switch_active",
+                    "message": "Execution halted: Global emergency kill switch is active.",
+                }
+            )
 
         if not is_confirmed:
             self.audit.log(
