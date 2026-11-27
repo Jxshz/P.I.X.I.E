@@ -60,3 +60,7 @@ state.json
 
 # OAuth Tokens
 .gmail_token.json
+
+# Tauri / Rust Build Artifacts
+src-tauri/target/
+src-tauri/gen/

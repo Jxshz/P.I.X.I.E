@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.pixie.daemon</string>
+
+    <key>WorkingDirectory</key>
+    <string>__PIXIE_ROOT__</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PIXIE_ROOT__/.venv/bin/python</string>
+        <string>-m</string>
+        <string>uvicorn</string>
+        <string>backend.main:app</string>
+        <string>--host</string>
+        <string>__PIXIE_HOST__</string>
+        <string>--port</string>
+        <string>__PIXIE_PORT__</string>
+        <string>--workers</string>
+        <string>1</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>LowPriorityIO</key>
+    <true/>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+
+    <key>StandardOutPath</key>
+    <string>__PIXIE_LOG__</string>
+
+    <key>StandardErrorPath</key>
+    <string>__PIXIE_LOG__</string>
+</dict>
+</plist>

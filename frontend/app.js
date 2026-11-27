@@ -4,7 +4,13 @@ const sendBtn = document.getElementById('send-btn');
 const micBtn = document.getElementById('mic-btn');
 const statusSpan = document.getElementById('agent-status');
 
-const API_BASE = (window.location.protocol.startsWith('http') && window.location.port !== '8081')
+const isTauriEnv =
+    window.location.protocol === 'tauri:' ||
+    window.location.hostname === 'tauri.localhost' ||
+    window.location.hostname.endsWith('.tauri.localhost') ||
+    Boolean(window.__TAURI__);
+
+const API_BASE = (!isTauriEnv && window.location.protocol.startsWith('http') && window.location.port !== '8081')
     ? window.location.origin
     : 'http://127.0.0.1:8000';
 
@@ -260,18 +266,101 @@ const sessionList = document.getElementById('session-list');
 // Session REST API Client & UI (Phase 5.3.2)
 // ==========================================
 
+const killSwitchBtn = document.getElementById('kill-switch-btn');
+const killSwitchLabel = document.getElementById('kill-switch-label');
+let isSystemHalted = false;
+
+function applyKillSwitchState(halted) {
+    isSystemHalted = Boolean(halted);
+    if (killSwitchBtn) {
+        killSwitchBtn.classList.toggle('halted', isSystemHalted);
+        killSwitchBtn.setAttribute('aria-pressed', isSystemHalted ? 'true' : 'false');
+    }
+    if (killSwitchLabel) {
+        killSwitchLabel.textContent = isSystemHalted ? 'HALTED' : 'ACTIVE';
+    }
+}
+
+async function toggleKillSwitch(forceHalt = null) {
+    const nextHalt = forceHalt !== null ? Boolean(forceHalt) : !isSystemHalted;
+    try {
+        authPromptDismissed = false;
+        const res = await apiFetch(`${API_BASE}/api/kill-switch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: nextHalt ? 'halt' : 'reset' })
+        });
+        if (res.ok) {
+            const data = await res.json();
+            applyKillSwitchState(data.system_status === 'HALTED' || Boolean(data.killed));
+        }
+    } catch (e) {
+        console.warn('Failed to toggle kill switch:', e);
+    }
+}
+
+window.pixieActivateKillSwitch = () => toggleKillSwitch(true);
+
+if (killSwitchBtn) {
+    killSwitchBtn.addEventListener('click', () => {
+        toggleKillSwitch();
+    });
+}
+
+async function hideTauriHud() {
+    if (!window.__TAURI__) return;
+    try {
+        if (window.__TAURI__.window && typeof window.__TAURI__.window.getCurrentWindow === 'function') {
+            await window.__TAURI__.window.getCurrentWindow().hide();
+            return;
+        }
+    } catch (_) {
+        // Fallback to Rust hide_hud command
+    }
+    try {
+        if (window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function') {
+            await window.__TAURI__.core.invoke('hide_hud');
+        }
+    } catch (_) {
+        // Ignore non-Tauri environments
+    }
+}
+
+document.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (userInput) {
+            userInput.focus();
+            if (typeof userInput.select === 'function') {
+                userInput.select();
+            }
+        }
+        return;
+    }
+
+    if (e.key === 'Escape' && isTauriEnv) {
+        hideTauriHud();
+    }
+});
+
+window.addEventListener('focus', () => {
+    fetchTokenTelemetry();
+});
+
 async function fetchTokenTelemetry() {
     const tokenValElem = document.getElementById('header-token-val');
-    if (!tokenValElem) return;
     try {
         const res = await apiFetch(`${API_BASE}/status`, {}, false);
         if (res.ok) {
             const data = await res.json();
-            const used = data.tokens_day || 0;
-            const limit = data.tpd_limit || 0;
-            const formattedUsed = used >= 1000 ? (used / 1000).toFixed(1) + 'K' : used;
-            const formattedLimit = limit >= 1000 ? (limit / 1000).toFixed(0) + 'K' : limit;
-            tokenValElem.textContent = `${formattedUsed} / ${formattedLimit}`;
+            applyKillSwitchState(data.system_status === 'HALTED' || Boolean(data.killed));
+            if (tokenValElem) {
+                const used = data.tokens_day || 0;
+                const limit = data.tpd_limit || 0;
+                const formattedUsed = used >= 1000 ? (used / 1000).toFixed(1) + 'K' : used;
+                const formattedLimit = limit >= 1000 ? (limit / 1000).toFixed(0) + 'K' : limit;
+                tokenValElem.textContent = `${formattedUsed} / ${formattedLimit}`;
+            }
         }
     } catch (e) {
         console.warn('Failed to fetch token telemetry:', e);
@@ -812,7 +901,8 @@ async function updateDashboard() {
         if (!statusRes.ok) throw new Error('Status fetch failed');
         const statusData = await statusRes.json();
 
-        // Update model
+        // Update model and kill-switch state
+        applyKillSwitchState(statusData.system_status === 'HALTED' || Boolean(statusData.killed));
         document.getElementById('active-model').textContent = statusData.model.toUpperCase();
 
         // Update LIVE metrics

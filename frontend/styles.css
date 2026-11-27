@@ -260,6 +260,49 @@ body {
     transition: color 0.3s ease;
 }
 
+.kill-switch-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.25rem 0.55rem;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background-color: var(--surface);
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 0.65rem;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition: border-color 0.2s ease, color 0.2s ease, background-color 0.2s ease;
+}
+
+.kill-switch-pill:hover {
+    color: var(--text);
+    border-color: var(--text-muted);
+    background-color: var(--surface-soft);
+}
+
+.kill-switch-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background-color: var(--text-muted);
+    transition: background-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.kill-switch-pill.halted {
+    border-color: rgba(239, 68, 68, 0.55);
+    color: var(--danger);
+    background-color: rgba(239, 68, 68, 0.08);
+}
+
+.kill-switch-pill.halted .kill-switch-dot {
+    background-color: var(--danger);
+    box-shadow: 0 0 6px rgba(239, 68, 68, 0.7);
+}
+
 /* 5. Conversation */
 .chat-area {
     flex-grow: 1;
