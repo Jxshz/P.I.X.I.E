@@ -237,7 +237,7 @@ class StorageCancelRequest(BaseModel):
 
 
 DEFAULT_TTS_VOICE = "en-US-EmmaNeural"
-DEFAULT_TTS_RATE = "+12%"
+DEFAULT_TTS_RATE = "+0%"
 MAX_TTS_CHARS = 1200
 
 

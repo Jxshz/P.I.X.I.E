@@ -297,10 +297,10 @@ const VOICE_CONFIG = {
     enabled: true,
     lang: 'en-US',
     pitch: 1.0,
-    rate: 1.15,
+    rate: 1.0,
     neuralVoice: 'en-US-EmmaNeural',
-    neuralRate: '+12%',
-    audioPlaybackRate: 1.05,
+    neuralRate: '+0%',
+    audioPlaybackRate: 1.0,
     ttsTimeoutMs: 4000,
     voiceWaitTimeoutMs: 300,
     preferredVoices: [

@@ -73,7 +73,7 @@ def test_tts_strips_markdown_uses_defaults_and_streams_mp3(monkeypatch):
     assert res.headers["content-length"] == "7"
     assert res.content == b"ID3\xff\xfb\x90\x00"
     assert captured["voice"] == "en-US-EmmaNeural"
-    assert captured["rate"] == "+12%"
+    assert captured["rate"] == "+0%"
     assert "Pixie" in captured["text"]
     assert "*" not in captured["text"]
     assert "#" not in captured["text"]
@@ -182,14 +182,14 @@ def test_persona_render_defaults_and_frontend_config():
     assert "PIXIE_TTS_VOICE" in render_yaml
     assert "en-US-EmmaNeural" in render_yaml
     assert "PIXIE_TTS_RATE" in render_yaml
-    assert "+12%" in render_yaml
+    assert "+0%" in render_yaml
 
     app_js = (ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
     assert "/tts" in app_js
     assert "new Audio(" in app_js
     assert "neuralVoice: 'en-US-EmmaNeural'" in app_js
-    assert "neuralRate: '+12%'" in app_js
-    assert "rate: 1.15" in app_js
+    assert "neuralRate: '+0%'" in app_js
+    assert "rate: 1.0" in app_js
     assert "voiceschanged" in app_js
     assert "AltRight" in app_js
     assert "AudioVolumeDown" in app_js
@@ -379,15 +379,15 @@ vm.runInContext(src, context);
     assert.equal(chosenVoice.name, 'Emma (Natural)');
     const voiceCfg = vm.runInContext('VOICE_CONFIG', context);
     assert.equal(voiceCfg.neuralVoice, 'en-US-EmmaNeural');
-    assert.equal(voiceCfg.neuralRate, '+12%');
-    assert.equal(voiceCfg.rate, 1.15);
+    assert.equal(voiceCfg.neuralRate, '+0%');
+    assert.equal(voiceCfg.rate, 1.0);
 
     // 1. AltRight while speaking prevents default and calls stopSpeaking()
     const play1 = context.speakText('Testing Right Option stop shortcut.');
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(elements['agent-status'].textContent, 'SPEAKING');
     assert.equal(ttsFetchBodies[0].voice, 'en-US-EmmaNeural');
-    assert.equal(ttsFetchBodies[0].rate, '+12%');
+    assert.equal(ttsFetchBodies[0].rate, '+0%');
     const audio1 = createdAudios[0];
     let prevented = false;
     context.document.dispatchEvent({
