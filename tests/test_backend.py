@@ -189,6 +189,13 @@ def test_chat_endpoint_display_formatting_end_to_end(monkeypatch):
 
 def test_system_prompt_loading():
     assert "P.I.X.I.E." in SYSTEM_PROMPT
+    assert (
+        "You are P.I.X.I.E. — Personal Intelligence eXecuting Ideas, Effortlessly."
+        in SYSTEM_PROMPT
+    )
+    assert "Personal Intelligence eXecuting Ideas, Effortlessly" in SYSTEM_PROMPT
+    assert '"who are you"' in SYSTEM_PROMPT
+    assert '"what are you"' in SYSTEM_PROMPT
     assert "Sir" in SYSTEM_PROMPT
 
 
