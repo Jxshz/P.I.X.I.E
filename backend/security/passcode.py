@@ -6,8 +6,9 @@ import secrets
 import threading
 import time
 
-UNLOCK_HEADER_NAME = "X-Pixie-Unlock"
-DEFAULT_UNLOCK_TTL_MINUTES = 60.0
+UNLOCK_HEADER_NAME = "X-Pixie-Storage-Unlock"
+STORAGE_UNLOCK_HEADER_NAME = UNLOCK_HEADER_NAME
+DEFAULT_UNLOCK_TTL_MINUTES = 15.0
 MAX_FAILED_ATTEMPTS_PER_MINUTE = 5
 RATE_LIMIT_WINDOW_SECONDS = 60.0
 
@@ -17,7 +18,7 @@ _PROCESS_SIGNING_SECRET = secrets.token_bytes(32)
 def _get_signing_secret() -> bytes:
     configured = os.getenv("PIXIE_UNLOCK_SECRET", "").strip()
     if configured:
-        return configured.encode("utf-8")
+        return configured.encode()
     return _PROCESS_SIGNING_SECRET
 
 
@@ -86,7 +87,10 @@ def verify_salted_sha256_hash(passcode: str, stored_hash: str) -> bool:
 
 
 def get_unlock_ttl_minutes() -> float:
-    raw = os.getenv("PIXIE_UNLOCK_TTL_MINUTES", "").strip()
+    raw = (
+        os.getenv("PIXIE_STORAGE_UNLOCK_TTL_MINUTES", "").strip()
+        or os.getenv("PIXIE_UNLOCK_TTL_MINUTES", "").strip()
+    )
     if not raw:
         return DEFAULT_UNLOCK_TTL_MINUTES
     try:
@@ -99,7 +103,7 @@ def get_unlock_ttl_minutes() -> float:
 
 
 class PasscodeGate:
-    """Manages passcode verification, brute-force rate limiting, and signed unlock tokens."""
+    """Manages storage passcode verification, rate limiting, and signed unlock tokens."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -181,7 +185,7 @@ class PasscodeGate:
         return hmac.new(_get_signing_secret(), payload, hashlib.sha256).hexdigest()
 
     def _hash_fingerprint(self, active_hash: str) -> str:
-        return hashlib.sha256(active_hash.encode("utf-8")).hexdigest()[:16]
+        return hashlib.sha256(active_hash.encode()).hexdigest()[:16]
 
     def issue_token(self) -> tuple[str, float]:
         active_hash = self._resolve_active_hash()
@@ -295,6 +299,10 @@ def verify_unlock_token(token: str | None) -> bool:
 
 
 def lock_session(token: str | None = None) -> None:
+    _default_gate.lock(token)
+
+
+def lock_storage(token: str | None = None) -> None:
     _default_gate.lock(token)
 
 

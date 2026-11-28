@@ -9,6 +9,7 @@ from backend.security.kill_switch import (
     reset_kill_switch,
     trigger_kill_switch,
 )
+from backend.security.passcode import is_passcode_configured, verify_unlock_token
 from backend.tools.base import BaseTool
 from backend.tools.execution import (
     ActionExecutionError,
@@ -18,6 +19,7 @@ from backend.tools.permissions import PermissionLevel
 
 __all__ = [
     "ConfirmationRequiredException",
+    "StoragePasscodeRequiredException",
     "ToolExecutionError",
     "ToolRegistry",
     "is_killed",
@@ -28,6 +30,16 @@ __all__ = [
 
 class ToolExecutionError(Exception):
     """Raised when a tool fails to execute safely."""
+
+
+class StoragePasscodeRequiredException(Exception):
+    """Raised when a storage tool requires an active storage passcode unlock token."""
+
+    def __init__(self, tool_call_id: str, tool_name: str, arguments_json: str):
+        self.tool_call_id = tool_call_id
+        self.tool_name = tool_name
+        self.arguments_json = arguments_json
+        super().__init__(f"Storage passcode required for tool '{tool_name}'")
 
 
 class ConfirmationRequiredException(Exception):
@@ -99,6 +111,7 @@ class ToolRegistry:
         is_confirmed: bool = False,
         session_id: str | None = None,
         audit_metadata: dict[str, Any] | None = None,
+        storage_unlock_token: str | None = None,
     ) -> str:
         """
         Safely executes a tool by name.
@@ -169,19 +182,8 @@ class ToolRegistry:
                 correlation_id=tool_call_id,
             )
 
-        if tool.permission == PermissionLevel.SAFE:
+        if tool.permission in (PermissionLevel.SAFE, PermissionLevel.CONFIRM_REQUIRED):
             pass
-        elif tool.permission == PermissionLevel.CONFIRM_REQUIRED:
-            if self.require_confirmation and not is_confirmed:
-                self.audit.log(
-                    AuditEventType.CONFIRMATION_REQUIRED,
-                    tool_name=name,
-                    permission_level=perm_level_str,
-                    plan_id=plan_id,
-                    step_id=step_id,
-                    correlation_id=tool_call_id,
-                )
-                raise ConfirmationRequiredException(tool_call_id, name, arguments_json)
         elif tool.permission == PermissionLevel.PRIVILEGED:
             self.audit.log(
                 AuditEventType.FAILED,
@@ -231,6 +233,39 @@ class ToolRegistry:
                 }
             )
 
+        # 1b. On-Demand Device Storage Passcode Gate
+        if (
+            getattr(tool, "requires_storage_passcode", False)
+            and is_passcode_configured()
+            and not verify_unlock_token(storage_unlock_token)
+        ):
+            self.audit.log(
+                AuditEventType.CONFIRMATION_REQUIRED,
+                tool_name=name,
+                permission_level=perm_level_str,
+                confirmation_status="storage_passcode_required",
+                plan_id=plan_id,
+                step_id=step_id,
+                correlation_id=tool_call_id,
+            )
+            raise StoragePasscodeRequiredException(tool_call_id, name, arguments_json)
+
+        # 1c. HITL Confirmation Gate
+        if (
+            tool.permission == PermissionLevel.CONFIRM_REQUIRED
+            and self.require_confirmation
+            and not is_confirmed
+        ):
+            self.audit.log(
+                AuditEventType.CONFIRMATION_REQUIRED,
+                tool_name=name,
+                permission_level=perm_level_str,
+                plan_id=plan_id,
+                step_id=step_id,
+                correlation_id=tool_call_id,
+            )
+            raise ConfirmationRequiredException(tool_call_id, name, arguments_json)
+
         # 2. Parse arguments
         try:
             kwargs = json.loads(arguments_json) if arguments_json else {}
@@ -253,7 +288,10 @@ class ToolRegistry:
 
         # 3. Execution Wrapper
         context = ExecutionContext(
-            tool_call_id=tool_call_id, is_confirmed=is_confirmed, session_id=session_id
+            tool_call_id=tool_call_id,
+            is_confirmed=is_confirmed,
+            session_id=session_id,
+            storage_unlock_token=storage_unlock_token,
         )
 
         timeout_sec = tool.timeout_seconds if hasattr(tool, "timeout_seconds") else 30

@@ -29,6 +29,7 @@ class ExecutionContext:
     tool_call_id: str
     is_confirmed: bool
     session_id: str | None = None
+    storage_unlock_token: str | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
     def check_cancelled(self):

@@ -3,6 +3,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import threading
 import time
 from dataclasses import dataclass
@@ -38,7 +39,10 @@ from backend.storage.memory_audit_store import MemoryAuditStore
 from backend.storage.session_store import SessionStore
 from backend.storage.usage_store import UsageStore
 from backend.tools import SystemDiagnosticsTool, ToolRegistry
-from backend.tools.registry import ConfirmationRequiredException
+from backend.tools.registry import (
+    ConfirmationRequiredException,
+    StoragePasscodeRequiredException,
+)
 
 # Load .env from the project root
 env_path = Path(__file__).parent.parent.parent / ".env"
@@ -97,6 +101,40 @@ class PendingConfirmation:
     created_at: float
     expires_at: float
     session_id: str | None = None
+
+
+@dataclass
+class PendingStorageChallenge:
+    challenge_id: str
+    tool_call_id: str
+    tool_name: str
+    arguments_json: str
+    target_summary: str
+    device: str
+    path: str
+    created_at: float
+    expires_at: float
+    session_id: str | None = None
+
+
+def _summarize_storage_target(
+    tool_name: str, arguments_json: str
+) -> tuple[str, str, str]:
+    device = socket.gethostname().removesuffix(".local") or "Device Storage"
+    path_summary = tool_name
+    try:
+        args = json.loads(arguments_json) if arguments_json else {}
+    except json.JSONDecodeError:
+        args = {}
+
+    if isinstance(args, dict):
+        if "source" in args and "destination" in args:
+            path_summary = f"{args.get('source', '')} -> {args.get('destination', '')}"
+        elif "path" in args:
+            path_summary = str(args.get("path", "")).strip() or "."
+
+    summary = f"{device} · {tool_name} ({path_summary})"
+    return summary, device, path_summary
 
 
 class AgentCore:
@@ -204,9 +242,10 @@ class AgentCore:
                 management_api=self.memory_management_api
             )
 
-        # State for confirmation flow
+        # State for confirmation and on-demand storage passcode challenges
         self.require_confirmation = True
         self.pending_confirmations: dict[str, PendingConfirmation] = {}
+        self.pending_storage_challenges: dict[str, PendingStorageChallenge] = {}
         self.confirmation_lock = threading.Lock()
 
         # Register core tools
@@ -455,7 +494,7 @@ class AgentCore:
         Preserves the system message (index 0) and the most recent turns.
         Safely handles tool call/response pairs.
         """
-        # Sweep expired pending confirmations
+        # Sweep expired pending confirmations and storage passcode challenges
         now = time.time()
         with self.confirmation_lock:
             expired_keys = [
@@ -463,7 +502,26 @@ class AgentCore:
             ]
             for k in expired_keys:
                 self.pending_confirmations.pop(k, None)
+            expired_storage_keys = [
+                k
+                for k, v in self.pending_storage_challenges.items()
+                if now > v.expires_at
+            ]
+            for k in expired_storage_keys:
+                self.pending_storage_challenges.pop(k, None)
             active_conf_ids = set(self.pending_confirmations.keys())
+            active_storage_ids = set(self.pending_storage_challenges.keys())
+
+        def _is_protected_placeholder(msg: dict[str, Any]) -> bool:
+            if msg.get("role") != "tool":
+                return False
+            content = str(msg.get("content", ""))
+            return any(
+                f"[PENDING_CONFIRMATION_{cid}]" in content for cid in active_conf_ids
+            ) or any(
+                f"[PENDING_STORAGE_PASSCODE_{sid}]" in content
+                for sid in active_storage_ids
+            )
 
         max_context_tokens = 3000
         while (
@@ -471,12 +529,8 @@ class AgentCore:
             and self.governor.estimate_tokens(self.conversation_history)
             > max_context_tokens
         ):
-            # Check if the message at index 1 is an active pending confirmation tool placeholder
-            msg = self.conversation_history[1]
-            if msg.get("role") == "tool" and any(
-                f"[PENDING_CONFIRMATION_{cid}]" in str(msg.get("content", ""))
-                for cid in active_conf_ids
-            ):
+            # Check if the message at index 1 is an active pending placeholder
+            if _is_protected_placeholder(self.conversation_history[1]):
                 break
 
             popped = self.conversation_history.pop(1)
@@ -488,28 +542,177 @@ class AgentCore:
                         len(self.conversation_history) > 1
                         and self.conversation_history[1].get("role") == "tool"
                     ):
-                        tool_msg = self.conversation_history[1]
-                        if not any(
-                            f"[PENDING_CONFIRMATION_{cid}]"
-                            in str(tool_msg.get("content", ""))
-                            for cid in active_conf_ids
-                        ):
+                        if not _is_protected_placeholder(self.conversation_history[1]):
                             self.conversation_history.pop(1)
             # If we hit a dangling non-pending tool message, pop it too
             while (
                 len(self.conversation_history) > 1
                 and self.conversation_history[1].get("role") == "tool"
             ):
-                tool_msg = self.conversation_history[1]
-                if any(
-                    f"[PENDING_CONFIRMATION_{cid}]" in str(tool_msg.get("content", ""))
-                    for cid in active_conf_ids
-                ):
+                if _is_protected_placeholder(self.conversation_history[1]):
                     break
                 self.conversation_history.pop(1)
 
+    def _replace_or_append_tool_placeholder(
+        self, placeholder: str, tool_call_id: str, tool_name: str, result_str: str
+    ) -> None:
+        replaced = False
+        for msg in reversed(self.conversation_history):
+            if msg.get("role") == "tool" and msg.get("content") == placeholder:
+                msg["content"] = result_str
+                replaced = True
+                break
+        if not replaced:
+            self.conversation_history.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "name": tool_name,
+                    "content": result_str,
+                }
+            )
+        tool_meta = json.dumps({"tool_call_id": tool_call_id, "name": tool_name})
+        self._persist_message("tool", result_str, tool_calls_json=tool_meta)
+
+    def _queue_pending_confirmation(
+        self,
+        tool_call_id: str,
+        tool_name: str,
+        arguments_json: str,
+        existing_placeholder: str | None = None,
+    ) -> tuple[PendingConfirmation, str]:
+        conf_id = secrets.token_hex(16)
+        pending = PendingConfirmation(
+            confirmation_id=conf_id,
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            arguments_json=arguments_json,
+            created_at=time.time(),
+            expires_at=time.time() + 300,
+            session_id=self.session_id,
+        )
+        with self.confirmation_lock:
+            self.pending_confirmations[conf_id] = pending
+
+        placeholder_str = f"[PENDING_CONFIRMATION_{conf_id}]"
+        if existing_placeholder:
+            self._replace_or_append_tool_placeholder(
+                existing_placeholder, tool_call_id, tool_name, placeholder_str
+            )
+        else:
+            self.conversation_history.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "name": tool_name,
+                    "content": placeholder_str,
+                }
+            )
+            tool_meta = json.dumps({"tool_call_id": tool_call_id, "name": tool_name})
+            self._persist_message("tool", placeholder_str, tool_calls_json=tool_meta)
+        return pending, placeholder_str
+
+    def _format_confirmation_action(
+        self, pending_conf: PendingConfirmation
+    ) -> tuple[str, str, dict[str, Any]]:
+        try:
+            parsed_args = (
+                json.loads(pending_conf.arguments_json)
+                if pending_conf.arguments_json
+                else {}
+            )
+        except json.JSONDecodeError:
+            parsed_args = {
+                "error": "unparseable_json",
+                "raw_arguments": pending_conf.arguments_json,
+            }
+
+        action_required = {
+            "confirmation_id": pending_conf.confirmation_id,
+            "tool_name": pending_conf.tool_name,
+            "arguments": parsed_args,
+        }
+        msg = (
+            f"I need your confirmation to execute the tool '{pending_conf.tool_name}'."
+        )
+        return (
+            format_display_response(msg),
+            generate_spoken_response(msg),
+            action_required,
+        )
+
+    def _queue_storage_challenge(
+        self,
+        tool_call_id: str,
+        exec_tool_name: str,
+        exec_arguments_json: str,
+        summary_tool_name: str,
+        summary_arguments_json: str,
+        existing_placeholder: str | None = None,
+    ) -> PendingStorageChallenge:
+        challenge_id = secrets.token_hex(16)
+        summary, device, path = _summarize_storage_target(
+            summary_tool_name, summary_arguments_json
+        )
+        challenge = PendingStorageChallenge(
+            challenge_id=challenge_id,
+            tool_call_id=tool_call_id,
+            tool_name=exec_tool_name,
+            arguments_json=exec_arguments_json,
+            target_summary=summary,
+            device=device,
+            path=path,
+            created_at=time.time(),
+            expires_at=time.time() + 300,
+            session_id=self.session_id,
+        )
+        with self.confirmation_lock:
+            self.pending_storage_challenges[challenge_id] = challenge
+
+        placeholder_str = f"[PENDING_STORAGE_PASSCODE_{challenge_id}]"
+        if existing_placeholder:
+            self._replace_or_append_tool_placeholder(
+                existing_placeholder, tool_call_id, exec_tool_name, placeholder_str
+            )
+        else:
+            self.conversation_history.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "name": exec_tool_name,
+                    "content": placeholder_str,
+                }
+            )
+            tool_meta = json.dumps(
+                {"tool_call_id": tool_call_id, "name": exec_tool_name}
+            )
+            self._persist_message("tool", placeholder_str, tool_calls_json=tool_meta)
+        return challenge
+
+    @staticmethod
+    def _format_storage_challenge_action(
+        challenge: PendingStorageChallenge,
+    ) -> tuple[str, str, dict[str, Any]]:
+        msg = f"Passcode required to access {challenge.target_summary}."
+        action_required = {
+            "action_required": "PASSCODE_REQUIRED",
+            "challenge_id": challenge.challenge_id,
+            "tool_name": challenge.tool_name,
+            "target_summary": challenge.target_summary,
+            "device": challenge.device,
+            "path": challenge.path,
+        }
+        return (
+            format_display_response(msg),
+            generate_spoken_response(msg),
+            action_required,
+        )
+
     async def handle_confirmation(
-        self, confirmation_id: str, approved: bool
+        self,
+        confirmation_id: str,
+        approved: bool,
+        storage_unlock_token: str | None = None,
     ) -> tuple[str, str, dict[str, Any] | None]:
         """
         Handles the resolution of a pending confirmation from the user.
@@ -552,15 +755,27 @@ class AgentCore:
                     tool_name=pending.tool_name,
                     correlation_id=pending.tool_call_id,
                 )
-                # Re-check and execute tool (offloaded off event loop so sync osascript/API calls don't block)
-                tool_result_str = await asyncio.to_thread(
-                    self.tool_registry.execute_tool,
-                    name=pending.tool_name,
-                    arguments_json=pending.arguments_json,
-                    tool_call_id=pending.tool_call_id,
-                    is_confirmed=True,
-                    session_id=self.session_id,
-                )
+                try:
+                    # Re-check and execute tool (offloaded off event loop so sync osascript/API calls don't block)
+                    tool_result_str = await asyncio.to_thread(
+                        self.tool_registry.execute_tool,
+                        name=pending.tool_name,
+                        arguments_json=pending.arguments_json,
+                        tool_call_id=pending.tool_call_id,
+                        is_confirmed=True,
+                        session_id=self.session_id,
+                        storage_unlock_token=storage_unlock_token,
+                    )
+                except StoragePasscodeRequiredException as e:
+                    challenge = self._queue_storage_challenge(
+                        tool_call_id=pending.tool_call_id,
+                        exec_tool_name=pending.tool_name,
+                        exec_arguments_json=pending.arguments_json,
+                        summary_tool_name=e.tool_name,
+                        summary_arguments_json=e.arguments_json,
+                        existing_placeholder=placeholder,
+                    )
+                    return self._format_storage_challenge_action(challenge)
             else:
                 self.tool_registry.audit.log(
                     AuditEventType.REJECTED,
@@ -571,34 +786,128 @@ class AgentCore:
                     {"error": "Execution aborted: User rejected the confirmation."}
                 )
 
-            # Find the placeholder and replace it
-            replaced = False
-            for msg in reversed(self.conversation_history):
-                if msg.get("role") == "tool" and msg.get("content") == placeholder:
-                    msg["content"] = tool_result_str
-                    replaced = True
-                    break
+            self._replace_or_append_tool_placeholder(
+                placeholder, pending.tool_call_id, pending.tool_name, tool_result_str
+            )
+            return await self._resume_loop(storage_unlock_token=storage_unlock_token)
 
-            if not replaced:
-                # If the placeholder was trimmed due to context length, append the result directly
-                self.conversation_history.append(
+    async def handle_storage_unlock(
+        self, challenge_id: str, storage_unlock_token: str
+    ) -> tuple[str, str, dict[str, Any] | None]:
+        """
+        Resumes a pending storage tool execution after valid storage passcode verification.
+        """
+        async with self.context_lock:
+            with self.confirmation_lock:
+                pending = self.pending_storage_challenges.get(challenge_id)
+                if (
+                    pending
+                    and pending.session_id
+                    and self.session_id
+                    and pending.session_id != self.session_id
+                ):
+                    pending = None
+                elif pending:
+                    self.pending_storage_challenges.pop(challenge_id, None)
+
+            if not pending:
+                msg = "Storage unlock failed: Unknown, expired, or already used challenge ID."
+                self.conversation_history.append({"role": "assistant", "content": msg})
+                self._persist_message("assistant", msg)
+                return format_display_response(msg), generate_spoken_response(msg), None
+
+            placeholder = f"[PENDING_STORAGE_PASSCODE_{challenge_id}]"
+
+            if time.time() > pending.expires_at:
+                tool_result_str = json.dumps(
                     {
-                        "role": "tool",
-                        "tool_call_id": pending.tool_call_id,
-                        "name": pending.tool_name,
-                        "content": tool_result_str,
+                        "error": "Execution aborted: The storage unlock challenge has expired."
                     }
                 )
+            else:
+                self.tool_registry.audit.log(
+                    AuditEventType.APPROVED,
+                    tool_name=pending.tool_name,
+                    confirmation_status="storage_unlocked",
+                    correlation_id=pending.tool_call_id,
+                )
+                try:
+                    tool_result_str = await asyncio.to_thread(
+                        self.tool_registry.execute_tool,
+                        name=pending.tool_name,
+                        arguments_json=pending.arguments_json,
+                        tool_call_id=pending.tool_call_id,
+                        is_confirmed=False,
+                        session_id=self.session_id,
+                        storage_unlock_token=storage_unlock_token,
+                    )
+                except ConfirmationRequiredException as e:
+                    pending_conf, _ = self._queue_pending_confirmation(
+                        tool_call_id=pending.tool_call_id,
+                        tool_name=e.tool_name,
+                        arguments_json=e.arguments_json,
+                        existing_placeholder=placeholder,
+                    )
+                    return self._format_confirmation_action(pending_conf)
+                except StoragePasscodeRequiredException as e:
+                    requeued = self._queue_storage_challenge(
+                        tool_call_id=pending.tool_call_id,
+                        exec_tool_name=pending.tool_name,
+                        exec_arguments_json=pending.arguments_json,
+                        summary_tool_name=e.tool_name,
+                        summary_arguments_json=e.arguments_json,
+                        existing_placeholder=placeholder,
+                    )
+                    return self._format_storage_challenge_action(requeued)
 
-            tool_meta = json.dumps(
-                {"tool_call_id": pending.tool_call_id, "name": pending.tool_name}
+            self._replace_or_append_tool_placeholder(
+                placeholder, pending.tool_call_id, pending.tool_name, tool_result_str
             )
-            self._persist_message("tool", tool_result_str, tool_calls_json=tool_meta)
+            return await self._resume_loop(storage_unlock_token=storage_unlock_token)
 
-            return await self._resume_loop()
+    async def cancel_storage_challenge(
+        self, challenge_id: str
+    ) -> tuple[str, str, dict[str, Any] | None]:
+        """
+        Cancels a pending storage challenge cleanly so conversation history remains valid.
+        """
+        async with self.context_lock:
+            with self.confirmation_lock:
+                pending = self.pending_storage_challenges.get(challenge_id)
+                if (
+                    pending
+                    and pending.session_id
+                    and self.session_id
+                    and pending.session_id != self.session_id
+                ):
+                    pending = None
+                elif pending:
+                    self.pending_storage_challenges.pop(challenge_id, None)
+
+            if not pending:
+                msg = "Storage access cancelled."
+                return format_display_response(msg), generate_spoken_response(msg), None
+
+            self.tool_registry.audit.log(
+                AuditEventType.REJECTED,
+                tool_name=pending.tool_name,
+                confirmation_status="storage_passcode_cancelled",
+                correlation_id=pending.tool_call_id,
+            )
+            placeholder = f"[PENDING_STORAGE_PASSCODE_{challenge_id}]"
+            tool_result_str = json.dumps(
+                {"status": "cancelled", "error": "Storage access cancelled by user."}
+            )
+            self._replace_or_append_tool_placeholder(
+                placeholder, pending.tool_call_id, pending.tool_name, tool_result_str
+            )
+            msg = "Storage access cancelled."
+            self.conversation_history.append({"role": "assistant", "content": msg})
+            self._persist_message("assistant", msg)
+            return format_display_response(msg), generate_spoken_response(msg), None
 
     async def process_intent(
-        self, user_input: str
+        self, user_input: str, storage_unlock_token: str | None = None
     ) -> tuple[str, str, dict[str, Any] | None]:
         """
         Process the user's intent via memory commands or Groq LLM.
@@ -629,7 +938,10 @@ class AgentCore:
 
             self.conversation_history.append({"role": "user", "content": user_input})
             pending_user_msg_id = self._persist_message("user", user_input)
-            return await self._resume_loop(pending_user_msg_id=pending_user_msg_id)
+            return await self._resume_loop(
+                pending_user_msg_id=pending_user_msg_id,
+                storage_unlock_token=storage_unlock_token,
+            )
 
     def _get_llm_messages(self) -> list[dict[str, Any]]:
         """
@@ -668,7 +980,9 @@ class AgentCore:
         return llm_msgs
 
     async def _resume_loop(
-        self, pending_user_msg_id: str | None = None
+        self,
+        pending_user_msg_id: str | None = None,
+        storage_unlock_token: str | None = None,
     ) -> tuple[str, str, dict[str, Any] | None]:
         """
         Internal loop to run inference.
@@ -767,17 +1081,19 @@ class AgentCore:
                 # We have tool calls, process them and continue the loop
                 skip_remaining = False
                 pending_conf = None
+                pending_storage = None
 
                 for tc in message.tool_calls:
                     name = tc.function.name
                     arguments = tc.function.arguments
 
                     if skip_remaining:
-                        skipped_str = json.dumps(
-                            {
-                                "error": "Execution skipped: waiting on prior confirmation."
-                            }
+                        skipped_reason = (
+                            "Execution skipped: waiting on storage passcode unlock."
+                            if pending_storage
+                            else "Execution skipped: waiting on prior confirmation."
                         )
+                        skipped_str = json.dumps({"error": skipped_reason})
                         self.conversation_history.append(
                             {
                                 "role": "tool",
@@ -799,6 +1115,7 @@ class AgentCore:
                             arguments,
                             tool_call_id=tc.id,
                             session_id=self.session_id,
+                            storage_unlock_token=storage_unlock_token,
                         )
                         self.conversation_history.append(
                             {
@@ -812,58 +1129,28 @@ class AgentCore:
                         self._persist_message(
                             "tool", tool_result_str, tool_calls_json=tool_meta
                         )
+                    except StoragePasscodeRequiredException as e:
+                        pending_storage = self._queue_storage_challenge(
+                            tool_call_id=tc.id,
+                            exec_tool_name=name,
+                            exec_arguments_json=arguments,
+                            summary_tool_name=e.tool_name,
+                            summary_arguments_json=e.arguments_json,
+                        )
+                        skip_remaining = True
                     except ConfirmationRequiredException as e:
-                        conf_id = secrets.token_hex(16)
-                        pending = PendingConfirmation(
-                            confirmation_id=conf_id,
+                        pending_conf, _ = self._queue_pending_confirmation(
                             tool_call_id=e.tool_call_id,
                             tool_name=e.tool_name,
                             arguments_json=e.arguments_json,
-                            created_at=time.time(),
-                            expires_at=time.time() + 300,
-                            session_id=self.session_id,
-                        )
-                        with self.confirmation_lock:
-                            self.pending_confirmations[conf_id] = pending
-
-                        placeholder_str = f"[PENDING_CONFIRMATION_{conf_id}]"
-                        self.conversation_history.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tc.id,
-                                "name": name,
-                                "content": placeholder_str,
-                            }
-                        )
-                        tool_meta = json.dumps({"tool_call_id": tc.id, "name": name})
-                        self._persist_message(
-                            "tool", placeholder_str, tool_calls_json=tool_meta
                         )
                         skip_remaining = True
-                        pending_conf = pending
+
+                if skip_remaining and pending_storage:
+                    return self._format_storage_challenge_action(pending_storage)
 
                 if skip_remaining and pending_conf:
-                    try:
-                        parsed_args = (
-                            json.loads(pending_conf.arguments_json)
-                            if pending_conf.arguments_json
-                            else {}
-                        )
-                    except json.JSONDecodeError:
-                        parsed_args = {
-                            "error": "unparseable_json",
-                            "raw_arguments": pending_conf.arguments_json,
-                        }
-
-                    action_required = {
-                        "confirmation_id": pending_conf.confirmation_id,
-                        "tool_name": pending_conf.tool_name,
-                        "arguments": parsed_args,
-                    }
-                    msg = f"I need your confirmation to execute the tool '{pending_conf.tool_name}'."
-                    display_response = format_display_response(msg)
-                    spoken_response = generate_spoken_response(msg)
-                    return display_response, spoken_response, action_required
+                    return self._format_confirmation_action(pending_conf)
 
             except groq.RateLimitError as exc:
                 self.governor.record_usage(reservation, failed=True)
@@ -912,8 +1199,16 @@ class AgentCore:
                 ]
                 for k in keys_to_remove:
                     self.pending_confirmations.pop(k, None)
+                storage_keys_to_remove = [
+                    k
+                    for k, v in self.pending_storage_challenges.items()
+                    if v.session_id == self.session_id
+                ]
+                for k in storage_keys_to_remove:
+                    self.pending_storage_challenges.pop(k, None)
             else:
                 self.pending_confirmations.clear()
+                self.pending_storage_challenges.clear()
         self.conversation_history = [{"role": "system", "content": SYSTEM_PROMPT}]
         if self.session_store and self.session_id:
             try:

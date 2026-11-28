@@ -11,6 +11,8 @@ class BaseTool(ABC):
     Enforces a strict interface to ensure safety and predictability.
     """
 
+    requires_storage_passcode: bool = False
+
     @property
     @abstractmethod
     def name(self) -> str:

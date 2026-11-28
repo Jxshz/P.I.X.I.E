@@ -69,9 +69,8 @@
         <section class="usage-dashboard hidden" id="usage-dashboard">
             <div class="dashboard-header">
                 <h2>Usage</h2>
-                <button id="lock-session-btn" class="connection-action-btn lock-action-btn" type="button" title="Lock P.I.X.I.E.">Lock</button>
+                <button id="lock-storage-btn" class="connection-action-btn lock-storage-btn hidden" type="button" title="Re-lock device storage">Lock Storage</button>
             </div>
-            <div id="lock-status-note" class="connection-editor-error hidden" role="status"></div>
 
             <div class="dashboard-content">
                 <div class="dashboard-section">
@@ -223,30 +222,6 @@
             </aside>
         </div> <!-- End main-layout -->
     </div>
-
-    <div id="passcode-lock-overlay" class="passcode-lock-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="passcode-lock-title">
-        <div class="passcode-lock-card">
-            <div class="passcode-lock-header">
-                <span class="passcode-lock-mark" aria-hidden="true"></span>
-                <h2 id="passcode-lock-title" class="passcode-lock-title">P.I.X.I.E. LOCKED</h2>
-            </div>
-            <p class="passcode-lock-subtitle">Enter passcode to unlock.</p>
-            <form id="passcode-lock-form" class="passcode-lock-form">
-                <input
-                    id="passcode-input"
-                    class="passcode-input"
-                    type="password"
-                    inputmode="text"
-                    autocomplete="current-password"
-                    placeholder="Passcode"
-                    aria-label="Passcode"
-                />
-                <button id="passcode-unlock-btn" class="passcode-unlock-btn" type="submit">Unlock</button>
-            </form>
-            <div id="passcode-error" class="passcode-error hidden" role="alert"></div>
-        </div>
-    </div>
-
     <script src="app.js"></script>
 </body>
 

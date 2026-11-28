@@ -123,6 +123,8 @@ def to_relative_path(path: Path) -> str:
 
 
 class ListDirectoryTool(BaseTool):
+    requires_storage_passcode = True
+
     @property
     def name(self) -> str:
         return "list_directory"
@@ -214,6 +216,8 @@ class ListDirectoryTool(BaseTool):
 
 
 class GetFileMetadataTool(BaseTool):
+    requires_storage_passcode = True
+
     @property
     def name(self) -> str:
         return "get_file_metadata"
@@ -271,6 +275,7 @@ class GetFileMetadataTool(BaseTool):
 
 
 class ReadFileTool(BaseTool):
+    requires_storage_passcode = True
     MAX_FILE_SIZE = 50 * 1024  # 50 KB
 
     @property
@@ -350,6 +355,7 @@ class ReadFileTool(BaseTool):
 
 
 class SearchFilesTool(BaseTool):
+    requires_storage_passcode = True
     MAX_RESULTS = 50
     MAX_DEPTH = 5
 

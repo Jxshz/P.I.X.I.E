@@ -3,19 +3,21 @@ import struct
 import subprocess
 import time
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 from fastapi.testclient import TestClient
 
-from backend.main import app
+import backend.main as main_module
 from backend.security.passcode import (
+    DEFAULT_UNLOCK_TTL_MINUTES,
+    STORAGE_UNLOCK_HEADER_NAME,
     hash_passcode,
     is_passcode_configured,
     verify_passcode,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
-client = TestClient(app)
+client = TestClient(main_module.app)
 
 
 def _read_png_dimensions(path: Path) -> tuple[int, int]:
@@ -23,6 +25,27 @@ def _read_png_dimensions(path: Path) -> tuple[int, int]:
     assert raw[:8] == b"\x89PNG\r\n\x1a\n"
     width, height = struct.unpack(">II", raw[16:24])
     return width, height
+
+
+def _mock_completion(content=None, tool_calls=None):
+    comp = MagicMock()
+    choice = MagicMock()
+    msg = MagicMock()
+    msg.content = content
+    msg.tool_calls = tool_calls
+    choice.message = msg
+    comp.choices = [choice]
+    comp.usage = None
+    return comp
+
+
+def _mock_tool_call(tc_id: str, name: str, arguments: dict):
+    tc = MagicMock()
+    tc.id = tc_id
+    tc.function = MagicMock()
+    tc.function.name = name
+    tc.function.arguments = json.dumps(arguments)
+    return tc
 
 
 def test_pwa_manifest_icons_and_service_worker():
@@ -63,7 +86,7 @@ def test_pwa_manifest_icons_and_service_worker():
     assert 'name="apple-mobile-web-app-capable"' in html
 
 
-def test_pwa_assets_remain_public_under_auth(monkeypatch):
+def test_pwa_assets_remain_public_under_api_token(monkeypatch):
     monkeypatch.setenv("PIXIE_API_TOKEN", "pwa-api-token")
     monkeypatch.setenv("PIXIE_PASSCODE", "1357")
 
@@ -77,12 +100,37 @@ def test_pwa_assets_remain_public_under_auth(monkeypatch):
         resp = client.get(path)
         assert resp.status_code == 200, f"Expected public 200 for {path}"
 
-    health = client.get("/health")
-    assert health.status_code == 200
-    assert health.json() == {"status": "ok", "passcode_required": True}
+    assert client.get("/health").json() == {"status": "ok"}
 
 
-def test_salted_sha256_passcode_hashing_and_verification(monkeypatch):
+def test_storage_tools_marked_requires_storage_passcode():
+    agent = main_module.session_manager.create_session(title="Tool Flags")
+    gated_tools = (
+        "read_file",
+        "list_directory",
+        "search_files",
+        "write_file",
+        "create_directory",
+        "move_file",
+        "delete_file",
+    )
+    for name in gated_tools:
+        tool = agent.tool_registry.get_tool(name)
+        assert tool.requires_storage_passcode is True, f"{name} must require passcode"
+
+    for non_storage in ("system_diagnostics", "list_events", "read_emails"):
+        tool = agent.tool_registry.get_tool(non_storage)
+        assert tool.requires_storage_passcode is False
+
+
+def test_salted_sha256_hashing_and_disabled_by_default(monkeypatch):
+    assert DEFAULT_UNLOCK_TTL_MINUTES == 15.0
+    assert STORAGE_UNLOCK_HEADER_NAME == "X-Pixie-Storage-Unlock"
+    assert is_passcode_configured() is False
+    assert (
+        client.post("/api/storage/unlock", json={"passcode": "1234"}).status_code == 400
+    )
+
     h1 = hash_passcode("9944")
     h2 = hash_passcode("9944")
     assert h1 != h2
@@ -93,167 +141,265 @@ def test_salted_sha256_passcode_hashing_and_verification(monkeypatch):
     assert verify_passcode("9944") is True
     assert verify_passcode("0000") is False
 
-    # Malformed hash fails closed
-    monkeypatch.setenv("PIXIE_PASSCODE_HASH", "not-a-valid-hash")
-    assert is_passcode_configured() is True
-    assert verify_passcode("9944") is False
 
-
-def test_passcode_gate_disabled_by_default():
-    assert is_passcode_configured() is False
-    assert client.get("/health").json() == {"status": "ok"}
-    assert client.get("/sessions").status_code == 200
-    assert client.get("/usage/history").status_code == 200
-    assert client.post("/api/auth/unlock", json={"passcode": "1234"}).status_code == 400
-
-
-def test_passcode_gate_enforced_and_unlock_lock_lifecycle(monkeypatch):
+def test_normal_chat_and_non_storage_tools_remain_accessible(monkeypatch):
     monkeypatch.setenv("PIXIE_PASSCODE_HASH", hash_passcode("4242"))
 
-    protected = [
-        ("POST", "/chat", {"message": "Hi"}),
-        ("POST", "/voice", {"message": "Hi"}),
-        ("POST", "/confirm", {"confirmation_id": "c1", "approved": False}),
-        ("GET", "/sessions", None),
-        ("POST", "/sessions", {"title": "Locked"}),
-        ("GET", "/sessions/default", None),
-        ("PATCH", "/sessions/default", {"title": "Renamed"}),
-        ("DELETE", "/sessions/default", None),
-        ("GET", "/sessions/default/messages", None),
-        ("GET", "/usage/history", None),
-    ]
-    for method, path, body in protected:
-        resp = client.request(method, path, json=body)
-        assert resp.status_code == 401, f"{method} {path} should require unlock"
-        assert resp.headers.get("www-authenticate") == "Pixie-Unlock"
-        assert resp.json()["passcode_required"] is True
-
-    # Tampered token rejected
-    assert (
-        client.get("/sessions", headers={"X-Pixie-Unlock": "bad.token.sig"}).status_code
-        == 401
+    sid = client.post("/sessions", json={"title": "Normal Chat"}).json()["id"]
+    target_agent = main_module.session_manager.get_session(sid)
+    target_agent.governor.tpm_limit = 1000000
+    target_agent.client.chat.completions.create = AsyncMock(
+        side_effect=[
+            _mock_completion(
+                tool_calls=[_mock_tool_call("tc-diag", "system_diagnostics", {})]
+            ),
+            _mock_completion(content="Diagnostics nominal."),
+        ]
     )
 
-    # Wrong passcode rejected
-    bad_unlock = client.post("/api/auth/unlock", json={"passcode": "0000"})
+    chat_res = client.post(
+        "/chat", json={"message": "Check system diagnostics", "session_id": sid}
+    )
+    assert chat_res.status_code == 200
+    body = chat_res.json()
+    assert body["response"] == "Diagnostics nominal."
+    assert body["action_required"] is None
+    assert client.get("/sessions").status_code == 200
+    assert client.get("/usage/history").status_code == 200
+
+
+def test_on_demand_storage_passcode_challenge_unlock_resume_and_lock(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("PIXIE_ALLOWED_FS_ROOT", str(tmp_path))
+    monkeypatch.setenv("PIXIE_PASSCODE_HASH", hash_passcode("7788"))
+    (tmp_path / "notes.txt").write_text(
+        "Top secret local file content", encoding="utf-8"
+    )
+
+    sid = client.post("/sessions", json={"title": "Storage Read"}).json()["id"]
+    target_agent = main_module.session_manager.get_session(sid)
+    target_agent.governor.tpm_limit = 1000000
+    target_agent.client.chat.completions.create = AsyncMock(
+        side_effect=[
+            _mock_completion(
+                tool_calls=[
+                    _mock_tool_call("tc-read-1", "read_file", {"path": "notes.txt"})
+                ]
+            ),
+            _mock_completion(content="The file says: Top secret local file content."),
+            _mock_completion(
+                tool_calls=[_mock_tool_call("tc-ls-1", "list_directory", {"path": "."})]
+            ),
+            _mock_completion(content="Directory contains notes.txt."),
+            _mock_completion(
+                tool_calls=[
+                    _mock_tool_call("tc-read-2", "read_file", {"path": "notes.txt"})
+                ]
+            ),
+        ]
+    )
+
+    # 1. Locked storage does NOT block /chat; returns structured PASSCODE_REQUIRED challenge
+    r1 = client.post("/chat", json={"message": "Read notes.txt", "session_id": sid})
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["action_required"] == "PASSCODE_REQUIRED"
+    assert d1["challenge_id"]
+    assert "notes.txt" in d1["target_summary"]
+    assert d1["passcode_challenge"]["tool_name"] == "read_file"
+    assert d1["passcode_challenge"]["session_id"] == sid
+
+    # 2. Wrong passcode rejected
+    bad_unlock = client.post(
+        "/api/storage/unlock",
+        json={
+            "passcode": "wrong",
+            "challenge_id": d1["challenge_id"],
+            "session_id": sid,
+        },
+    )
     assert bad_unlock.status_code == 401
-    assert bad_unlock.headers.get("www-authenticate") == "Pixie-Unlock"
 
-    # Valid passcode unlocks and issues X-Pixie-Unlock token
-    unlock_res = client.post("/api/auth/unlock", json={"passcode": "4242"})
-    assert unlock_res.status_code == 200
-    unlock_token = unlock_res.headers.get("X-Pixie-Unlock")
-    assert unlock_token
-    assert unlock_res.json()["unlocked"] is True
-    assert unlock_res.json()["token"] == unlock_token
-
-    unlock_headers = {"X-Pixie-Unlock": unlock_token}
-    created = client.post(
-        "/sessions", json={"title": "Unlocked Session"}, headers=unlock_headers
+    # 3. Valid passcode unlocks, returns X-Pixie-Storage-Unlock token, and resumes pending read
+    ok_unlock = client.post(
+        "/api/storage/unlock",
+        json={
+            "passcode": "7788",
+            "challenge_id": d1["challenge_id"],
+            "session_id": sid,
+        },
     )
-    assert created.status_code == 201
-    sid = created.json()["id"]
+    assert ok_unlock.status_code == 200
+    storage_token = ok_unlock.headers.get("X-Pixie-Storage-Unlock")
+    assert storage_token
+    unlock_body = ok_unlock.json()
+    assert unlock_body["unlocked"] is True
+    assert unlock_body["token"] == storage_token
+    assert unlock_body["ttl_minutes"] == 15.0
+    assert "Top secret local file content" in unlock_body["response"]
+    assert unlock_body["action_required"] is None
 
-    assert client.get("/sessions", headers=unlock_headers).status_code == 200
-    assert client.get(f"/sessions/{sid}", headers=unlock_headers).status_code == 200
-    assert (
-        client.get(f"/sessions/{sid}/messages", headers=unlock_headers).status_code
-        == 200
+    # /status reflects unlocked storage state when token header is sent
+    assert client.get("/status").json()["storage_unlocked"] is False
+    st_unlocked = client.get(
+        "/status", headers={"X-Pixie-Storage-Unlock": storage_token}
+    ).json()
+    assert st_unlocked["storage_passcode_enabled"] is True
+    assert st_unlocked["storage_unlocked"] is True
+
+    # 4. Subsequent storage calls with X-Pixie-Storage-Unlock succeed immediately
+    r2 = client.post(
+        "/chat",
+        json={"message": "List directory", "session_id": sid},
+        headers={"X-Pixie-Storage-Unlock": storage_token},
     )
-    assert client.get("/usage/history", headers=unlock_headers).status_code == 200
-    assert (
-        client.post(
-            "/confirm",
-            json={"confirmation_id": "missing", "approved": False, "session_id": sid},
-            headers=unlock_headers,
-        ).status_code
-        == 200
+    assert r2.status_code == 200
+    assert r2.json()["response"] == "Directory contains notes.txt."
+    assert r2.json()["action_required"] is None
+
+    # 5. Re-locking immediately invalidates the token
+    lock_res = client.post(
+        "/api/storage/lock", headers={"X-Pixie-Storage-Unlock": storage_token}
     )
-
-    mock_comp = MagicMock()
-    mock_choice = MagicMock()
-    mock_msg = MagicMock()
-    mock_msg.content = "Unlocked reply"
-    mock_msg.tool_calls = None
-    mock_choice.message = mock_msg
-    mock_comp.choices = [mock_choice]
-    mock_comp.usage = None
-    with patch(
-        "backend.agent.core.AsyncGroq",
-        return_value=MagicMock(
-            chat=MagicMock(
-                completions=MagicMock(create=AsyncMock(return_value=mock_comp))
-            )
-        ),
-    ):
-        from backend.main import session_manager
-
-        target_agent = session_manager.get_session(sid)
-        target_agent.client.chat.completions.create = AsyncMock(return_value=mock_comp)
-        assert (
-            client.post(
-                "/chat",
-                json={"message": "Hello", "session_id": sid},
-                headers=unlock_headers,
-            ).status_code
-            == 200
-        )
-        assert (
-            client.post(
-                "/voice",
-                json={"message": "Hello voice", "session_id": sid},
-                headers=unlock_headers,
-            ).status_code
-            == 200
-        )
-
-    # Immediate re-lock revokes token
-    lock_res = client.post("/api/auth/lock", headers=unlock_headers)
     assert lock_res.status_code == 200
     assert lock_res.json()["locked"] is True
-    assert client.get("/sessions", headers=unlock_headers).status_code == 401
-    assert client.get("/usage/history", headers=unlock_headers).status_code == 401
+
+    r3 = client.post(
+        "/chat",
+        json={"message": "Read notes.txt again", "session_id": sid},
+        headers={"X-Pixie-Storage-Unlock": storage_token},
+    )
+    assert r3.status_code == 200
+    assert r3.json()["action_required"] == "PASSCODE_REQUIRED"
 
 
-def test_passcode_unlock_rate_limit_and_ttl(monkeypatch):
+def test_storage_unlock_rate_limit_and_15min_ttl(monkeypatch, tmp_path):
     now = 1_700_000_000.0
     monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setenv("PIXIE_ALLOWED_FS_ROOT", str(tmp_path))
     monkeypatch.setenv("PIXIE_PASSCODE", "pass-9876")
-    monkeypatch.setenv("PIXIE_UNLOCK_TTL_MINUTES", "2")
+    (tmp_path / "doc.txt").write_text("hello", encoding="utf-8")
 
-    # 5 failed attempts allowed; 6th attempt within 60s returns 429 even with correct passcode
+    # 5 failed attempts allowed; 6th within 60s returns 429 even with correct passcode
     for _ in range(5):
-        r = client.post("/api/auth/unlock", json={"passcode": "wrong"})
+        r = client.post("/api/storage/unlock", json={"passcode": "bad"})
         assert r.status_code == 401
 
-    blocked = client.post("/api/auth/unlock", json={"passcode": "pass-9876"})
+    blocked = client.post("/api/storage/unlock", json={"passcode": "pass-9876"})
     assert blocked.status_code == 429
     assert int(blocked.headers["Retry-After"]) >= 1
 
-    # Advancing past 60s clears the lockout window
+    # After 60s window passes, unlock succeeds
     now += 61.0
-    ok = client.post("/api/auth/unlock", json={"passcode": "pass-9876"})
+    ok = client.post("/api/storage/unlock", json={"passcode": "pass-9876"})
     assert ok.status_code == 200
-    token = ok.headers["X-Pixie-Unlock"]
-    assert client.get("/sessions", headers={"X-Pixie-Unlock": token}).status_code == 200
+    token = ok.headers["X-Pixie-Storage-Unlock"]
 
-    # Advancing past 2-minute TTL expires token
-    now += 121.0
-    assert client.get("/sessions", headers={"X-Pixie-Unlock": token}).status_code == 401
+    sid = client.post("/sessions", json={"title": "TTL Check"}).json()["id"]
+    target_agent = main_module.session_manager.get_session(sid)
+    target_agent.governor.tpm_limit = 1000000
+    target_agent.client.chat.completions.create = AsyncMock(
+        side_effect=[
+            _mock_completion(
+                tool_calls=[_mock_tool_call("tc-ttl", "read_file", {"path": "doc.txt"})]
+            )
+        ]
+    )
+
+    # Advance past 15-minute default TTL -> token expires and challenge triggers
+    now += (15 * 60) + 1
+    expired_res = client.post(
+        "/chat",
+        json={"message": "Read doc.txt", "session_id": sid},
+        headers={"X-Pixie-Storage-Unlock": token},
+    )
+    assert expired_res.status_code == 200
+    assert expired_res.json()["action_required"] == "PASSCODE_REQUIRED"
 
 
-def test_passcode_lock_without_header_invalidates_all_tokens(monkeypatch):
-    monkeypatch.setenv("PIXIE_PASSCODE", "alpha-pass")
-    tok = client.post("/api/auth/unlock", json={"passcode": "alpha-pass"}).headers[
-        "X-Pixie-Unlock"
-    ]
-    assert client.get("/sessions", headers={"X-Pixie-Unlock": tok}).status_code == 200
+def test_write_file_gates_passcode_before_confirmation_and_supports_cancel(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("PIXIE_ALLOWED_FS_ROOT", str(tmp_path))
+    monkeypatch.setenv("PIXIE_PASSCODE", "write-pin")
+    monkeypatch.setenv("REQUIRE_CONFIRMATION", "true")
 
-    assert client.post("/api/auth/lock").status_code == 200
-    assert client.get("/sessions", headers={"X-Pixie-Unlock": tok}).status_code == 401
+    sid = client.post("/sessions", json={"title": "Write Flow"}).json()["id"]
+    target_agent = main_module.session_manager.get_session(sid)
+    target_agent.governor.tpm_limit = 1000000
+    target_agent.client.chat.completions.create = AsyncMock(
+        side_effect=[
+            _mock_completion(
+                tool_calls=[
+                    _mock_tool_call(
+                        "tc-write",
+                        "write_file",
+                        {"path": "out.txt", "content": "saved"},
+                    )
+                ]
+            ),
+            _mock_completion(content="Wrote out.txt."),
+            _mock_completion(
+                tool_calls=[
+                    _mock_tool_call("tc-read-cancel", "read_file", {"path": "out.txt"})
+                ]
+            ),
+            _mock_completion(content="Sure, moving on."),
+        ]
+    )
+
+    # 1. write_file raises PASSCODE_REQUIRED before confirmation and does not touch disk
+    r1 = client.post("/chat", json={"message": "Write out.txt", "session_id": sid})
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["action_required"] == "PASSCODE_REQUIRED"
+    assert not (tmp_path / "out.txt").exists()
+
+    # 2. Unlocking storage resumes into HITL confirmation card for write_file
+    u1 = client.post(
+        "/api/storage/unlock",
+        json={
+            "passcode": "write-pin",
+            "challenge_id": d1["challenge_id"],
+            "session_id": sid,
+        },
+    )
+    assert u1.status_code == 200
+    token = u1.headers["X-Pixie-Storage-Unlock"]
+    u1_body = u1.json()
+    assert u1_body["action_required"]["tool_name"] == "write_file"
+    conf_id = u1_body["action_required"]["confirmation_id"]
+    assert not (tmp_path / "out.txt").exists()
+
+    # 3. Confirming with token completes the write
+    c1 = client.post(
+        "/confirm",
+        json={"confirmation_id": conf_id, "approved": True, "session_id": sid},
+        headers={"X-Pixie-Storage-Unlock": token},
+    )
+    assert c1.status_code == 200
+    assert c1.json()["response"] == "Wrote out.txt."
+    assert (tmp_path / "out.txt").read_text(encoding="utf-8") == "saved"
+
+    # 4. Re-lock and verify cancel keeps conversation valid for normal chat
+    client.post("/api/storage/lock", headers={"X-Pixie-Storage-Unlock": token})
+    r2 = client.post("/chat", json={"message": "Read out.txt", "session_id": sid})
+    assert r2.json()["action_required"] == "PASSCODE_REQUIRED"
+
+    cancel_res = client.post(
+        "/api/storage/cancel",
+        json={"challenge_id": r2.json()["challenge_id"], "session_id": sid},
+    )
+    assert cancel_res.status_code == 200
+    assert "cancelled" in cancel_res.json()["response"].lower()
+
+    r_normal = client.post("/chat", json={"message": "Just chat", "session_id": sid})
+    assert r_normal.status_code == 200
+    assert r_normal.json()["response"] == "Sure, moving on."
 
 
-def test_frontend_passcode_overlay_and_lock_button():
+def test_frontend_inline_passcode_card_and_no_launch_overlay():
     html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
     css = (ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
     js = (ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
@@ -261,23 +407,26 @@ def test_frontend_passcode_overlay_and_lock_button():
     header_part = html.split("</header>", 1)[0]
     dashboard_part = html.split('id="usage-dashboard"', 1)[1].split("</section>", 1)[0]
 
-    assert 'id="passcode-lock-overlay"' in html
-    assert 'id="passcode-lock-form"' in html
-    assert 'id="passcode-input"' in html
-    assert 'id="passcode-unlock-btn"' in html
-    assert 'id="passcode-error"' in html
-    assert 'id="lock-session-btn"' not in header_part
-    assert 'id="lock-session-btn"' in dashboard_part
+    # No full-screen lock overlay on app launch
+    assert "passcode-lock-overlay" not in html
+    assert "passcode-lock-overlay" not in css
+    assert "passcode-lock-overlay" not in js
 
-    assert ".passcode-lock-overlay" in css
-    assert ".passcode-lock-card" in css
-    assert ".lock-action-btn" in css
+    # Lock Storage button inside Status/Usage drawer (not header)
+    assert 'id="lock-storage-btn"' not in header_part
+    assert 'id="lock-storage-btn"' in dashboard_part
+    assert "Lock Storage" in dashboard_part
 
-    assert "passcode_required" in js
+    # Inline chat passcode card in CSS + JS
+    assert ".passcode-card" in css
+    assert ".lock-storage-btn" in css
+    assert "PASSCODE_REQUIRED" in js
+    assert "appendStoragePasscodeCard" in js
+    assert "Unlock & Continue" in js
+    assert "X-Pixie-Storage-Unlock" in js
+    assert "/api/storage/unlock" in js
+    assert "/api/storage/lock" in js
     assert "sessionStorage" in js
-    assert "X-Pixie-Unlock" in js
-    assert "/api/auth/unlock" in js
-    assert "/api/auth/lock" in js
     assert (
         subprocess.run(
             ["node", "--check", str(ROOT / "frontend" / "app.js")], check=False

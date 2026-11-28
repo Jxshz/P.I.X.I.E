@@ -6,7 +6,7 @@ const statusSpan = document.getElementById('agent-status');
 
 const SERVER_URL_STORAGE_KEY = 'pixie_server_url';
 const API_TOKEN_STORAGE_KEY = 'pixie_api_token';
-const UNLOCK_TOKEN_STORAGE_KEY = 'pixie_unlock_token';
+const UNLOCK_TOKEN_STORAGE_KEY = 'pixie_storage_unlock_token';
 
 const isTauriEnv =
     window.location.protocol === 'tauri:' ||
@@ -103,7 +103,7 @@ function setStoredApiToken(token) {
     updateConnectionUI();
 }
 
-function getStoredUnlockToken() {
+function getStoredStorageUnlockToken() {
     try {
         return (sessionStorage.getItem(UNLOCK_TOKEN_STORAGE_KEY) || '').trim();
     } catch (e) {
@@ -111,7 +111,7 @@ function getStoredUnlockToken() {
     }
 }
 
-function setStoredUnlockToken(token) {
+function setStoredStorageUnlockToken(token) {
     try {
         if (token && typeof token === 'string' && token.trim()) {
             sessionStorage.setItem(UNLOCK_TOKEN_STORAGE_KEY, token.trim());
@@ -121,74 +121,16 @@ function setStoredUnlockToken(token) {
     } catch (e) {
         // Ignore storage errors
     }
+    updateStorageLockUI();
 }
 
-let passcodeRequired = false;
-
-function isPasscodeOverlayVisible() {
-    const overlay = document.getElementById('passcode-lock-overlay');
-    return Boolean(overlay && !overlay.classList.contains('hidden'));
-}
-
-function showPasscodeOverlay(errorMsg = '') {
-    const overlay = document.getElementById('passcode-lock-overlay');
-    const inputEl = document.getElementById('passcode-input');
-    const errorEl = document.getElementById('passcode-error');
-    if (!overlay) return;
-
-    if ('speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-    }
-    if (typeof dashboardInterval !== 'undefined' && dashboardInterval) {
-        clearInterval(dashboardInterval);
-        dashboardInterval = null;
-    }
-
-    if (errorEl) {
-        if (errorMsg) {
-            errorEl.textContent = errorMsg;
-            errorEl.classList.remove('hidden');
-        } else {
-            errorEl.textContent = '';
-            errorEl.classList.add('hidden');
-        }
-    }
-
-    overlay.classList.remove('hidden');
-    if (inputEl) {
-        inputEl.value = '';
-        setTimeout(() => {
-            inputEl.focus();
-        }, 20);
-    }
-}
-
-function hidePasscodeOverlay() {
-    const overlay = document.getElementById('passcode-lock-overlay');
-    const inputEl = document.getElementById('passcode-input');
-    const errorEl = document.getElementById('passcode-error');
-    if (overlay) {
-        overlay.classList.add('hidden');
-    }
-    if (inputEl) {
-        inputEl.value = '';
-    }
-    if (errorEl) {
-        errorEl.textContent = '';
-        errorEl.classList.add('hidden');
-    }
-}
-
-async function checkPasscodeStatus() {
-    try {
-        const res = await apiFetch(`${API_BASE}/health`, {}, false);
-        if (!res.ok) return false;
-        const data = await res.json();
-        passcodeRequired = Boolean(data && data.passcode_required === true);
-        return passcodeRequired;
-    } catch (e) {
-        return false;
-    }
+function updateStorageLockUI(unlockedOverride = null) {
+    const lockBtn = document.getElementById('lock-storage-btn');
+    if (!lockBtn) return;
+    const isUnlocked = unlockedOverride !== null
+        ? Boolean(unlockedOverride)
+        : Boolean(getStoredStorageUnlockToken());
+    lockBtn.classList.toggle('hidden', !isUnlocked);
 }
 
 function updateConnectionUI() {
@@ -304,9 +246,9 @@ async function apiFetch(url, options = {}, allowPrompt = true) {
     if (token && !headers.has('Authorization')) {
         headers.set('Authorization', `Bearer ${token}`);
     }
-    const unlockToken = getStoredUnlockToken();
-    if (unlockToken && !headers.has('X-Pixie-Unlock')) {
-        headers.set('X-Pixie-Unlock', unlockToken);
+    const storageUnlockToken = getStoredStorageUnlockToken();
+    if (storageUnlockToken && !headers.has('X-Pixie-Storage-Unlock')) {
+        headers.set('X-Pixie-Storage-Unlock', storageUnlockToken);
     }
 
     let activeUrl = url;
@@ -329,13 +271,7 @@ async function apiFetch(url, options = {}, allowPrompt = true) {
 
     if (response.status === 401) {
         const wwwAuth = (response.headers.get('www-authenticate') || '').toLowerCase();
-        const isPasscodeChallenge = wwwAuth.includes('pixie-unlock');
-        if (isPasscodeChallenge) {
-            if (!activeUrl.endsWith('/api/auth/unlock')) {
-                passcodeRequired = true;
-                setStoredUnlockToken('');
-                showPasscodeOverlay();
-            }
+        if (wwwAuth.includes('pixie-storage-unlock')) {
             return response;
         }
         if (allowPrompt && !authPromptDismissed) {
@@ -346,9 +282,9 @@ async function apiFetch(url, options = {}, allowPrompt = true) {
             if (newToken) {
                 const retryHeaders = new Headers(options.headers || {});
                 retryHeaders.set('Authorization', `Bearer ${newToken}`);
-                const latestUnlock = getStoredUnlockToken();
-                if (latestUnlock && !retryHeaders.has('X-Pixie-Unlock')) {
-                    retryHeaders.set('X-Pixie-Unlock', latestUnlock);
+                const latestStorageToken = getStoredStorageUnlockToken();
+                if (latestStorageToken && !retryHeaders.has('X-Pixie-Storage-Unlock')) {
+                    retryHeaders.set('X-Pixie-Storage-Unlock', latestStorageToken);
                 }
                 return await fetch(activeUrl, { ...options, headers: retryHeaders });
             }
@@ -612,13 +548,6 @@ async function hideTauriHud() {
 document.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        if (isPasscodeOverlayVisible()) {
-            const passcodeEl = document.getElementById('passcode-input');
-            if (passcodeEl) {
-                passcodeEl.focus();
-            }
-            return;
-        }
         if (userInput) {
             userInput.focus();
             if (typeof userInput.select === 'function') {
@@ -634,10 +563,25 @@ document.addEventListener('keydown', (e) => {
 });
 
 window.addEventListener('focus', () => {
-    if (!isPasscodeOverlayVisible()) {
-        fetchTokenTelemetry();
-    }
+    fetchTokenTelemetry();
 });
+
+function syncStorageStatusFromServer(statusData) {
+    if (!statusData) return;
+    if (statusData.storage_passcode_enabled) {
+        if (statusData.storage_unlocked) {
+            updateStorageLockUI(true);
+        } else {
+            if (getStoredStorageUnlockToken()) {
+                setStoredStorageUnlockToken('');
+            } else {
+                updateStorageLockUI(false);
+            }
+        }
+    } else {
+        updateStorageLockUI(false);
+    }
+}
 
 async function fetchTokenTelemetry() {
     const tokenValElem = document.getElementById('header-token-val');
@@ -646,6 +590,7 @@ async function fetchTokenTelemetry() {
         if (res.ok) {
             const data = await res.json();
             applyKillSwitchState(data.system_status === 'HALTED' || Boolean(data.killed));
+            syncStorageStatusFromServer(data);
             if (tokenValElem) {
                 const used = data.tokens_day || 0;
                 const limit = data.tpd_limit || 0;
@@ -860,11 +805,6 @@ async function initializeSession() {
         initialGreetingElem.textContent = getGreeting();
     }
 
-    if (passcodeRequired && !getStoredUnlockToken()) {
-        showPasscodeOverlay();
-        return null;
-    }
-
     let targetSessionId = currentSessionId || getPersistedSessionId();
 
     if (targetSessionId) {
@@ -879,17 +819,10 @@ async function initializeSession() {
                 return currentSessionId;
             }
         } catch (err) {
-            if (isPasscodeOverlayVisible() || (passcodeRequired && !getStoredUnlockToken())) {
-                return null;
-            }
             console.warn(`Persisted session ${targetSessionId} invalid or missing:`, err);
             setPersistedSessionId(null);
             currentSessionId = null;
         }
-    }
-
-    if (isPasscodeOverlayVisible() || (passcodeRequired && !getStoredUnlockToken())) {
-        return null;
     }
 
     try {
@@ -897,9 +830,6 @@ async function initializeSession() {
         if (sessions && sessions.length > 0) {
             currentSessionId = sessions[0].id;
         } else {
-            if (isPasscodeOverlayVisible() || (passcodeRequired && !getStoredUnlockToken())) {
-                return null;
-            }
             const newSession = await createSession('New Chat');
             currentSessionId = newSession.id;
         }
@@ -908,9 +838,6 @@ async function initializeSession() {
         await refreshSessionSidebar();
         fetchTokenTelemetry();
     } catch (err) {
-        if (isPasscodeOverlayVisible() || (passcodeRequired && !getStoredUnlockToken())) {
-            return null;
-        }
         console.error('Session initialization error:', err);
         try {
             const newSession = await createSession('New Chat');
@@ -924,20 +851,6 @@ async function initializeSession() {
         }
     }
     return currentSessionId;
-}
-
-async function bootstrapApp() {
-    const initialGreetingElem = document.getElementById('initial-greeting');
-    if (initialGreetingElem) {
-        initialGreetingElem.textContent = getGreeting();
-    }
-    const requiresPasscode = await checkPasscodeStatus();
-    if (requiresPasscode && !getStoredUnlockToken()) {
-        showPasscodeOverlay();
-        return;
-    }
-    hidePasscodeOverlay();
-    await initializeSession();
 }
 
 async function ensureActiveSession() {
@@ -977,11 +890,213 @@ if (newChatBtn) {
     });
 }
 
-// Auto-initialize session on script load after checking passcode lock state
+// Auto-initialize session on script load
 if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => { bootstrapApp(); });
+    document.addEventListener('DOMContentLoaded', () => { initializeSession(); });
 } else {
-    bootstrapApp();
+    initializeSession();
+}
+
+function handleAssistantResponsePayload(data, sessionId = currentSessionId) {
+    if (data.response) {
+        appendMessage(data.response, 'system');
+    }
+
+    if (data.action_required === 'PASSCODE_REQUIRED') {
+        appendStoragePasscodeCard(data, sessionId);
+    } else if (data.action_required) {
+        appendConfirmationCard(data.action_required);
+    }
+
+    const textToSpeak = data.spoken_response ? data.spoken_response : data.response;
+    if (textToSpeak) {
+        speakText(textToSpeak);
+    } else {
+        setStatus('IDLE');
+    }
+}
+
+function appendStoragePasscodeCard(challengeData, targetSessionId = currentSessionId) {
+    const challengeId = challengeData.challenge_id || challengeData.passcode_challenge?.challenge_id;
+    const summaryText =
+        challengeData.target_summary ||
+        challengeData.passcode_challenge?.target_summary ||
+        'Device Storage Access';
+
+    const msgDiv = document.createElement('div');
+    msgDiv.classList.add('message', 'system-msg');
+
+    const contentDiv = document.createElement('div');
+    contentDiv.classList.add('message-content', 'confirmation-card', 'passcode-card');
+
+    const title = document.createElement('p');
+    title.className = 'passcode-card-title';
+    title.textContent = 'Device Storage Locked';
+
+    const targetEl = document.createElement('div');
+    targetEl.className = 'passcode-card-target';
+    targetEl.textContent = summaryText;
+
+    const form = document.createElement('form');
+    form.className = 'passcode-card-form';
+
+    const input = document.createElement('input');
+    input.type = 'password';
+    input.className = 'passcode-card-input';
+    input.placeholder = 'Enter storage passcode';
+    input.autocomplete = 'current-password';
+    input.setAttribute('aria-label', 'Storage passcode');
+
+    const actions = document.createElement('div');
+    actions.className = 'passcode-card-actions';
+
+    const unlockBtn = document.createElement('button');
+    unlockBtn.type = 'submit';
+    unlockBtn.className = 'action-btn primary-action-btn passcode-unlock-btn';
+    unlockBtn.textContent = 'Unlock & Continue';
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'action-btn passcode-cancel-btn';
+    cancelBtn.textContent = 'Cancel';
+
+    const errorEl = document.createElement('div');
+    errorEl.className = 'passcode-card-error hidden';
+    errorEl.setAttribute('role', 'alert');
+
+    const statusEl = document.createElement('div');
+    statusEl.className = 'passcode-card-status hidden';
+
+    actions.appendChild(unlockBtn);
+    actions.appendChild(cancelBtn);
+    form.appendChild(input);
+    form.appendChild(actions);
+
+    contentDiv.appendChild(title);
+    contentDiv.appendChild(targetEl);
+    contentDiv.appendChild(form);
+    contentDiv.appendChild(errorEl);
+    contentDiv.appendChild(statusEl);
+    msgDiv.appendChild(contentDiv);
+
+    chatBox.appendChild(msgDiv);
+    chatBox.scrollTop = chatBox.scrollHeight;
+    setTimeout(() => input.focus(), 20);
+
+    const setCardDisabled = (disabled) => {
+        input.disabled = disabled;
+        unlockBtn.disabled = disabled;
+        cancelBtn.disabled = disabled;
+    };
+
+    form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const passcode = input.value;
+        if (!passcode) {
+            errorEl.textContent = 'Enter passcode to unlock storage.';
+            errorEl.classList.remove('hidden');
+            input.focus();
+            return;
+        }
+
+        errorEl.textContent = '';
+        errorEl.classList.add('hidden');
+        setCardDisabled(true);
+        userInput.disabled = true;
+        sendBtn.disabled = true;
+        setStatus('PROCESSING');
+
+        try {
+            authPromptDismissed = false;
+            const res = await apiFetch(`${API_BASE}/api/storage/unlock`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    passcode,
+                    challenge_id: challengeId,
+                    session_id: targetSessionId
+                })
+            });
+
+            let resData = null;
+            try {
+                resData = await res.json();
+            } catch (_) {
+                resData = null;
+            }
+
+            if (!res.ok) {
+                const detail = (resData && (resData.detail || resData.response)) || (
+                    res.status === 429
+                        ? 'Too many failed passcode attempts. Try again later.'
+                        : 'Invalid passcode.'
+                );
+                errorEl.textContent = detail;
+                errorEl.classList.remove('hidden');
+                setCardDisabled(false);
+                input.value = '';
+                input.focus();
+                setStatus('IDLE');
+                return;
+            }
+
+            const unlockToken = (resData && resData.token) || res.headers.get('X-Pixie-Storage-Unlock') || '';
+            if (unlockToken) {
+                setStoredStorageUnlockToken(unlockToken);
+            }
+
+            form.classList.add('hidden');
+            statusEl.textContent = 'Storage unlocked.';
+            statusEl.classList.remove('hidden');
+
+            if (resData) {
+                handleAssistantResponsePayload(resData, targetSessionId);
+            } else {
+                setStatus('IDLE');
+            }
+        } catch (err) {
+            console.error('Error unlocking storage:', err);
+            errorEl.textContent = 'Failed to reach backend to unlock storage.';
+            errorEl.classList.remove('hidden');
+            setCardDisabled(false);
+            setStatus('ERROR');
+            setTimeout(() => setStatus('IDLE'), 2000);
+        } finally {
+            userInput.disabled = false;
+            sendBtn.disabled = false;
+            if (form.classList.contains('hidden')) {
+                userInput.focus();
+            }
+        }
+    });
+
+    cancelBtn.addEventListener('click', async () => {
+        setCardDisabled(true);
+        setStatus('PROCESSING');
+        try {
+            const res = await apiFetch(`${API_BASE}/api/storage/cancel`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    challenge_id: challengeId,
+                    session_id: targetSessionId
+                })
+            });
+            const data = res.ok ? await res.json() : { response: 'Storage access cancelled.' };
+            form.classList.add('hidden');
+            statusEl.textContent = 'Cancelled.';
+            statusEl.classList.remove('hidden');
+            appendMessage(data.response || 'Storage access cancelled.', 'system');
+        } catch (_) {
+            form.classList.add('hidden');
+            statusEl.textContent = 'Cancelled.';
+            statusEl.classList.remove('hidden');
+            appendMessage('Storage access cancelled.', 'system');
+        } finally {
+            setStatus('IDLE');
+            userInput.focus();
+        }
+    });
 }
 
 function appendConfirmationCard(actionRequired) {
@@ -1058,14 +1173,7 @@ function appendConfirmationCard(actionRequired) {
             }
 
             const data = await response.json();
-            appendMessage(data.response, 'system');
-
-            if (data.action_required) {
-                appendConfirmationCard(data.action_required);
-            }
-
-            const textToSpeak = data.spoken_response ? data.spoken_response : data.response;
-            speakText(textToSpeak);
+            handleAssistantResponsePayload(data, currentSessionId);
         } catch (error) {
             console.error('Error in confirmation:', error);
             setStatus('ERROR');
@@ -1130,14 +1238,7 @@ async function sendMessage(isVoice = false) {
         }
 
         const data = await response.json();
-        appendMessage(data.response, 'system');
-
-        if (data.action_required) {
-            appendConfirmationCard(data.action_required);
-        }
-
-        const textToSpeak = data.spoken_response ? data.spoken_response : data.response;
-        speakText(textToSpeak); // This transitions to SPEAKING and then IDLE
+        handleAssistantResponsePayload(data, currentSessionId); // This transitions to SPEAKING and then IDLE
     } catch (error) {
         console.error('Error connecting to backend:', error);
         setStatus('ERROR');
@@ -1225,9 +1326,10 @@ async function updateDashboard() {
         if (!statusRes.ok) throw new Error('Status fetch failed');
         const statusData = await statusRes.json();
 
-        // Update model, connection target, and kill-switch state
+        // Update model, connection target, storage lock UI, and kill-switch state
         updateConnectionUI();
         applyKillSwitchState(statusData.system_status === 'HALTED' || Boolean(statusData.killed));
+        syncStorageStatusFromServer(statusData);
         document.getElementById('active-model').textContent = statusData.model.toUpperCase();
 
         // Update LIVE metrics
@@ -1391,14 +1493,14 @@ async function saveDrawerEditor() {
         closeDrawerEditor();
         hideConnectionBanner(normalized);
         updateConnectionUI();
-        await bootstrapApp();
+        await initializeSession();
         await updateDashboard();
     } else {
         setStoredApiToken(raw.trim());
         authPromptDismissed = false;
         closeDrawerEditor();
         hideConnectionBanner(raw.trim() || null);
-        await bootstrapApp();
+        await initializeSession();
         await updateDashboard();
     }
 }
@@ -1422,7 +1524,7 @@ async function saveBannerInput() {
         const hadPendingCall = Boolean(activeBannerResolve);
         hideConnectionBanner(normalized);
         if (!hadPendingCall) {
-            await bootstrapApp();
+            await initializeSession();
         }
     } else {
         const trimmed = raw.trim();
@@ -1438,7 +1540,7 @@ async function saveBannerInput() {
         const hadPendingCall = Boolean(activeBannerResolve);
         hideConnectionBanner(trimmed);
         if (!hadPendingCall) {
-            await bootstrapApp();
+            await initializeSession();
         }
     }
 }
@@ -1507,142 +1609,31 @@ if (resetConnectionBtn) {
     resetConnectionBtn.addEventListener('click', async () => {
         setStoredServerUrl('');
         setStoredApiToken('');
-        setStoredUnlockToken('');
+        setStoredStorageUnlockToken('');
         serverPromptDismissed = false;
         authPromptDismissed = false;
         closeDrawerEditor();
         hideConnectionBanner(null);
         API_BASE = resolveInitialApiBase();
         updateConnectionUI();
-        await bootstrapApp();
+        await initializeSession();
         await updateDashboard();
     });
 }
 
-const passcodeLockForm = document.getElementById('passcode-lock-form');
-const passcodeInput = document.getElementById('passcode-input');
-const passcodeUnlockBtn = document.getElementById('passcode-unlock-btn');
-const passcodeError = document.getElementById('passcode-error');
-const lockSessionBtn = document.getElementById('lock-session-btn');
-const lockStatusNote = document.getElementById('lock-status-note');
+const lockStorageBtn = document.getElementById('lock-storage-btn');
 
-async function handlePasscodeUnlock(e) {
-    e.preventDefault();
-    if (!passcodeInput) return;
-    const passcode = passcodeInput.value;
-    if (!passcode) {
-        if (passcodeError) {
-            passcodeError.textContent = 'Enter passcode.';
-            passcodeError.classList.remove('hidden');
-        }
-        passcodeInput.focus();
-        return;
-    }
-
-    if (passcodeUnlockBtn) passcodeUnlockBtn.disabled = true;
-    if (passcodeError) {
-        passcodeError.textContent = '';
-        passcodeError.classList.add('hidden');
-    }
-
+async function handleLockStorage() {
     try {
-        authPromptDismissed = false;
-        const res = await apiFetch(`${API_BASE}/api/auth/unlock`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ passcode })
-        });
-
-        let data = null;
-        try {
-            data = await res.json();
-        } catch (_) {
-            data = null;
-        }
-
-        if (res.status === 400) {
-            passcodeRequired = false;
-            setStoredUnlockToken('');
-            hidePasscodeOverlay();
-            await initializeSession();
-            return;
-        }
-
-        if (!res.ok) {
-            const detail = (data && data.detail) || (res.status === 429
-                ? 'Too many failed attempts. Please wait a minute.'
-                : 'Invalid passcode.');
-            showPasscodeOverlay(detail);
-            return;
-        }
-
-        const unlockToken = (data && data.token) || res.headers.get('X-Pixie-Unlock') || '';
-        if (!unlockToken) {
-            showPasscodeOverlay('Unlock failed: missing token.');
-            return;
-        }
-
-        setStoredUnlockToken(unlockToken);
-        passcodeRequired = true;
-        hidePasscodeOverlay();
-        await initializeSession();
-        if (isDashboardVisible) {
-            await updateDashboard();
-        }
-        if (userInput && !isDashboardVisible) {
-            userInput.focus();
-        }
-    } catch (err) {
-        showPasscodeOverlay('Unable to reach server to verify passcode.');
-    } finally {
-        if (passcodeUnlockBtn) passcodeUnlockBtn.disabled = false;
-    }
-}
-
-async function handleManualLock() {
-    if (lockStatusNote) {
-        lockStatusNote.textContent = '';
-        lockStatusNote.classList.add('hidden');
-    }
-    try {
-        await apiFetch(`${API_BASE}/api/auth/lock`, { method: 'POST' }, false);
+        await apiFetch(`${API_BASE}/api/storage/lock`, { method: 'POST' }, false);
     } catch (_) {
-        // Always clear local unlock token even if network request fails
+        // Always clear local token even if server is unreachable
     }
-    setStoredUnlockToken('');
-    const requiresPasscode = await checkPasscodeStatus();
-    if (!requiresPasscode) {
-        if (lockStatusNote) {
-            lockStatusNote.textContent = 'Passcode lock is disabled on server (set PIXIE_PASSCODE or PIXIE_PASSCODE_HASH).';
-            lockStatusNote.classList.remove('hidden');
-        }
-        return;
-    }
-    if (chatBox) {
-        chatBox.innerHTML = '';
-        chatBox.classList.remove('hidden');
-    }
-    if (inputContainer) {
-        inputContainer.classList.remove('hidden');
-    }
-    if (usageDashboard) {
-        usageDashboard.classList.add('hidden');
-    }
-    isDashboardVisible = false;
-    if (sessionList) {
-        sessionList.innerHTML = '';
-    }
-    if (sessionSidebar) {
-        sessionSidebar.classList.add('hidden');
-    }
-    showPasscodeOverlay();
+    setStoredStorageUnlockToken('');
 }
 
-if (passcodeLockForm) {
-    passcodeLockForm.addEventListener('submit', handlePasscodeUnlock);
-}
-if (lockSessionBtn) {
-    lockSessionBtn.addEventListener('click', handleManualLock);
+if (lockStorageBtn) {
+    lockStorageBtn.addEventListener('click', handleLockStorage);
 }
 
 if ('serviceWorker' in navigator && !isTauriEnv && window.isSecureContext) {
@@ -1652,6 +1643,7 @@ if ('serviceWorker' in navigator && !isTauriEnv && window.isSecureContext) {
 }
 
 updateConnectionUI();
+updateStorageLockUI();
 
 if (
     isAndroidClient &&

@@ -6,7 +6,11 @@ from typing import Any
 
 from backend.audit.observer import AuditEventType
 from backend.tools.permissions import PermissionLevel
-from backend.tools.registry import ConfirmationRequiredException, ToolRegistry
+from backend.tools.registry import (
+    ConfirmationRequiredException,
+    StoragePasscodeRequiredException,
+    ToolRegistry,
+)
 
 
 # Type hint ExecutionContext and ActionTimeoutException safely
@@ -243,6 +247,7 @@ class ActionOrchestrator:
                     is_confirmed=context.is_confirmed,
                     session_id=context.session_id,
                     audit_metadata={"plan_id": plan.plan_id, "step_id": step.step_id},
+                    storage_unlock_token=getattr(context, "storage_unlock_token", None),
                 )
                 result_data = json.loads(result_str)
                 if result_data.get("status") == "success":
@@ -252,8 +257,8 @@ class ActionOrchestrator:
                     step.error = result_data.get("error") or result_data.get("message")
                     step.state = StepState.FAILED
                     plan_status = "partial_failure"
-            except ConfirmationRequiredException:
-                # Bubble up confirmation requests
+            except (ConfirmationRequiredException, StoragePasscodeRequiredException):
+                # Bubble up confirmation / storage passcode requests
                 step.state = StepState.WAITING_CONFIRMATION
                 raise
             except Exception as e:

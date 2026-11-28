@@ -10,6 +10,7 @@ from backend.tools.permissions import PermissionLevel
 
 
 class WriteFileTool(BaseTool):
+    requires_storage_passcode = True
     MAX_FILE_SIZE = 500 * 1024  # 500 KB limit for safe text writing
 
     @property
@@ -75,6 +76,8 @@ class WriteFileTool(BaseTool):
 
 
 class CreateDirectoryTool(BaseTool):
+    requires_storage_passcode = True
+
     @property
     def name(self) -> str:
         return "create_directory"
@@ -129,6 +132,8 @@ class CreateDirectoryTool(BaseTool):
 
 
 class MoveFileTool(BaseTool):
+    requires_storage_passcode = True
+
     @property
     def name(self) -> str:
         return "move_file"
@@ -199,6 +204,8 @@ class MoveFileTool(BaseTool):
 
 
 class DeleteFileTool(BaseTool):
+    requires_storage_passcode = True
+
     @property
     def name(self) -> str:
         return "delete_file"

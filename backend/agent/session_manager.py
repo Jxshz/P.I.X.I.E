@@ -211,7 +211,10 @@ class SessionManager:
         return self.create_session(title=title, session_id=session_id)
 
     async def process_intent(
-        self, session_id: str, user_input: str
+        self,
+        session_id: str,
+        user_input: str,
+        storage_unlock_token: str | None = None,
     ) -> tuple[str, str, dict[str, Any] | None]:
         """
         Processes a user turn for the specified session serially under that session's lock.
@@ -219,10 +222,18 @@ class SessionManager:
         agent = self.get_or_create_session(session_id)
         lock = self.get_session_lock(agent.session_id)
         async with lock:
+            if storage_unlock_token is not None:
+                return await agent.process_intent(
+                    user_input, storage_unlock_token=storage_unlock_token
+                )
             return await agent.process_intent(user_input)
 
     async def handle_confirmation(
-        self, session_id: str, confirmation_id: str, approved: bool
+        self,
+        session_id: str,
+        confirmation_id: str,
+        approved: bool,
+        storage_unlock_token: str | None = None,
     ) -> tuple[str, str, dict[str, Any] | None]:
         """
         Handles a pending confirmation resolution for the specified session serially.
@@ -234,7 +245,45 @@ class SessionManager:
 
         lock = self.get_session_lock(agent.session_id)
         async with lock:
+            if storage_unlock_token is not None:
+                return await agent.handle_confirmation(
+                    confirmation_id,
+                    approved,
+                    storage_unlock_token=storage_unlock_token,
+                )
             return await agent.handle_confirmation(confirmation_id, approved)
+
+    async def handle_storage_unlock(
+        self, session_id: str, challenge_id: str, storage_unlock_token: str
+    ) -> tuple[str, str, dict[str, Any] | None]:
+        """
+        Resumes a pending storage challenge for the specified session serially.
+        """
+        agent = self.get_session(session_id)
+        if not agent:
+            msg = (
+                "Storage unlock failed: Unknown, expired, or already used challenge ID."
+            )
+            return format_display_response(msg), generate_spoken_response(msg), None
+
+        lock = self.get_session_lock(agent.session_id)
+        async with lock:
+            return await agent.handle_storage_unlock(challenge_id, storage_unlock_token)
+
+    async def cancel_storage_challenge(
+        self, session_id: str, challenge_id: str
+    ) -> tuple[str, str, dict[str, Any] | None]:
+        """
+        Cancels a pending storage challenge for the specified session serially.
+        """
+        agent = self.get_session(session_id)
+        if not agent:
+            msg = "Storage access cancelled."
+            return format_display_response(msg), generate_spoken_response(msg), None
+
+        lock = self.get_session_lock(agent.session_id)
+        async with lock:
+            return await agent.cancel_storage_challenge(challenge_id)
 
     def remove_session(self, session_id: str) -> bool:
         """

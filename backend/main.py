@@ -19,12 +19,12 @@ from backend.security.kill_switch import (
     trigger_kill_switch,
 )
 from backend.security.passcode import (
-    UNLOCK_HEADER_NAME,
+    STORAGE_UNLOCK_HEADER_NAME,
     check_unlock_rate_limit,
     get_unlock_ttl_minutes,
     is_passcode_configured,
     issue_unlock_token,
-    lock_session,
+    lock_storage,
     record_failed_unlock_attempt,
     reset_failed_unlock_attempts,
     verify_passcode,
@@ -124,34 +124,7 @@ def _is_auth_exempt(method: str, path: str) -> bool:
     return False
 
 
-def _is_passcode_protected(method: str, path: str) -> bool:
-    if method == "OPTIONS":
-        return False
-    normalized = path.rstrip("/") or "/"
-    if normalized in ("/chat", "/voice", "/confirm", "/usage/history", "/api/clear"):
-        return True
-    return normalized == "/sessions" or normalized.startswith("/sessions/")
-
-
 app = FastAPI(title="P.I.X.I.E. Backend", version="0.1.0", lifespan=lifespan)
-
-
-@app.middleware("http")
-async def enforce_passcode_auth(request: Request, call_next):
-    if is_passcode_configured() and _is_passcode_protected(
-        request.method, request.url.path
-    ):
-        unlock_token = request.headers.get(UNLOCK_HEADER_NAME, "").strip()
-        if not verify_unlock_token(unlock_token):
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "detail": "Passcode unlock required",
-                    "passcode_required": True,
-                },
-                headers={"WWW-Authenticate": "Pixie-Unlock"},
-            )
-    return await call_next(request)
 
 
 @app.middleware("http")
@@ -183,7 +156,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=[UNLOCK_HEADER_NAME],
+    expose_headers=[STORAGE_UNLOCK_HEADER_NAME],
 )
 
 
@@ -198,10 +171,22 @@ class ActionRequest(BaseModel):
     arguments: dict[str, Any]
 
 
+class PasscodeChallenge(BaseModel):
+    challenge_id: str
+    tool_name: str
+    target_summary: str
+    device: str | None = None
+    path: str | None = None
+    session_id: str | None = None
+
+
 class ChatResponse(BaseModel):
     response: str
     spoken_response: str | None = None
-    action_required: ActionRequest | None = None
+    action_required: ActionRequest | str | None = None
+    challenge_id: str | None = None
+    target_summary: str | None = None
+    passcode_challenge: PasscodeChallenge | None = None
 
 
 class ConfirmRequest(BaseModel):
@@ -229,8 +214,15 @@ class UpdateSessionRequest(BaseModel):
     title: str
 
 
-class PasscodeUnlockRequest(BaseModel):
+class StorageUnlockRequest(BaseModel):
     passcode: str
+    challenge_id: str | None = None
+    session_id: str | None = None
+
+
+class StorageCancelRequest(BaseModel):
+    challenge_id: str
+    session_id: str | None = None
 
 
 class SessionResponse(BaseModel):
@@ -255,23 +247,55 @@ def resolve_target_session_id(session_id: str | None) -> str:
     return "default"
 
 
+def _build_chat_response(
+    response_text: str,
+    spoken_response: str | None,
+    action_required: dict[str, Any] | None,
+    session_id: str,
+) -> ChatResponse:
+    if (
+        isinstance(action_required, dict)
+        and action_required.get("action_required") == "PASSCODE_REQUIRED"
+    ):
+        return ChatResponse(
+            response=response_text,
+            spoken_response=spoken_response,
+            action_required="PASSCODE_REQUIRED",
+            challenge_id=action_required["challenge_id"],
+            target_summary=action_required["target_summary"],
+            passcode_challenge=PasscodeChallenge(
+                challenge_id=action_required["challenge_id"],
+                tool_name=action_required["tool_name"],
+                target_summary=action_required["target_summary"],
+                device=action_required.get("device"),
+                path=action_required.get("path"),
+                session_id=session_id,
+            ),
+        )
+    return ChatResponse(
+        response=response_text,
+        spoken_response=spoken_response,
+        action_required=ActionRequest(**action_required) if action_required else None,
+    )
+
+
 @app.get("/health")
 def health_check():
-    if is_passcode_configured():
-        return {"status": "ok", "passcode_required": True}
     return {"status": "ok"}
 
 
-@app.post("/api/auth/unlock")
-def unlock_auth_endpoint(payload: PasscodeUnlockRequest, request: Request):
+@app.post("/api/storage/unlock")
+async def unlock_storage_endpoint(payload: StorageUnlockRequest, raw_request: Request):
     """
-    Verifies the user passcode and returns a signed short-lived X-Pixie-Unlock token.
-    Rate-limited to max 5 failed attempts per minute per client.
+    Verifies the storage passcode, issues a short-lived X-Pixie-Storage-Unlock token
+    (rate-limited to max 5 failed attempts per minute), and resumes any pending challenge.
     """
     if not is_passcode_configured():
-        raise HTTPException(status_code=400, detail="Passcode lock is not configured.")
+        raise HTTPException(
+            status_code=400, detail="Storage passcode lock is not configured."
+        )
 
-    client_key = request.client.host if request.client else "local"
+    client_key = raw_request.client.host if raw_request.client else "local"
     allowed, retry_after = check_unlock_rate_limit(client_key)
     if not allowed:
         return JSONResponse(
@@ -288,31 +312,84 @@ def unlock_auth_endpoint(payload: PasscodeUnlockRequest, request: Request):
         return JSONResponse(
             status_code=401,
             content={"detail": "Invalid passcode"},
-            headers={"WWW-Authenticate": "Pixie-Unlock"},
+            headers={"WWW-Authenticate": "Pixie-Storage-Unlock"},
         )
 
     reset_failed_unlock_attempts(client_key)
     token, expires_at = issue_unlock_token()
+
+    resumed_payload: dict[str, Any] = {
+        "unlocked": True,
+        "token": token,
+        "expires_at": expires_at,
+        "ttl_minutes": get_unlock_ttl_minutes(),
+        "response": None,
+        "spoken_response": None,
+        "action_required": None,
+        "challenge_id": None,
+        "target_summary": None,
+        "passcode_challenge": None,
+    }
+
+    if payload.challenge_id:
+        sid = resolve_target_session_id(payload.session_id)
+        try:
+            (
+                response_text,
+                spoken_response,
+                action_required,
+            ) = await session_manager.handle_storage_unlock(
+                sid, payload.challenge_id, token
+            )
+            chat_resp = _build_chat_response(
+                response_text, spoken_response, action_required, sid
+            )
+            resumed_payload.update(chat_resp.model_dump())
+        except RateLimitException as e:
+            retry_hdr = str(e.retry_after or 60)
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "unlocked": True,
+                    "token": token,
+                    "response": e.message,
+                    "spoken_response": e.message,
+                },
+                headers={
+                    "Retry-After": retry_hdr,
+                    STORAGE_UNLOCK_HEADER_NAME: token,
+                },
+            )
+
     return JSONResponse(
         status_code=200,
-        content={
-            "unlocked": True,
-            "token": token,
-            "expires_at": expires_at,
-            "ttl_minutes": get_unlock_ttl_minutes(),
-        },
-        headers={UNLOCK_HEADER_NAME: token},
+        content=resumed_payload,
+        headers={STORAGE_UNLOCK_HEADER_NAME: token},
     )
 
 
-@app.post("/api/auth/lock")
-def lock_auth_endpoint(request: Request):
+@app.post("/api/storage/cancel", response_model=ChatResponse)
+async def cancel_storage_endpoint(payload: StorageCancelRequest):
     """
-    Immediately locks the active session by revoking the provided X-Pixie-Unlock token
-    (or invalidating all issued unlock tokens when no token header is provided).
+    Cancels a pending storage passcode challenge cleanly.
     """
-    unlock_token = request.headers.get(UNLOCK_HEADER_NAME, "").strip()
-    lock_session(unlock_token or None)
+    sid = resolve_target_session_id(payload.session_id)
+    (
+        response_text,
+        spoken_response,
+        action_required,
+    ) = await session_manager.cancel_storage_challenge(sid, payload.challenge_id)
+    return _build_chat_response(response_text, spoken_response, action_required, sid)
+
+
+@app.post("/api/storage/lock")
+def lock_storage_endpoint(raw_request: Request):
+    """
+    Immediately re-locks device storage by revoking the provided X-Pixie-Storage-Unlock token
+    (or invalidating all issued storage unlock tokens when omitted).
+    """
+    unlock_token = raw_request.headers.get(STORAGE_UNLOCK_HEADER_NAME, "").strip()
+    lock_storage(unlock_token or None)
     return {"locked": True, "status": "locked"}
 
 
@@ -326,78 +403,105 @@ def _rate_limit_json_response(exc: RateLimitException) -> JSONResponse:
 
 
 @app.post("/chat", response_model=ChatResponse)
-async def chat_endpoint(request: ChatRequest):
+async def chat_endpoint(request: ChatRequest, raw_request: Request):
     """
     Receives user input from the frontend and processes it routed via SessionManager.
     """
     sid = resolve_target_session_id(request.session_id)
+    storage_token = (
+        raw_request.headers.get(STORAGE_UNLOCK_HEADER_NAME, "").strip() or None
+    )
     try:
-        (
-            response_text,
-            spoken_response,
-            action_required,
-        ) = await session_manager.process_intent(sid, request.message)
-        return ChatResponse(
-            response=response_text,
-            spoken_response=spoken_response,
-            action_required=ActionRequest(**action_required)
-            if action_required
-            else None,
+        if storage_token is not None:
+            (
+                response_text,
+                spoken_response,
+                action_required,
+            ) = await session_manager.process_intent(
+                sid, request.message, storage_unlock_token=storage_token
+            )
+        else:
+            (
+                response_text,
+                spoken_response,
+                action_required,
+            ) = await session_manager.process_intent(sid, request.message)
+        return _build_chat_response(
+            response_text, spoken_response, action_required, sid
         )
     except RateLimitException as e:
         return _rate_limit_json_response(e)
 
 
 @app.post("/voice", response_model=ChatResponse)
-async def voice_endpoint(request: ChatRequest):
+async def voice_endpoint(request: ChatRequest, raw_request: Request):
     """
     Receives voice transcript and processes it routed via SessionManager.
     """
     sid = resolve_target_session_id(request.session_id)
+    storage_token = (
+        raw_request.headers.get(STORAGE_UNLOCK_HEADER_NAME, "").strip() or None
+    )
     try:
-        (
-            response_text,
-            spoken_response,
-            action_required,
-        ) = await session_manager.process_intent(sid, request.message)
-        return ChatResponse(
-            response=response_text,
-            spoken_response=spoken_response,
-            action_required=ActionRequest(**action_required)
-            if action_required
-            else None,
+        if storage_token is not None:
+            (
+                response_text,
+                spoken_response,
+                action_required,
+            ) = await session_manager.process_intent(
+                sid, request.message, storage_unlock_token=storage_token
+            )
+        else:
+            (
+                response_text,
+                spoken_response,
+                action_required,
+            ) = await session_manager.process_intent(sid, request.message)
+        return _build_chat_response(
+            response_text, spoken_response, action_required, sid
         )
     except RateLimitException as e:
         return _rate_limit_json_response(e)
 
 
 @app.post("/confirm", response_model=ChatResponse)
-async def confirm_endpoint(request: ConfirmRequest):
+async def confirm_endpoint(request: ConfirmRequest, raw_request: Request):
     """
     Handles user confirmation for pending tool executions routed via SessionManager.
     """
     sid = resolve_target_session_id(request.session_id)
+    storage_token = (
+        raw_request.headers.get(STORAGE_UNLOCK_HEADER_NAME, "").strip() or None
+    )
     try:
-        (
-            response_text,
-            spoken_response,
-            action_required,
-        ) = await session_manager.handle_confirmation(
-            sid, request.confirmation_id, request.approved
-        )
-        return ChatResponse(
-            response=response_text,
-            spoken_response=spoken_response,
-            action_required=ActionRequest(**action_required)
-            if action_required
-            else None,
+        if storage_token is not None:
+            (
+                response_text,
+                spoken_response,
+                action_required,
+            ) = await session_manager.handle_confirmation(
+                sid,
+                request.confirmation_id,
+                request.approved,
+                storage_unlock_token=storage_token,
+            )
+        else:
+            (
+                response_text,
+                spoken_response,
+                action_required,
+            ) = await session_manager.handle_confirmation(
+                sid, request.confirmation_id, request.approved
+            )
+        return _build_chat_response(
+            response_text, spoken_response, action_required, sid
         )
     except RateLimitException as e:
         return _rate_limit_json_response(e)
 
 
 @app.get("/status")
-def status_endpoint():
+def status_endpoint(raw_request: Request):
     """
     Exposes PIXIE's global Token Telemetry status safely via SessionManager.
     """
@@ -414,10 +518,17 @@ def status_endpoint():
     tok_day = gov_status["tokens_day"]
 
     halted = is_killed()
+    storage_enabled = is_passcode_configured()
+    storage_token = (
+        raw_request.headers.get(STORAGE_UNLOCK_HEADER_NAME, "").strip() or None
+    )
+    storage_unlocked = storage_enabled and verify_unlock_token(storage_token)
     return {
         "status": "online",
         "system_status": "HALTED" if halted else "ACTIVE",
         "killed": halted,
+        "storage_passcode_enabled": storage_enabled,
+        "storage_unlocked": storage_unlocked,
         "model": session_manager.model,
         "requests_minute": req_min,
         "tokens_minute": tok_min,
