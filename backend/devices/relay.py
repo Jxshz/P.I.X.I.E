@@ -3,6 +3,7 @@ import concurrent.futures
 import os
 import re
 import secrets
+import socket
 import threading
 import time
 from dataclasses import dataclass, field
@@ -20,6 +21,14 @@ _BUILTIN_DEVICE_ALIASES: dict[str, str] = {
     "macbook-pro": "mac",
     "macos": "mac",
     "laptop": "mac",
+    "my-mac": "mac",
+    "my-macbook": "mac",
+    "my-macbook-air": "mac",
+    "my-macbook-pro": "mac",
+    "my-laptop": "mac",
+    "my-computer": "mac",
+    "computer": "mac",
+    "apple-mac": "mac",
     "s24": "s24",
     "galaxy-s24": "s24",
     "galaxys24": "s24",
@@ -95,6 +104,57 @@ def normalize_device_id(
     if cleaned in env_aliases:
         return env_aliases[cleaned]
     return _BUILTIN_DEVICE_ALIASES.get(cleaned, cleaned)
+
+
+def _is_container_hostname(cleaned_id: str) -> bool:
+    """Returns True if cleaned_id looks like a Render container hostname or the local host."""
+    if cleaned_id.startswith("srv-"):
+        return True
+    alias_target = _BUILTIN_DEVICE_ALIASES.get(cleaned_id)
+    if alias_target and alias_target != "mac":
+        return False
+    host_norm = re.sub(
+        r"[\s_]+", "-", socket.gethostname().removesuffix(".local").strip().lower()
+    )
+    render_id = os.getenv("RENDER_INSTANCE_ID", "").strip().lower()
+    return cleaned_id in {h for h in (host_norm, render_id) if h}
+
+
+def normalize_storage_device_id(device_id: Any = None) -> str:
+    """
+    Normalizes device identifiers for storage/file tool routing.
+    Maps Mac aliases, empty/None values, and Render/container hostnames to 'mac',
+    while preserving explicit non-Mac device IDs such as 's24' or 's23u'.
+    """
+    if device_id is None:
+        return "mac"
+    raw = str(device_id).strip()
+    if not raw:
+        return "mac"
+    cleaned = re.sub(r"[\s_]+", "-", raw.lower())
+    if not cleaned or _is_container_hostname(cleaned):
+        return "mac"
+    try:
+        return device_relay.normalize(cleaned)
+    except (TypeError, ValueError):
+        return "mac"
+
+
+def should_default_to_mac_relay() -> bool:
+    """
+    Returns True when an omitted target_device on a storage tool should route to 'mac':
+    either a 'mac' device worker is connected on the relay, or we are running on Render
+    without an explicit local PIXIE_ALLOWED_FS_ROOT override.
+    """
+    if device_relay.get_connection("mac") is not None:
+        return True
+    is_render = bool(
+        os.getenv("RENDER")
+        or os.getenv("RENDER_SERVICE_ID")
+        or os.getenv("RENDER_INSTANCE_ID")
+        or socket.gethostname().lower().startswith("srv-")
+    )
+    return is_render and not os.getenv("PIXIE_ALLOWED_FS_ROOT", "").strip()
 
 
 @dataclass

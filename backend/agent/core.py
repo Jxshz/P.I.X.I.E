@@ -3,7 +3,6 @@ import json
 import os
 import re
 import secrets
-import socket
 import threading
 import time
 from dataclasses import dataclass
@@ -22,6 +21,7 @@ from backend.agent.personality import (
 )
 from backend.agent.token_governor import TokenGovernor
 from backend.audit.observer import AuditEventType
+from backend.devices.relay import normalize_storage_device_id
 from backend.llm import LLMProvider, ProviderRateLimitError, get_groq_timeout
 from backend.llm.provider import extract_retry_after_seconds
 from backend.memory import (
@@ -168,7 +168,7 @@ class PendingStorageChallenge:
 def _summarize_storage_target(
     tool_name: str, arguments_json: str
 ) -> tuple[str, str, str]:
-    device = socket.gethostname().removesuffix(".local") or "Device Storage"
+    device = "mac"
     path_summary = tool_name
     try:
         args = json.loads(arguments_json) if arguments_json else {}
@@ -176,8 +176,13 @@ def _summarize_storage_target(
         args = {}
 
     if isinstance(args, dict):
-        if args.get("target_device"):
-            device = str(args["target_device"]).strip() or device
+        if "target_device" in args or "device_id" in args:
+            raw_device = (
+                args.get("target_device")
+                if "target_device" in args
+                else args.get("device_id")
+            )
+            device = normalize_storage_device_id(raw_device)
         if "source" in args and "destination" in args:
             path_summary = f"{args.get('source', '')} -> {args.get('destination', '')}"
         elif "path" in args:

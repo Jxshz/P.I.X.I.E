@@ -2,6 +2,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -14,9 +15,40 @@ DEFAULT_TURSO_SYNC_INTERVAL = 30
 DEFAULT_DEBOUNCE_SYNC_SECONDS = 10.0
 
 _SYNC_LOCK = threading.Lock()
+_DB_LOCK = threading.RLock()
 _INITIAL_SYNCED_KEYS: set[tuple[str, str, int]] = set()
 _LAST_SYNC_AT: dict[str, float] = {}
 _SYNC_IN_FLIGHT: set[str] = set()
+
+_DB_LOCK_MAX_RETRIES = 5
+_DB_LOCK_BASE_DELAY = 0.25
+
+
+def _is_database_locked_error(exc: Exception) -> bool:
+    return "database is locked" in str(exc).lower()
+
+
+def _run_with_db_lock(
+    operation: Callable[[], Any],
+    *,
+    use_db_lock: bool = True,
+) -> Any:
+    """
+    Executes a SQLite/libSQL operation with 5-attempt linear/exponential backoff
+    (0.25s * (attempt + 1)) on 'database is locked' errors, optionally guarded
+    by the module-level _DB_LOCK RLock (released cleanly before sleeping).
+    """
+    for attempt in range(_DB_LOCK_MAX_RETRIES):
+        try:
+            if use_db_lock:
+                with _DB_LOCK:
+                    return operation()
+            return operation()
+        except (ValueError, sqlite3.OperationalError) as exc:
+            if _is_database_locked_error(exc) and attempt < _DB_LOCK_MAX_RETRIES - 1:
+                time.sleep(_DB_LOCK_BASE_DELAY * (attempt + 1))
+                continue
+            raise
 
 
 def reset_sync_state() -> None:
@@ -100,9 +132,24 @@ class _LibSQLConnectionWrapper:
     def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()):
         norm_sql = sql.strip().upper()
         if norm_sql.startswith("PRAGMA JOURNAL_MODE"):
-            return _LibSQLCursorWrapper(self._conn.execute("SELECT 'wal'"))
-        cursor = self._conn.execute(sql, params) if params else self._conn.execute(sql)
+            cursor = _run_with_db_lock(
+                lambda: self._conn.execute("SELECT 'wal'"), use_db_lock=True
+            )
+            return _LibSQLCursorWrapper(cursor)
+
+        def _exec_query():
+            return (
+                self._conn.execute(sql, params) if params else self._conn.execute(sql)
+            )
+
+        is_pragma = norm_sql.startswith("PRAGMA ")
+        cursor = _run_with_db_lock(_exec_query, use_db_lock=is_pragma)
         return _LibSQLCursorWrapper(cursor)
+
+    def sync(self) -> None:
+        """Synchronizes the embedded replica with Turso under _DB_LOCK with retry."""
+        if not self._closed and hasattr(self._conn, "sync"):
+            _run_with_db_lock(self._conn.sync, use_db_lock=True)
 
     def _schedule_debounced_sync(self) -> None:
         if self._closed or not hasattr(self._conn, "sync"):
@@ -121,7 +168,7 @@ class _LibSQLConnectionWrapper:
         def _background_sync() -> None:
             try:
                 if not self._closed and hasattr(self._conn, "sync"):
-                    self._conn.sync()
+                    _run_with_db_lock(self._conn.sync, use_db_lock=True)
             except Exception:
                 pass
             finally:
@@ -135,16 +182,17 @@ class _LibSQLConnectionWrapper:
         ).start()
 
     def commit(self) -> None:
-        self._conn.commit()
+        _run_with_db_lock(self._conn.commit, use_db_lock=False)
         self._schedule_debounced_sync()
 
     def rollback(self) -> None:
         if hasattr(self._conn, "rollback"):
-            self._conn.rollback()
+            _run_with_db_lock(self._conn.rollback, use_db_lock=False)
 
     def close(self) -> None:
         self._closed = True
-        self._conn.close()
+        with _DB_LOCK:
+            self._conn.close()
 
 
 def is_turso_enabled() -> bool:
@@ -171,19 +219,33 @@ def connect_sqlite(
 
     if not is_memory and turso_url and turso_token and libsql is not None:
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        try:
-            raw_conn = libsql.connect(
-                db_path,
-                sync_url=turso_url,
-                auth_token=turso_token,
-                sync_interval=DEFAULT_TURSO_SYNC_INTERVAL,
-            )
-        except TypeError:
-            raw_conn = libsql.connect(
-                db_path,
-                sync_url=turso_url,
-                auth_token=turso_token,
-            )
+
+        def _open_libsql() -> Any:
+            try:
+                conn = libsql.connect(
+                    db_path,
+                    sync_url=turso_url,
+                    auth_token=turso_token,
+                    sync_interval=DEFAULT_TURSO_SYNC_INTERVAL,
+                )
+            except TypeError:
+                conn = libsql.connect(
+                    db_path,
+                    sync_url=turso_url,
+                    auth_token=turso_token,
+                )
+            try:
+                conn.execute("PRAGMA busy_timeout = 30000")
+                conn.execute("PRAGMA foreign_keys = ON")
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+            return conn
+
+        raw_conn = _run_with_db_lock(_open_libsql, use_db_lock=True)
 
         resolved_path = str(Path(db_path).resolve())
         initial_key = (resolved_path, turso_url, id(libsql))
@@ -196,7 +258,7 @@ def connect_sqlite(
 
         if needs_initial_sync and hasattr(raw_conn, "sync"):
             try:
-                raw_conn.sync()
+                _run_with_db_lock(raw_conn.sync, use_db_lock=True)
             except Exception:
                 pass
             with _SYNC_LOCK:
@@ -207,10 +269,22 @@ def connect_sqlite(
     if not is_memory:
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
 
-    conn = sqlite3.connect(
-        db_path, timeout=timeout, check_same_thread=check_same_thread
-    )
-    conn.row_factory = sqlite3.Row
-    if not is_memory:
-        conn.execute("PRAGMA journal_mode=WAL")
-    return conn
+    def _open_local_sqlite() -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            db_path, timeout=timeout, check_same_thread=check_same_thread
+        )
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute("PRAGMA foreign_keys = ON")
+            if not is_memory:
+                conn.execute("PRAGMA journal_mode=WAL")
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+        return conn
+
+    return _run_with_db_lock(_open_local_sqlite, use_db_lock=True)

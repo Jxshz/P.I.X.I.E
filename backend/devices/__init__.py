@@ -7,6 +7,8 @@ from backend.devices.relay import (
     DeviceTimeoutError,
     device_relay,
     normalize_device_id,
+    normalize_storage_device_id,
+    should_default_to_mac_relay,
 )
 
 __all__ = [
@@ -18,4 +20,6 @@ __all__ = [
     "DeviceTimeoutError",
     "device_relay",
     "normalize_device_id",
+    "normalize_storage_device_id",
+    "should_default_to_mac_relay",
 ]

@@ -307,7 +307,7 @@ def _build_chat_response(
     )
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health_check():
     return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
 

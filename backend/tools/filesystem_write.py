@@ -9,6 +9,7 @@ from backend.tools.filesystem_read import (
     execute_remote_storage_action,
     is_sensitive_path,
     resolve_and_validate_path,
+    resolve_tool_target_device,
     validate_remote_path,
 )
 from backend.tools.permissions import PermissionLevel
@@ -55,6 +56,7 @@ class WriteFileTool(BaseTool):
     def execute(
         self, context: ExecutionContext, target_device: str | None = None, **kwargs
     ) -> Any:
+        target_device = resolve_tool_target_device(target_device, kwargs)
         path_str = kwargs.get("path", "")
         content = kwargs.get("content", "")
 
@@ -134,6 +136,7 @@ class CreateDirectoryTool(BaseTool):
     def execute(
         self, context: ExecutionContext, target_device: str | None = None, **kwargs
     ) -> Any:
+        target_device = resolve_tool_target_device(target_device, kwargs)
         path_str = kwargs.get("path", "")
         if target_device:
             clean_path = validate_remote_path(path_str)
@@ -205,6 +208,7 @@ class MoveFileTool(BaseTool):
     def execute(
         self, context: ExecutionContext, target_device: str | None = None, **kwargs
     ) -> Any:
+        target_device = resolve_tool_target_device(target_device, kwargs)
         source_str = kwargs.get("source", "")
         dest_str = kwargs.get("destination", "")
 
@@ -292,6 +296,7 @@ class DeleteFileTool(BaseTool):
     def execute(
         self, context: ExecutionContext, target_device: str | None = None, **kwargs
     ) -> Any:
+        target_device = resolve_tool_target_device(target_device, kwargs)
         path_str = kwargs.get("path", "")
         if target_device:
             clean_path = validate_remote_path(path_str)

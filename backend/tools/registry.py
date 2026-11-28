@@ -4,6 +4,10 @@ import os
 from typing import Any
 
 from backend.audit.observer import AuditEventType, AuditObserver
+from backend.devices.relay import (
+    normalize_storage_device_id,
+    should_default_to_mac_relay,
+)
 from backend.security.kill_switch import (
     is_killed,
     reset_kill_switch,
@@ -80,6 +84,25 @@ class ToolRegistry:
                 f"Registration failed: Tool '{tool.name}' is already registered."
             )
         self._tools[tool.name] = tool
+
+    @staticmethod
+    def _normalize_storage_device_args(tool: BaseTool, kwargs: dict[str, Any]) -> None:
+        """
+        Normalizes target_device / device_id on storage tools before execution,
+        mapping Mac aliases, empty/None values, and Render container hostnames
+        to 'mac' instead of falling back to srv-... container storage.
+        """
+        has_target = "target_device" in kwargs
+        has_device_id = "device_id" in kwargs
+        if has_target or has_device_id:
+            raw_dev_id = kwargs.pop("device_id", None) if has_device_id else None
+            raw = kwargs.get("target_device") if has_target else raw_dev_id
+            kwargs["target_device"] = normalize_storage_device_id(raw)
+        elif (
+            getattr(tool, "requires_storage_passcode", False)
+            and should_default_to_mac_relay()
+        ):
+            kwargs["target_device"] = "mac"
 
     def get_tool(self, name: str) -> BaseTool:
         """Retrieve a tool by name."""
@@ -285,6 +308,10 @@ class ToolRegistry:
                     "message": "Invalid JSON arguments provided.",
                 }
             )
+
+        # 2b. Normalize target_device / device_id for file/storage tools
+        if isinstance(kwargs, dict):
+            self._normalize_storage_device_args(tool, kwargs)
 
         # 3. Execution Wrapper
         context = ExecutionContext(

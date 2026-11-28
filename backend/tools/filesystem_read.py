@@ -9,6 +9,8 @@ from backend.devices.relay import (
     DEFAULT_RELAY_TIMEOUT_SECONDS,
     DeviceRelayError,
     device_relay,
+    normalize_storage_device_id,
+    should_default_to_mac_relay,
 )
 from backend.tools.base import BaseTool
 from backend.tools.execution import ActionExecutionError, ExecutionContext
@@ -148,6 +150,25 @@ def validate_remote_path(path_str: str) -> str:
     return cleaned
 
 
+def resolve_tool_target_device(
+    target_device: str | None, kwargs: dict[str, Any]
+) -> str | None:
+    """
+    Resolves target_device / device_id before executing a storage tool.
+    Normalizes Mac aliases, empty strings, explicit None/device_id, and Render
+    hostnames to 'mac'; defaults to 'mac' when connected or running on Render.
+    """
+    has_device_id = "device_id" in kwargs
+    device_id_val = kwargs.pop("device_id", None)
+    if target_device is not None:
+        return normalize_storage_device_id(target_device)
+    if has_device_id:
+        return normalize_storage_device_id(device_id_val)
+    if should_default_to_mac_relay():
+        return "mac"
+    return None
+
+
 def execute_remote_storage_action(
     context: ExecutionContext,
     target_device: str,
@@ -211,6 +232,7 @@ class ListDirectoryTool(BaseTool):
     def execute(
         self, context: ExecutionContext, target_device: str | None = None, **kwargs
     ) -> Any:
+        target_device = resolve_tool_target_device(target_device, kwargs)
         path_str = kwargs.get("path", "")
         include_hidden = kwargs.get("include_hidden", False)
 
@@ -315,6 +337,7 @@ class GetFileMetadataTool(BaseTool):
     def execute(
         self, context: ExecutionContext, target_device: str | None = None, **kwargs
     ) -> Any:
+        target_device = resolve_tool_target_device(target_device, kwargs)
         path_str = kwargs.get("path", "")
         if target_device:
             clean_path = validate_remote_path(path_str)
@@ -389,6 +412,7 @@ class ReadFileTool(BaseTool):
     def execute(
         self, context: ExecutionContext, target_device: str | None = None, **kwargs
     ) -> Any:
+        target_device = resolve_tool_target_device(target_device, kwargs)
         path_str = kwargs.get("path", "")
         if target_device:
             clean_path = validate_remote_path(path_str)
@@ -495,6 +519,7 @@ class SearchFilesTool(BaseTool):
     def execute(
         self, context: ExecutionContext, target_device: str | None = None, **kwargs
     ) -> Any:
+        target_device = resolve_tool_target_device(target_device, kwargs)
         path_str = kwargs.get("path", "")
         query = kwargs.get("query", "")
         include_hidden = kwargs.get("include_hidden", False)

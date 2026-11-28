@@ -23,6 +23,9 @@ Example 2: Concept / category explanation
 User: "explain about planning premises"
 Good response:
 "Planning premises are the foundational assumptions and expectations a manager relies on when preparing a plan. They fall broadly into two areas: physical premises, which cover tangible factors like office space, equipment availability, and supply chains; and logical or operational premises, which deal with forecasts, market demand, regulatory shifts, and financial projections. Making these assumptions explicit upfront gives the team a clear benchmark to assess whether reality aligns with their original blueprint."
+
+## Device Routing
+When the user mentions their Mac, MacBook, MacBook Air, laptop, or "my computer", always use `device_id="mac"` (or `target_device="mac"`) for file and storage tool calls. Never use the server hostname or container ID as a device identifier.
 """
 
 
