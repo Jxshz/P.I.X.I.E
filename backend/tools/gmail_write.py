@@ -4,7 +4,7 @@ from backend.integrations.gmail.builder import EmailBuilder, EmailBuilderError
 from backend.integrations.gmail.client import GmailClient
 from backend.tools.base import BaseTool
 from backend.tools.execution import ActionExecutionError, ExecutionContext
-from backend.tools.gmail_read import _handle_gmail_error
+from backend.tools.gmail_read import raise_gmail_execution_error
 from backend.tools.permissions import PermissionLevel
 
 
@@ -74,7 +74,7 @@ class CreateEmailDraftTool(BaseTool):
         except EmailBuilderError as e:
             raise ActionExecutionError("validation_error", str(e))
         except Exception as e:
-            raise ActionExecutionError("gmail_api_error", _handle_gmail_error(e))
+            raise_gmail_execution_error(e)
 
 
 class CreateReplyDraftTool(BaseTool):
@@ -155,7 +155,7 @@ class CreateReplyDraftTool(BaseTool):
         except EmailBuilderError as e:
             raise ActionExecutionError("validation_error", str(e))
         except Exception as e:
-            raise ActionExecutionError("gmail_api_error", _handle_gmail_error(e))
+            raise_gmail_execution_error(e)
 
 
 class CreateForwardDraftTool(BaseTool):
@@ -245,4 +245,4 @@ class CreateForwardDraftTool(BaseTool):
         except EmailBuilderError as e:
             raise ActionExecutionError("validation_error", str(e))
         except Exception as e:
-            raise ActionExecutionError("gmail_api_error", _handle_gmail_error(e))
+            raise_gmail_execution_error(e)

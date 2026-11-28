@@ -92,6 +92,54 @@ def _sanitize_provider_error(exc: Exception) -> str:
     return f"Error connecting to Groq API: {detail}"
 
 
+_GMAIL_REAUTH_USER_MESSAGE = (
+    "Gmail access expired or was revoked. Please run scripts/refresh_gmail_token.py "
+    "to re-authenticate and update GMAIL_TOKEN_JSON."
+)
+
+
+def sanitize_assistant_response(raw_text: str | None) -> str:
+    """
+    Ensures final assistant display text never leaks raw tool JSON payloads
+    such as {"status": "error", ...} or intermediate tool_result/tool_output dicts.
+    """
+    text = (raw_text or "").strip()
+    if not text:
+        return ""
+
+    if text.startswith("[PENDING_") and text.endswith("]"):
+        return ""
+
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            parsed = json.loads(text)
+        except (ValueError, TypeError):
+            parsed = None
+
+        if isinstance(parsed, dict) and (
+            "status" in parsed
+            or "tool_result" in parsed
+            or "tool_output" in parsed
+            or "error" in parsed
+        ):
+            error_code = str(parsed.get("error") or "").strip().lower()
+            message = str(parsed.get("message") or "").strip()
+            combined = f"{error_code} {message}".lower()
+            if (
+                error_code == "gmail_reauth_required"
+                or "invalid_grant" in combined
+                or "token has been expired or revoked" in combined
+            ):
+                return _GMAIL_REAUTH_USER_MESSAGE
+            if message and not (message.startswith("{") and message.endswith("}")):
+                return message
+            if parsed.get("status") == "error" or "error" in parsed:
+                return "I ran into an issue completing that action. Please try again."
+            return "Action completed."
+
+    return raw_text or ""
+
+
 @dataclass
 class PendingConfirmation:
     confirmation_id: str
@@ -1075,7 +1123,7 @@ class AgentCore:
 
                 # If there are no tool calls, the model has given its final response
                 if not message.tool_calls:
-                    content = message.content or ""
+                    content = sanitize_assistant_response(message.content or "")
                     display_response = format_display_response(content)
                     spoken_response = generate_spoken_response(content)
                     return display_response, spoken_response, None

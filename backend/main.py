@@ -18,7 +18,7 @@ try:
 except ImportError:
     edge_tts = None
 
-from backend.agent.core import RateLimitException
+from backend.agent.core import RateLimitException, sanitize_assistant_response
 from backend.agent.personality import generate_spoken_response
 from backend.agent.session_manager import SessionManager
 from backend.automation.scheduler import TriggerScheduler
@@ -275,13 +275,19 @@ def _build_chat_response(
     action_required: dict[str, Any] | None,
     session_id: str,
 ) -> ChatResponse:
+    safe_response = sanitize_assistant_response(response_text)
+    safe_spoken = (
+        sanitize_assistant_response(spoken_response)
+        if spoken_response is not None
+        else None
+    )
     if (
         isinstance(action_required, dict)
         and action_required.get("action_required") == "PASSCODE_REQUIRED"
     ):
         return ChatResponse(
-            response=response_text,
-            spoken_response=spoken_response,
+            response=safe_response,
+            spoken_response=safe_spoken,
             action_required="PASSCODE_REQUIRED",
             challenge_id=action_required["challenge_id"],
             target_summary=action_required["target_summary"],
@@ -295,8 +301,8 @@ def _build_chat_response(
             ),
         )
     return ChatResponse(
-        response=response_text,
-        spoken_response=spoken_response,
+        response=safe_response,
+        spoken_response=safe_spoken,
         action_required=ActionRequest(**action_required) if action_required else None,
     )
 
@@ -788,13 +794,34 @@ class MessageResponse(BaseModel):
 @app.get("/sessions/{session_id}/messages", response_model=list[MessageResponse])
 def get_session_messages_endpoint(session_id: str):
     """
-    Retrieves stored messages for an existing session.
+    Retrieves stored user/assistant chat messages for an existing session,
+    excluding raw intermediate tool rows and empty tool-call stubs.
     """
     meta = session_manager.session_store.get_session(session_id)
     if not meta:
         raise HTTPException(status_code=404, detail="Session not found")
-    messages = session_manager.session_store.get_messages(session_id)
-    return [MessageResponse(**m) for m in messages]
+    raw_messages = session_manager.session_store.get_messages(session_id)
+    clean_messages: list[MessageResponse] = []
+    for msg in raw_messages:
+        role = msg.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        content = msg.get("content") or ""
+        if role == "assistant":
+            content = sanitize_assistant_response(content)
+        if not content.strip():
+            continue
+        clean_messages.append(
+            MessageResponse(
+                id=msg.get("id"),
+                session_id=msg["session_id"],
+                role=role,
+                content=content,
+                tool_calls_json=msg.get("tool_calls_json"),
+                timestamp=msg["timestamp"],
+            )
+        )
+    return clean_messages
 
 
 def _extract_websocket_token(websocket: WebSocket) -> str:

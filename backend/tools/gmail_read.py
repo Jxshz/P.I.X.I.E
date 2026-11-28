@@ -1,7 +1,9 @@
-from typing import Any
+from typing import Any, NoReturn
 
+from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 
+from backend.integrations.gmail.auth import GmailReauthRequiredError
 from backend.integrations.gmail.client import GmailClient
 from backend.integrations.gmail.parser import EmailParser
 from backend.tools.base import BaseTool
@@ -9,8 +11,23 @@ from backend.tools.execution import ActionExecutionError, ExecutionContext
 from backend.tools.permissions import PermissionLevel
 
 
+def is_gmail_reauth_error(exc: Exception) -> bool:
+    """Returns True when an exception indicates expired/revoked Gmail OAuth credentials."""
+    msg = str(exc or "").lower()
+    return (
+        isinstance(exc, (GmailReauthRequiredError, RefreshError))
+        or "invalid_grant" in msg
+        or "token has been expired or revoked" in msg
+    )
+
+
 def _handle_gmail_error(e: Exception) -> str:
     """Normalizes provider failures."""
+    if is_gmail_reauth_error(e):
+        return (
+            "Gmail OAuth token expired or revoked. Please run scripts/refresh_gmail_token.py "
+            "and update GMAIL_TOKEN_JSON."
+        )
     if isinstance(e, HttpError):
         if e.resp.status in (401, 403):
             return f"Authentication or permission error: {e.reason}"
@@ -21,6 +38,15 @@ def _handle_gmail_error(e: Exception) -> str:
         else:
             return f"Gmail API error: {e.reason}"
     return str(e)
+
+
+def raise_gmail_execution_error(e: Exception) -> NoReturn:
+    """Raises ActionExecutionError with gmail_reauth_required or gmail_api_error."""
+    if is_gmail_reauth_error(e):
+        raise ActionExecutionError(
+            "gmail_reauth_required", _handle_gmail_error(e)
+        ) from e
+    raise ActionExecutionError("gmail_api_error", _handle_gmail_error(e)) from e
 
 
 class ReadEmailsTool(BaseTool):
@@ -84,7 +110,7 @@ class ReadEmailsTool(BaseTool):
             return {"messages": parsed_messages, "next_page_token": next_page_token}
 
         except Exception as e:
-            raise ActionExecutionError("gmail_api_error", _handle_gmail_error(e))
+            raise_gmail_execution_error(e)
 
 
 class GetEmailTool(BaseTool):
@@ -128,7 +154,7 @@ class GetEmailTool(BaseTool):
             return parsed_message
 
         except Exception as e:
-            raise ActionExecutionError("gmail_api_error", _handle_gmail_error(e))
+            raise_gmail_execution_error(e)
 
 
 class GetEmailThreadTool(BaseTool):
@@ -179,7 +205,7 @@ class GetEmailThreadTool(BaseTool):
             }
 
         except Exception as e:
-            raise ActionExecutionError("gmail_api_error", _handle_gmail_error(e))
+            raise_gmail_execution_error(e)
 
 
 class SearchEmailsTool(BaseTool):
@@ -284,4 +310,4 @@ class SearchEmailsTool(BaseTool):
             return {"messages": parsed_messages, "next_page_token": next_page_token}
 
         except Exception as e:
-            raise ActionExecutionError("gmail_api_error", _handle_gmail_error(e))
+            raise_gmail_execution_error(e)

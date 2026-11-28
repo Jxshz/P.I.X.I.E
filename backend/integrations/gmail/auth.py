@@ -7,11 +7,16 @@ import json
 import os
 from pathlib import Path
 
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 
 from .scopes import GMAIL_SCOPES
+
+
+class GmailReauthRequiredError(Exception):
+    """Raised when Gmail OAuth credentials are expired or revoked (invalid_grant)."""
 
 
 class GmailAuthenticator:
@@ -104,7 +109,12 @@ class GmailAuthenticator:
 
         if not creds or not creds.valid:
             if creds and creds.expired and creds.refresh_token:
-                creds.refresh(Request())
+                try:
+                    creds.refresh(Request())
+                except RefreshError as exc:
+                    raise GmailReauthRequiredError(
+                        "Gmail OAuth token expired or revoked (invalid_grant). Run scripts/refresh_gmail_token.py to re-authenticate."
+                    ) from exc
             else:
                 client_config = self._get_client_config()
                 flow = InstalledAppFlow.from_client_config(client_config, GMAIL_SCOPES)

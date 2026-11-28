@@ -507,8 +507,66 @@ function scrollChatToBottom() {
     }
 }
 
+function parseRawToolPayload(text) {
+    if (typeof text !== 'string') return null;
+    const trimmed = text.trim();
+    if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+    try {
+        const parsed = JSON.parse(trimmed);
+        if (
+            parsed &&
+            typeof parsed === 'object' &&
+            !Array.isArray(parsed) &&
+            ('status' in parsed ||
+                'tool_result' in parsed ||
+                'tool_output' in parsed ||
+                'error' in parsed)
+        ) {
+            return parsed;
+        }
+    } catch (_) {
+        return null;
+    }
+    return null;
+}
+
+function sanitizeAssistantText(text) {
+    if (typeof text !== 'string') return '';
+    const trimmed = text.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('[PENDING_') && trimmed.endsWith(']')) {
+        return '';
+    }
+    const parsedTool = parseRawToolPayload(trimmed);
+    if (parsedTool) {
+        const errCode = String(parsedTool.error || '').toLowerCase();
+        const msg = String(parsedTool.message || '').trim();
+        const combined = `${errCode} ${msg}`.toLowerCase();
+        if (
+            errCode === 'gmail_reauth_required' ||
+            combined.includes('invalid_grant') ||
+            combined.includes('token has been expired or revoked')
+        ) {
+            return 'Gmail access expired or was revoked. Please run scripts/refresh_gmail_token.py and update GMAIL_TOKEN_JSON.';
+        }
+        if (msg && !msg.startsWith('{')) {
+            return msg;
+        }
+        if (parsedTool.status === 'error' || 'error' in parsedTool) {
+            return 'I ran into an issue completing that action. Please try again.';
+        }
+        return '';
+    }
+    return text;
+}
+
 function appendMessage(text, sender, options = {}) {
     if (!chatBox) return null;
+    const displayText = sender === 'user' ? text : sanitizeAssistantText(text);
+    if (sender !== 'user' && !String(displayText || '').trim()) {
+        return null;
+    }
+
     const msgDiv = document.createElement('div');
     msgDiv.classList.add('message');
     msgDiv.classList.add(sender === 'user' ? 'user-msg' : 'system-msg');
@@ -531,7 +589,7 @@ function appendMessage(text, sender, options = {}) {
 
     const contentDiv = document.createElement('div');
     contentDiv.classList.add('message-content');
-    contentDiv.textContent = text;
+    contentDiv.textContent = displayText;
 
     msgDiv.appendChild(contentDiv);
 
@@ -1187,15 +1245,42 @@ function getPendingUserNodes() {
     );
 }
 
+function isGreetingNode(el) {
+    if (!el) return false;
+    const hasAttr =
+        typeof el.getAttribute === 'function' && el.getAttribute('data-greeting') === 'true';
+    const hasIdChild =
+        typeof el.querySelector === 'function' && Boolean(el.querySelector('#initial-greeting'));
+    return hasAttr || hasIdChild;
+}
+
+function removeGreetingNodes() {
+    if (!chatBox) return;
+    const greetingChildren = Array.from(chatBox.children || []).filter(isGreetingNode);
+    for (const node of greetingChildren) {
+        if (typeof node.remove === 'function') {
+            node.remove();
+        }
+    }
+}
+
 function renderSingleGreeting(greetingText, { speak = true } = {}) {
     if (!chatBox) return;
-    const greetingChildren = Array.from(chatBox.children || []).filter(
+    const existingConversation = Array.from(chatBox.children || []).filter(
         el =>
-            (typeof el.getAttribute === 'function' &&
-                el.getAttribute('data-greeting') === 'true') ||
-            (typeof el.querySelector === 'function' &&
-                Boolean(el.querySelector('#initial-greeting')))
+            !isGreetingNode(el) &&
+            !(
+                typeof el.getAttribute === 'function' &&
+                el.getAttribute('data-local-pending') === 'true'
+            )
     );
+    if (existingConversation.length > 0) {
+        removeGreetingNodes();
+        pendingGreetingText = null;
+        return;
+    }
+
+    const greetingChildren = Array.from(chatBox.children || []).filter(isGreetingNode);
     for (let i = 1; i < greetingChildren.length; i += 1) {
         if (typeof greetingChildren[i].remove === 'function') {
             greetingChildren[i].remove();
@@ -1214,7 +1299,14 @@ function renderSingleGreeting(greetingText, { speak = true } = {}) {
         contentDiv.id = 'initial-greeting';
         contentDiv.textContent = greetingText;
         greetingRow.appendChild(contentDiv);
-        chatBox.appendChild(greetingRow);
+
+        if (typeof chatBox.prepend === 'function') {
+            chatBox.prepend(greetingRow);
+        } else if (typeof chatBox.insertBefore === 'function' && chatBox.firstChild) {
+            chatBox.insertBefore(greetingRow, chatBox.firstChild);
+        } else {
+            chatBox.appendChild(greetingRow);
+        }
     } else {
         if (typeof greetingRow.setAttribute === 'function') {
             greetingRow.setAttribute('data-greeting', 'true');
@@ -1226,6 +1318,14 @@ function renderSingleGreeting(greetingText, { speak = true } = {}) {
         if (contentDiv) {
             contentDiv.id = 'initial-greeting';
             contentDiv.textContent = greetingText;
+        }
+        const firstChild = chatBox.firstElementChild || (chatBox.children && chatBox.children[0]);
+        if (firstChild && firstChild !== greetingRow) {
+            if (typeof chatBox.prepend === 'function') {
+                chatBox.prepend(greetingRow);
+            } else if (typeof chatBox.insertBefore === 'function') {
+                chatBox.insertBefore(greetingRow, firstChild);
+            }
         }
     }
 
@@ -1241,15 +1341,21 @@ async function loadSessionHistory(sessionId) {
         const res = await apiFetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}/messages`);
         if (res.ok) {
             const messages = await res.json();
-            if (messages && messages.length > 0) {
+            const renderableMessages = (Array.isArray(messages) ? messages : []).filter(msg => {
+                if (!msg || (msg.role !== 'user' && msg.role !== 'assistant')) return false;
+                if (msg.role === 'user') return Boolean(String(msg.content || '').trim());
+                if (parseRawToolPayload(msg.content)) return false;
+                return Boolean(sanitizeAssistantText(msg.content).trim());
+            });
+
+            if (renderableMessages.length > 0) {
                 chatBox.innerHTML = '';
                 pendingGreetingText = null;
-                messages.forEach(msg => {
-                    if (msg.role !== 'system') {
-                        appendMessage(msg.content, msg.role === 'user' ? 'user' : 'system');
-                    }
+                renderableMessages.forEach(msg => {
+                    appendMessage(msg.content, msg.role === 'user' ? 'user' : 'system');
                 });
                 pendingNodes.forEach(node => chatBox.appendChild(node));
+                removeGreetingNodes();
                 scrollChatToBottom();
                 return;
             }
@@ -1258,9 +1364,9 @@ async function loadSessionHistory(sessionId) {
         console.warn(`Failed to fetch history for session ${sessionId}:`, err);
     }
     chatBox.innerHTML = '';
+    pendingNodes.forEach(node => chatBox.appendChild(node));
     const greetingText = getGreeting();
     renderSingleGreeting(greetingText, { speak: pendingNodes.length === 0 });
-    pendingNodes.forEach(node => chatBox.appendChild(node));
     scrollChatToBottom();
 }
 
@@ -1429,8 +1535,14 @@ if (document.readyState === 'loading') {
 }
 
 function handleAssistantResponsePayload(data, sessionId = currentSessionId) {
-    if (data.response) {
-        appendMessage(data.response, 'system');
+    if (!data || typeof data !== 'object') {
+        setStatus('IDLE');
+        return;
+    }
+
+    const safeResponse = data.response ? sanitizeAssistantText(data.response) : '';
+    if (safeResponse) {
+        appendMessage(safeResponse, 'system');
     }
 
     if (data.action_required === 'PASSCODE_REQUIRED') {
@@ -1439,8 +1551,9 @@ function handleAssistantResponsePayload(data, sessionId = currentSessionId) {
         appendConfirmationCard(data.action_required);
     }
 
-    const textToSpeak = data.spoken_response ? data.spoken_response : data.response;
-    if (textToSpeak) {
+    const rawSpoken = data.spoken_response ? data.spoken_response : safeResponse;
+    const textToSpeak = rawSpoken ? sanitizeAssistantText(rawSpoken) : '';
+    if (textToSpeak && VOICE_CONFIG.enabled !== false) {
         speakText(textToSpeak);
     } else {
         setStatus('IDLE');
@@ -2220,3 +2333,13 @@ function handleGlobalSpeechStopKeydown(event) {
 }
 
 document.addEventListener('keydown', handleGlobalSpeechStopKeydown);
+
+if (typeof window !== 'undefined' && window.visualViewport) {
+    window.visualViewport.addEventListener('resize', () => {
+        const vvHeight = window.visualViewport.height;
+        if (vvHeight && document.documentElement && document.documentElement.style) {
+            document.documentElement.style.setProperty('--app-height', `${vvHeight}px`);
+        }
+        scrollChatToBottom();
+    });
+}

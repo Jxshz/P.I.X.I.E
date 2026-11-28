@@ -25,6 +25,7 @@ body {
     font-family: 'Inter', -apple-system, sans-serif;
     height: 100vh;
     height: 100dvh;
+    height: var(--app-height, 100dvh);
     display: flex;
     justify-content: center;
     overflow: hidden;
@@ -37,6 +38,7 @@ body {
     max-width: 1100px;
     height: 100vh;
     height: 100dvh;
+    height: var(--app-height, 100dvh);
     min-height: 0;
     display: flex;
     flex-direction: column;
@@ -102,6 +104,11 @@ body {
     font-size: 1.2rem;
     cursor: pointer;
     line-height: 1;
+    min-width: 44px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     padding: 0.2rem 0.4rem;
     border-radius: 4px;
     transition: color 0.2s ease, background-color 0.2s ease;
@@ -334,7 +341,9 @@ body {
 }
 
 .message-content {
-    max-width: 85%;
+    max-width: 88%;
+    font-size: 15px;
+    line-height: 1.55;
     overflow-wrap: anywhere;
     word-break: break-word;
 }
@@ -347,7 +356,9 @@ body {
 
 .system-msg .message-content {
     color: var(--text);
-    font-size: 1rem;
+    font-size: 15px;
+    line-height: 1.55;
+    max-width: 88%;
     padding-left: 1rem;
     border-left: 2px solid var(--border);
     text-align: left;
@@ -360,9 +371,15 @@ body {
 }
 
 .user-msg .message-content {
-    color: var(--text-muted);
-    font-size: 0.95rem;
-    text-align: right;
+    background-color: #141414;
+    border: 1px solid #262626;
+    border-radius: 14px 14px 4px 14px;
+    padding: 0.65rem 0.9rem;
+    max-width: 82%;
+    color: var(--text);
+    font-size: 15px;
+    line-height: 1.55;
+    text-align: left;
 }
 
 /* Confirmation Card */
@@ -404,9 +421,9 @@ body {
 /* 7. Input */
 .input-container {
     flex-shrink: 0;
-    padding: 1.5rem 2rem;
+    padding: 12px 2rem calc(12px + env(safe-area-inset-bottom)) 2rem;
     display: flex;
-    gap: 1rem;
+    gap: 0.75rem;
     align-items: center;
     border-top: 1px solid var(--border);
     background: var(--bg);
@@ -414,6 +431,7 @@ body {
 
 .text-input {
     flex-grow: 1;
+    min-width: 0;
     background: transparent;
     border: none;
     color: var(--text);
@@ -433,6 +451,8 @@ body {
     border: none;
     color: var(--text-muted);
     cursor: pointer;
+    min-width: 44px;
+    min-height: 44px;
     padding: 0.5rem;
     display: flex;
     align-items: center;
@@ -521,23 +541,14 @@ body[data-state="SPEAKING"] .icon-stop {
 }
 
 /* 11. Responsive */
-@media (max-width: 600px) {
-    .app-header {
-        padding: 0.85rem 1rem;
-        flex-direction: column;
-        align-items: flex-start;
-        gap: 0.5rem;
-    }
-    .header-right {
-        align-self: flex-start;
-    }
+@media (max-width: 768px) {
     .chat-area,
     #chat-box,
     #chat-messages {
         padding: 1rem;
         display: flex;
         flex-direction: column;
-        gap: 1.25rem;
+        gap: 1.15rem;
     }
     .system-msg {
         justify-content: flex-start;
@@ -547,11 +558,31 @@ body[data-state="SPEAKING"] .icon-stop {
         justify-content: flex-end;
         align-self: flex-end;
     }
-    .message-content {
+    .system-msg .message-content {
         max-width: 88%;
     }
+    .user-msg .message-content {
+        max-width: 82%;
+    }
     .input-container {
-        padding: 0.85rem 1rem;
+        padding: 12px 1rem calc(12px + env(safe-area-inset-bottom)) 1rem;
+        padding-bottom: calc(12px + env(safe-area-inset-bottom));
+        gap: 0.5rem;
+    }
+}
+
+@media (max-width: 600px) {
+    .app-header {
+        padding: 0.6rem 0.9rem;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.45rem;
+    }
+    .header-right {
+        gap: 0.35rem;
+    }
+    .brand-title {
+        font-size: 0.92rem;
     }
 }
 
