@@ -1,5 +1,7 @@
 import os
 import sqlite3
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +11,20 @@ except ImportError:
     libsql = None
 
 DEFAULT_TURSO_SYNC_INTERVAL = 30
+DEFAULT_DEBOUNCE_SYNC_SECONDS = 10.0
+
+_SYNC_LOCK = threading.Lock()
+_INITIAL_SYNCED_KEYS: set[tuple[str, str, int]] = set()
+_LAST_SYNC_AT: dict[str, float] = {}
+_SYNC_IN_FLIGHT: set[str] = set()
+
+
+def reset_sync_state() -> None:
+    """Clears in-memory Turso sync tracking (intended for unit tests)."""
+    with _SYNC_LOCK:
+        _INITIAL_SYNCED_KEYS.clear()
+        _LAST_SYNC_AT.clear()
+        _SYNC_IN_FLIGHT.clear()
 
 
 class _DictRow:
@@ -69,8 +85,17 @@ class _LibSQLCursorWrapper:
 class _LibSQLConnectionWrapper:
     """Wraps a libSQL embedded-replica connection to match sqlite3.Connection semantics."""
 
-    def __init__(self, conn: Any):
+    def __init__(
+        self,
+        conn: Any,
+        *,
+        sync_key: str | None = None,
+        debounce_seconds: float = DEFAULT_DEBOUNCE_SYNC_SECONDS,
+    ):
         self._conn = conn
+        self._sync_key = sync_key or f"conn:{id(conn)}"
+        self._debounce_seconds = debounce_seconds
+        self._closed = False
 
     def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()):
         norm_sql = sql.strip().upper()
@@ -79,19 +104,46 @@ class _LibSQLConnectionWrapper:
         cursor = self._conn.execute(sql, params) if params else self._conn.execute(sql)
         return _LibSQLCursorWrapper(cursor)
 
-    def commit(self) -> None:
-        self._conn.commit()
-        if hasattr(self._conn, "sync"):
+    def _schedule_debounced_sync(self) -> None:
+        if self._closed or not hasattr(self._conn, "sync"):
+            return
+
+        now = time.monotonic()
+        with _SYNC_LOCK:
+            if self._sync_key in _SYNC_IN_FLIGHT:
+                return
+            last_sync = _LAST_SYNC_AT.get(self._sync_key)
+            if last_sync is not None and (now - last_sync) < self._debounce_seconds:
+                return
+            _LAST_SYNC_AT[self._sync_key] = now
+            _SYNC_IN_FLIGHT.add(self._sync_key)
+
+        def _background_sync() -> None:
             try:
-                self._conn.sync()
+                if not self._closed and hasattr(self._conn, "sync"):
+                    self._conn.sync()
             except Exception:
                 pass
+            finally:
+                with _SYNC_LOCK:
+                    _SYNC_IN_FLIGHT.discard(self._sync_key)
+
+        threading.Thread(
+            target=_background_sync,
+            name="pixie-turso-sync",
+            daemon=True,
+        ).start()
+
+    def commit(self) -> None:
+        self._conn.commit()
+        self._schedule_debounced_sync()
 
     def rollback(self) -> None:
         if hasattr(self._conn, "rollback"):
             self._conn.rollback()
 
     def close(self) -> None:
+        self._closed = True
         self._conn.close()
 
 
@@ -132,9 +184,25 @@ def connect_sqlite(
                 sync_url=turso_url,
                 auth_token=turso_token,
             )
-        if hasattr(raw_conn, "sync"):
-            raw_conn.sync()
-        return _LibSQLConnectionWrapper(raw_conn)
+
+        resolved_path = str(Path(db_path).resolve())
+        initial_key = (resolved_path, turso_url, id(libsql))
+        sync_key = f"{resolved_path}|{turso_url}|{id(libsql)}"
+
+        with _SYNC_LOCK:
+            needs_initial_sync = initial_key not in _INITIAL_SYNCED_KEYS
+            if needs_initial_sync:
+                _INITIAL_SYNCED_KEYS.add(initial_key)
+
+        if needs_initial_sync and hasattr(raw_conn, "sync"):
+            try:
+                raw_conn.sync()
+            except Exception:
+                pass
+            with _SYNC_LOCK:
+                _LAST_SYNC_AT[sync_key] = time.monotonic()
+
+        return _LibSQLConnectionWrapper(raw_conn, sync_key=sync_key)
 
     if not is_memory:
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)

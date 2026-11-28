@@ -302,8 +302,8 @@ def _build_chat_response(
 
 
 @app.get("/health")
-def health_check():
-    return {"status": "ok"}
+async def health_check():
+    return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/storage/unlock")

@@ -294,12 +294,15 @@ async function apiFetch(url, options = {}, allowPrompt = true) {
 }
 
 const VOICE_CONFIG = {
+    enabled: true,
     lang: 'en-US',
     pitch: 1.0,
     rate: 1.15,
     neuralVoice: 'en-US-EmmaNeural',
     neuralRate: '+12%',
     audioPlaybackRate: 1.05,
+    ttsTimeoutMs: 4000,
+    voiceWaitTimeoutMs: 300,
     preferredVoices: [
         'Emma',
         'Aria',
@@ -311,6 +314,12 @@ const VOICE_CONFIG = {
 };
 
 let selectedVoice = null;
+let audioUnlocked = false;
+let unlockedAudioContext = null;
+let pendingGreetingText = null;
+let greetingSpoken = false;
+let userSentMessageInSession = false;
+const AUDIO_UNLOCK_EVENTS = ['pointerdown', 'touchstart', 'keydown'];
 
 function selectPreferredWebSpeechVoice(voices) {
     if (!voices || !voices.length) return null;
@@ -347,10 +356,15 @@ function loadVoices() {
     return selectedVoice;
 }
 
-function waitForVoices(timeoutMs = 750) {
+function waitForVoices(timeoutMs = VOICE_CONFIG.voiceWaitTimeoutMs) {
     if (!('speechSynthesis' in window)) return Promise.resolve(null);
     const existing = loadVoices();
     if (existing) return Promise.resolve(existing);
+
+    const cappedTimeout = Math.min(
+        Math.max(0, Number(timeoutMs) || VOICE_CONFIG.voiceWaitTimeoutMs),
+        300
+    );
 
     return new Promise((resolve) => {
         let settled = false;
@@ -373,7 +387,7 @@ function waitForVoices(timeoutMs = 750) {
             window.speechSynthesis.addEventListener('voiceschanged', onVoicesChanged);
         }
         window.speechSynthesis.onvoiceschanged = onVoicesChanged;
-        timer = setTimeout(finish, timeoutMs);
+        timer = setTimeout(finish, cappedTimeout);
     });
 }
 
@@ -481,10 +495,39 @@ micBtn.addEventListener('click', () => {
     }
 });
 
-function appendMessage(text, sender) {
+function scrollChatToBottom() {
+    if (!chatBox) return;
+    chatBox.scrollTop = chatBox.scrollHeight;
+    if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+            if (chatBox) {
+                chatBox.scrollTop = chatBox.scrollHeight;
+            }
+        });
+    }
+}
+
+function appendMessage(text, sender, options = {}) {
+    if (!chatBox) return null;
     const msgDiv = document.createElement('div');
     msgDiv.classList.add('message');
     msgDiv.classList.add(sender === 'user' ? 'user-msg' : 'system-msg');
+    if (options.localPending) {
+        if (typeof msgDiv.setAttribute === 'function') {
+            msgDiv.setAttribute('data-local-pending', 'true');
+        }
+        if (msgDiv.dataset) {
+            msgDiv.dataset.localPending = 'true';
+        }
+    }
+    if (options.isGreeting) {
+        if (typeof msgDiv.setAttribute === 'function') {
+            msgDiv.setAttribute('data-greeting', 'true');
+        }
+        if (msgDiv.dataset) {
+            msgDiv.dataset.greeting = 'true';
+        }
+    }
 
     const contentDiv = document.createElement('div');
     contentDiv.classList.add('message-content');
@@ -493,7 +536,8 @@ function appendMessage(text, sender) {
     msgDiv.appendChild(contentDiv);
 
     chatBox.appendChild(msgDiv);
-    chatBox.scrollTop = chatBox.scrollHeight;
+    scrollChatToBottom();
+    return msgDiv;
 }
 
 let activeTtsRequestId = 0;
@@ -594,6 +638,12 @@ async function speakWithWebSpeech(text, requestId) {
     };
     utterance.onerror = (e) => {
         if (e.error === 'canceled' || e.error === 'interrupted') return;
+        if (e.error === 'not-allowed') {
+            if (requestId === activeTtsRequestId && currentState === 'SPEAKING') {
+                setStatus('IDLE');
+            }
+            return;
+        }
         console.error('Speech synthesis error:', e);
         if (requestId === activeTtsRequestId && currentState === 'SPEAKING') {
             setStatus('ERROR');
@@ -606,9 +656,13 @@ async function speakWithWebSpeech(text, requestId) {
 }
 
 async function speakText(text) {
-    if (!text || !text.trim()) {
+    if (VOICE_CONFIG.enabled === false || !text || !text.trim()) {
         setStatus('IDLE');
         return;
+    }
+
+    if (pendingGreetingText && text !== pendingGreetingText) {
+        pendingGreetingText = null;
     }
 
     stopSpeaking(null);
@@ -618,6 +672,15 @@ async function speakText(text) {
     const controller =
         typeof AbortController === 'function' ? new AbortController() : null;
     activeTtsAbortController = controller;
+    const timeoutMs = VOICE_CONFIG.ttsTimeoutMs || 4000;
+    let timedOut = false;
+    const timeoutId =
+        controller && typeof setTimeout === 'function'
+            ? setTimeout(() => {
+                  timedOut = true;
+                  controller.abort();
+              }, timeoutMs)
+            : null;
 
     try {
         const response = await apiFetch(
@@ -635,16 +698,27 @@ async function speakText(text) {
             false
         );
 
-        if (activeTtsAbortController === controller) {
-            activeTtsAbortController = null;
+        if (requestId !== activeTtsRequestId) {
+            if (timeoutId !== null) clearTimeout(timeoutId);
+            if (activeTtsAbortController === controller) {
+                activeTtsAbortController = null;
+            }
+            return;
         }
-        if (requestId !== activeTtsRequestId) return;
 
         if (!response.ok) {
+            if (timeoutId !== null) clearTimeout(timeoutId);
+            if (activeTtsAbortController === controller) {
+                activeTtsAbortController = null;
+            }
             throw new Error(`TTS endpoint failed with status ${response.status}`);
         }
 
         const audioBlob = await response.blob();
+        if (timeoutId !== null) clearTimeout(timeoutId);
+        if (activeTtsAbortController === controller) {
+            activeTtsAbortController = null;
+        }
         if (requestId !== activeTtsRequestId) return;
         if (!audioBlob || audioBlob.size === 0) {
             throw new Error('TTS endpoint returned empty audio');
@@ -724,15 +798,128 @@ async function speakText(text) {
             }
         });
     } catch (err) {
+        if (timeoutId !== null) clearTimeout(timeoutId);
         if (activeTtsAbortController === controller) {
             activeTtsAbortController = null;
         }
-        if (requestId !== activeTtsRequestId || (err && err.name === 'AbortError')) {
+        if (
+            requestId !== activeTtsRequestId ||
+            (!timedOut && err && err.name === 'AbortError')
+        ) {
             return;
         }
         console.warn('Edge-TTS playback failed, falling back to browser speech:', err);
         await speakWithWebSpeech(text, requestId);
     }
+}
+
+function primeSilentAudioAndSpeech(shouldPrimeSpeech = true) {
+    const AudioCtx =
+        typeof window !== 'undefined' &&
+        (window.AudioContext || window.webkitAudioContext);
+    if (AudioCtx) {
+        try {
+            if (!unlockedAudioContext) {
+                unlockedAudioContext = new AudioCtx();
+            }
+            if (
+                unlockedAudioContext.state === 'suspended' &&
+                typeof unlockedAudioContext.resume === 'function'
+            ) {
+                unlockedAudioContext.resume().catch(() => {});
+            }
+            if (typeof unlockedAudioContext.createBuffer === 'function') {
+                const buffer = unlockedAudioContext.createBuffer(1, 1, 22050);
+                const source = unlockedAudioContext.createBufferSource();
+                source.buffer = buffer;
+                source.connect(unlockedAudioContext.destination);
+                if (typeof source.start === 'function') {
+                    source.start(0);
+                }
+            }
+        } catch (_) {
+            // Ignore restricted AudioContext startup failures
+        }
+    }
+
+    if (
+        shouldPrimeSpeech &&
+        typeof window !== 'undefined' &&
+        'speechSynthesis' in window &&
+        typeof SpeechSynthesisUtterance === 'function' &&
+        !isSpeechActive()
+    ) {
+        try {
+            const silentUtterance = new SpeechSynthesisUtterance(' ');
+            silentUtterance.volume = 0;
+            silentUtterance.rate = 10;
+            window.speechSynthesis.speak(silentUtterance);
+        } catch (_) {
+            // Ignore Web Speech priming errors
+        }
+    }
+}
+
+function speakPendingGreeting() {
+    if (
+        !pendingGreetingText ||
+        greetingSpoken ||
+        VOICE_CONFIG.enabled === false ||
+        userSentMessageInSession ||
+        currentState !== 'IDLE'
+    ) {
+        return false;
+    }
+    const text = pendingGreetingText;
+    pendingGreetingText = null;
+    greetingSpoken = true;
+    speakText(text);
+    return true;
+}
+
+function queueInitialGreeting(greetingText) {
+    if (!greetingText || VOICE_CONFIG.enabled === false || greetingSpoken || userSentMessageInSession) {
+        return;
+    }
+    pendingGreetingText = greetingText;
+    if (audioUnlocked && currentState === 'IDLE') {
+        speakPendingGreeting();
+    }
+}
+
+function unlockAudioContext(event) {
+    if (audioUnlocked) return;
+    audioUnlocked = true;
+    for (const evtName of AUDIO_UNLOCK_EVENTS) {
+        document.removeEventListener(evtName, unlockAudioContext, true);
+    }
+
+    const target = event && event.target;
+    const isMicTarget =
+        Boolean(target) &&
+        (target === micBtn ||
+            (typeof target.closest === 'function' && Boolean(target.closest('#mic-btn'))));
+    const isSubmittingKey =
+        event &&
+        event.type === 'keydown' &&
+        (event.key === 'Enter' || event.code === 'AltRight' || event.key === 'Escape');
+
+    const canSpeakGreetingNow =
+        Boolean(pendingGreetingText) &&
+        !greetingSpoken &&
+        !userSentMessageInSession &&
+        currentState === 'IDLE' &&
+        !isMicTarget &&
+        !isSubmittingKey;
+
+    primeSilentAudioAndSpeech(!canSpeakGreetingNow);
+    if (canSpeakGreetingNow) {
+        speakPendingGreeting();
+    }
+}
+
+for (const evtName of AUDIO_UNLOCK_EVENTS) {
+    document.addEventListener(evtName, unlockAudioContext, { capture: true });
 }
 
 let currentSessionId = null;
@@ -990,29 +1177,91 @@ function setPersistedSessionId(sessionId) {
     }
 }
 
+function getPendingUserNodes() {
+    if (!chatBox) return [];
+    const children = Array.from(chatBox.children || []);
+    return children.filter(
+        el =>
+            typeof el.getAttribute === 'function' &&
+            el.getAttribute('data-local-pending') === 'true'
+    );
+}
+
+function renderSingleGreeting(greetingText, { speak = true } = {}) {
+    if (!chatBox) return;
+    const greetingChildren = Array.from(chatBox.children || []).filter(
+        el =>
+            (typeof el.getAttribute === 'function' &&
+                el.getAttribute('data-greeting') === 'true') ||
+            (typeof el.querySelector === 'function' &&
+                Boolean(el.querySelector('#initial-greeting')))
+    );
+    for (let i = 1; i < greetingChildren.length; i += 1) {
+        if (typeof greetingChildren[i].remove === 'function') {
+            greetingChildren[i].remove();
+        }
+    }
+
+    let greetingRow = greetingChildren[0] || null;
+    if (!greetingRow) {
+        greetingRow = document.createElement('div');
+        greetingRow.classList.add('message', 'system-msg');
+        if (typeof greetingRow.setAttribute === 'function') {
+            greetingRow.setAttribute('data-greeting', 'true');
+        }
+        const contentDiv = document.createElement('div');
+        contentDiv.classList.add('message-content');
+        contentDiv.id = 'initial-greeting';
+        contentDiv.textContent = greetingText;
+        greetingRow.appendChild(contentDiv);
+        chatBox.appendChild(greetingRow);
+    } else {
+        if (typeof greetingRow.setAttribute === 'function') {
+            greetingRow.setAttribute('data-greeting', 'true');
+        }
+        const contentDiv =
+            (typeof greetingRow.querySelector === 'function' &&
+                greetingRow.querySelector('.message-content')) ||
+            greetingRow.firstElementChild;
+        if (contentDiv) {
+            contentDiv.id = 'initial-greeting';
+            contentDiv.textContent = greetingText;
+        }
+    }
+
+    if (speak) {
+        queueInitialGreeting(greetingText);
+    }
+}
+
 async function loadSessionHistory(sessionId) {
     if (!chatBox) return;
-    chatBox.innerHTML = '';
+    const pendingNodes = getPendingUserNodes();
     try {
         const res = await apiFetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}/messages`);
         if (res.ok) {
             const messages = await res.json();
             if (messages && messages.length > 0) {
+                chatBox.innerHTML = '';
+                pendingGreetingText = null;
                 messages.forEach(msg => {
                     if (msg.role !== 'system') {
                         appendMessage(msg.content, msg.role === 'user' ? 'user' : 'system');
                     }
                 });
+                pendingNodes.forEach(node => chatBox.appendChild(node));
+                scrollChatToBottom();
                 return;
             }
         }
     } catch (err) {
         console.warn(`Failed to fetch history for session ${sessionId}:`, err);
     }
-    const welcomeDiv = document.createElement('div');
-    welcomeDiv.classList.add('message', 'system-msg');
-    welcomeDiv.innerHTML = `<div class="message-content">${getGreeting()}</div>`;
-    chatBox.appendChild(welcomeDiv);
+    chatBox.innerHTML = '';
+    const greetingText = getGreeting();
+    renderSingleGreeting(greetingText, { speak: pendingNodes.length === 0 });
+    pendingNodes.forEach(node => chatBox.appendChild(node));
+    scrollChatToBottom();
 }
 
 async function handleSelectSession(sessionId) {
@@ -1061,61 +1310,81 @@ async function handleDeleteSession(targetSessionId) {
     }
 }
 
-async function initializeSession() {
-    const initialGreetingElem = document.getElementById('initial-greeting');
-    if (initialGreetingElem) {
-        initialGreetingElem.textContent = getGreeting();
+let sessionInitPromise = null;
+
+async function initializeSession(options = {}) {
+    if (sessionInitPromise) {
+        return await sessionInitPromise;
     }
 
-    let targetSessionId = currentSessionId || getPersistedSessionId();
+    const loadHistory = options.loadHistory !== false;
+    sessionInitPromise = (async () => {
+        const initialGreeting = getGreeting();
+        const initialGreetingElem = document.getElementById('initial-greeting');
+        if (initialGreetingElem && !userSentMessageInSession) {
+            renderSingleGreeting(initialGreeting, { speak: true });
+        }
 
-    if (targetSessionId) {
-        try {
-            const meta = await getSession(targetSessionId);
-            if (meta && meta.id) {
-                currentSessionId = meta.id;
-                setPersistedSessionId(currentSessionId);
-                await loadSessionHistory(currentSessionId);
-                await refreshSessionSidebar();
-                fetchTokenTelemetry();
-                return currentSessionId;
+        let targetSessionId = currentSessionId || getPersistedSessionId();
+
+        if (targetSessionId) {
+            try {
+                const meta = await getSession(targetSessionId);
+                if (meta && meta.id) {
+                    currentSessionId = meta.id;
+                    setPersistedSessionId(currentSessionId);
+                    if (loadHistory) {
+                        await loadSessionHistory(currentSessionId);
+                    }
+                    await refreshSessionSidebar();
+                    fetchTokenTelemetry();
+                    return currentSessionId;
+                }
+            } catch (err) {
+                console.warn(`Persisted session ${targetSessionId} invalid or missing:`, err);
+                setPersistedSessionId(null);
+                currentSessionId = null;
             }
-        } catch (err) {
-            console.warn(`Persisted session ${targetSessionId} invalid or missing:`, err);
-            setPersistedSessionId(null);
-            currentSessionId = null;
         }
-    }
 
-    try {
-        const sessions = await fetchSessions(50);
-        if (sessions && sessions.length > 0) {
-            currentSessionId = sessions[0].id;
-        } else {
-            const newSession = await createSession('New Chat');
-            currentSessionId = newSession.id;
-        }
-        setPersistedSessionId(currentSessionId);
-        await loadSessionHistory(currentSessionId);
-        await refreshSessionSidebar();
-        fetchTokenTelemetry();
-    } catch (err) {
-        console.error('Session initialization error:', err);
         try {
-            const newSession = await createSession('New Chat');
-            currentSessionId = newSession.id;
+            const sessions = await fetchSessions(50);
+            if (sessions && sessions.length > 0) {
+                currentSessionId = sessions[0].id;
+            } else {
+                const newSession = await createSession('New Chat');
+                currentSessionId = newSession.id;
+            }
             setPersistedSessionId(currentSessionId);
-            await loadSessionHistory(currentSessionId);
+            if (loadHistory) {
+                await loadSessionHistory(currentSessionId);
+            }
             await refreshSessionSidebar();
             fetchTokenTelemetry();
-        } catch (createErr) {
-            console.error('Failed to create fallback session:', createErr);
+        } catch (err) {
+            console.error('Session initialization error:', err);
+            try {
+                const newSession = await createSession('New Chat');
+                currentSessionId = newSession.id;
+                setPersistedSessionId(currentSessionId);
+                if (loadHistory) {
+                    await loadSessionHistory(currentSessionId);
+                }
+                await refreshSessionSidebar();
+                fetchTokenTelemetry();
+            } catch (createErr) {
+                console.error('Failed to create fallback session:', createErr);
+            }
         }
-    }
-    return currentSessionId;
+        return currentSessionId;
+    })().finally(() => {
+        sessionInitPromise = null;
+    });
+
+    return await sessionInitPromise;
 }
 
-async function ensureActiveSession() {
+async function ensureActiveSession(options = {}) {
     if (currentSessionId) {
         try {
             const meta = await getSession(currentSessionId);
@@ -1125,7 +1394,7 @@ async function ensureActiveSession() {
             currentSessionId = null;
         }
     }
-    return await initializeSession();
+    return await initializeSession(options);
 }
 
 // Event Listeners for Sidebar Controls & Header Controls
@@ -1412,7 +1681,7 @@ function appendConfirmationCard(actionRequired) {
 
         try {
             authPromptDismissed = false;
-            await ensureActiveSession();
+            await ensureActiveSession({ loadHistory: false });
             const response = await apiFetch(`${API_BASE}/confirm`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -1461,7 +1730,9 @@ async function sendMessage(isVoice = false) {
         stopSpeaking(null);
     }
 
-    appendMessage(text, 'user');
+    userSentMessageInSession = true;
+    pendingGreetingText = null;
+    const userMsgDiv = appendMessage(text, 'user', { localPending: true });
     userInput.value = '';
 
     // Disable input while waiting
@@ -1474,7 +1745,7 @@ async function sendMessage(isVoice = false) {
 
     try {
         authPromptDismissed = false;
-        await ensureActiveSession();
+        await ensureActiveSession({ loadHistory: false });
         const response = await apiFetch(`${API_BASE}${endpoint}`, {
             method: 'POST',
             headers: {
@@ -1505,6 +1776,14 @@ async function sendMessage(isVoice = false) {
         appendMessage('Error: Cannot connect to P.I.X.I.E. core backend.', 'system');
         setTimeout(() => setStatus('IDLE'), 2000);
     } finally {
+        if (userMsgDiv) {
+            if (typeof userMsgDiv.removeAttribute === 'function') {
+                userMsgDiv.removeAttribute('data-local-pending');
+            }
+            if (userMsgDiv.dataset) {
+                delete userMsgDiv.dataset.localPending;
+            }
+        }
         // Re-enable input
         userInput.disabled = false;
         sendBtn.disabled = false;

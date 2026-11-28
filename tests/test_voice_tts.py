@@ -288,13 +288,22 @@ class FakeAudio {
 
 const ttsFetchBodies = [];
 const fakeFetch = async (url, options = {}) => {
-    if (String(url).endsWith('/tts')) {
+    const u = String(url);
+    if (u.endsWith('/tts')) {
         ttsFetchBodies.push(JSON.parse(options.body));
         return {
             ok: true,
             status: 200,
             headers: new Headers(),
             blob: async () => new Blob(['fake-mp3'], { type: 'audio/mpeg' }),
+        };
+    }
+    if (u.includes('/sessions?')) {
+        return {
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            json: async () => [],
         };
     }
     return {
@@ -329,6 +338,10 @@ const context = {
         addEventListener(type, fn) {
             docListeners[type] = docListeners[type] || [];
             docListeners[type].push(fn);
+        },
+        removeEventListener(type, fn) {
+            if (!docListeners[type]) return;
+            docListeners[type] = docListeners[type].filter((cb) => cb !== fn);
         },
         dispatchEvent(evt) {
             for (const cb of [...(docListeners[evt.type] || [])]) cb(evt);
