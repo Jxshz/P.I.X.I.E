@@ -21,7 +21,7 @@ class UsageStore:
     def _get_connection(self) -> Any:
         if self._conn is None:
             self._conn = connect_sqlite(
-                self.db_path, timeout=10.0, check_same_thread=False
+                self.db_path, timeout=5.0, check_same_thread=False
             )
         return self._conn
 

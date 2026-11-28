@@ -240,8 +240,11 @@ function promptForApiToken(message = 'P.I.X.I.E. API token required:') {
     return pendingAuthPrompt;
 }
 
+const CHAT_REQUEST_TIMEOUT_MS = 90000;
+
 async function apiFetch(url, options = {}, allowPrompt = true) {
-    const headers = new Headers(options.headers || {});
+    const { timeoutMs = 0, signal: externalSignal, ...fetchOptions } = options || {};
+    const headers = new Headers(fetchOptions.headers || {});
     const token = getStoredApiToken();
     if (token && !headers.has('Authorization')) {
         headers.set('Authorization', `Bearer ${token}`);
@@ -251,12 +254,39 @@ async function apiFetch(url, options = {}, allowPrompt = true) {
         headers.set('X-Pixie-Storage-Unlock', storageUnlockToken);
     }
 
+    const doTimedFetch = async (targetUrl, reqHeaders) => {
+        const hasTimeout = Number(timeoutMs) > 0 && typeof AbortController === 'function';
+        const controller = hasTimeout && !externalSignal ? new AbortController() : null;
+        let timedOut = false;
+        const timerId =
+            controller && typeof setTimeout === 'function'
+                ? setTimeout(() => {
+                      timedOut = true;
+                      controller.abort();
+                  }, Number(timeoutMs))
+                : null;
+        try {
+            return await fetch(targetUrl, {
+                ...fetchOptions,
+                headers: reqHeaders,
+                signal: externalSignal || (controller ? controller.signal : undefined)
+            });
+        } catch (err) {
+            if (timedOut && err) {
+                err.isTimeout = true;
+            }
+            throw err;
+        } finally {
+            if (timerId !== null) clearTimeout(timerId);
+        }
+    };
+
     let activeUrl = url;
     let response;
     try {
-        response = await fetch(activeUrl, { ...options, headers });
+        response = await doTimedFetch(activeUrl, headers);
     } catch (networkErr) {
-        if (!allowPrompt || serverPromptDismissed) {
+        if ((networkErr && networkErr.isTimeout) || !allowPrompt || serverPromptDismissed) {
             throw networkErr;
         }
         const nextBase = await promptForServerUrl(
@@ -266,7 +296,7 @@ async function apiFetch(url, options = {}, allowPrompt = true) {
             throw networkErr;
         }
         activeUrl = rewriteUrlBase(activeUrl, nextBase);
-        response = await fetch(activeUrl, { ...options, headers });
+        response = await doTimedFetch(activeUrl, headers);
     }
 
     if (response.status === 401) {
@@ -280,13 +310,13 @@ async function apiFetch(url, options = {}, allowPrompt = true) {
             }
             const newToken = await promptForApiToken('P.I.X.I.E. API token required:');
             if (newToken) {
-                const retryHeaders = new Headers(options.headers || {});
+                const retryHeaders = new Headers(fetchOptions.headers || {});
                 retryHeaders.set('Authorization', `Bearer ${newToken}`);
                 const latestStorageToken = getStoredStorageUnlockToken();
                 if (latestStorageToken && !retryHeaders.has('X-Pixie-Storage-Unlock')) {
                     retryHeaders.set('X-Pixie-Storage-Unlock', latestStorageToken);
                 }
-                return await fetch(activeUrl, { ...options, headers: retryHeaders });
+                return await doTimedFetch(activeUrl, retryHeaders);
             }
         }
     }
@@ -919,61 +949,23 @@ function primeSilentAudioAndSpeech(shouldPrimeSpeech = true) {
 }
 
 function speakPendingGreeting() {
-    if (
-        !pendingGreetingText ||
-        greetingSpoken ||
-        VOICE_CONFIG.enabled === false ||
-        userSentMessageInSession ||
-        currentState !== 'IDLE'
-    ) {
-        return false;
-    }
-    const text = pendingGreetingText;
+    // Static initial greetings never trigger TTS playback; only real replies speak.
     pendingGreetingText = null;
     greetingSpoken = true;
-    speakText(text);
-    return true;
+    return false;
 }
 
-function queueInitialGreeting(greetingText) {
-    if (!greetingText || VOICE_CONFIG.enabled === false || greetingSpoken || userSentMessageInSession) {
-        return;
-    }
-    pendingGreetingText = greetingText;
-    if (audioUnlocked && currentState === 'IDLE') {
-        speakPendingGreeting();
-    }
+function queueInitialGreeting() {
+    pendingGreetingText = null;
 }
 
-function unlockAudioContext(event) {
+function unlockAudioContext() {
     if (audioUnlocked) return;
     audioUnlocked = true;
     for (const evtName of AUDIO_UNLOCK_EVENTS) {
         document.removeEventListener(evtName, unlockAudioContext, true);
     }
-
-    const target = event && event.target;
-    const isMicTarget =
-        Boolean(target) &&
-        (target === micBtn ||
-            (typeof target.closest === 'function' && Boolean(target.closest('#mic-btn'))));
-    const isSubmittingKey =
-        event &&
-        event.type === 'keydown' &&
-        (event.key === 'Enter' || event.code === 'AltRight' || event.key === 'Escape');
-
-    const canSpeakGreetingNow =
-        Boolean(pendingGreetingText) &&
-        !greetingSpoken &&
-        !userSentMessageInSession &&
-        currentState === 'IDLE' &&
-        !isMicTarget &&
-        !isSubmittingKey;
-
-    primeSilentAudioAndSpeech(!canSpeakGreetingNow);
-    if (canSpeakGreetingNow) {
-        speakPendingGreeting();
-    }
+    primeSilentAudioAndSpeech(true);
 }
 
 for (const evtName of AUDIO_UNLOCK_EVENTS) {
@@ -1137,8 +1129,34 @@ async function deleteSession(sessionId) {
     const res = await apiFetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}`, {
         method: 'DELETE'
     });
+    if (res.status === 404) {
+        return { status: 'deleted', session_id: sessionId };
+    }
     if (!res.ok) throw new Error(`Delete session failed with status ${res.status}`);
     return await res.json();
+}
+
+function updateSessionTitleInSidebar(sessionId, newTitle) {
+    if (!sessionList || !sessionId || !newTitle) return false;
+    const items = Array.from(sessionList.children || []);
+    for (const item of items) {
+        const itemId =
+            (item.dataset && item.dataset.sessionId) ||
+            (typeof item.getAttribute === 'function' && item.getAttribute('data-session-id'));
+        if (itemId === sessionId) {
+            const titleEl =
+                (typeof item.querySelector === 'function' && item.querySelector('.session-title')) ||
+                (item.children && item.children[0]);
+            if (titleEl && titleEl.textContent !== newTitle) {
+                titleEl.textContent = newTitle;
+                if (typeof item.setAttribute === 'function') {
+                    item.setAttribute('aria-label', `Select chat ${newTitle}`);
+                }
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 async function refreshSessionSidebar() {
@@ -1169,6 +1187,10 @@ function renderSessionList(sessions) {
         item.className = 'session-item' + (s.id === currentSessionId ? ' active' : '');
         item.setAttribute('role', 'listitem');
         item.setAttribute('tabindex', '0');
+        item.setAttribute('data-session-id', s.id);
+        if (item.dataset) {
+            item.dataset.sessionId = s.id;
+        }
         item.setAttribute('aria-label', `Select chat ${s.title || 'Chat'}`);
 
         const titleSpan = document.createElement('span');
@@ -1264,7 +1286,7 @@ function removeGreetingNodes() {
     }
 }
 
-function renderSingleGreeting(greetingText, { speak = true } = {}) {
+function renderSingleGreeting(greetingText) {
     if (!chatBox) return;
     const existingConversation = Array.from(chatBox.children || []).filter(
         el =>
@@ -1308,6 +1330,7 @@ function renderSingleGreeting(greetingText, { speak = true } = {}) {
             chatBox.appendChild(greetingRow);
         }
     } else {
+        greetingRow.classList.remove('hidden');
         if (typeof greetingRow.setAttribute === 'function') {
             greetingRow.setAttribute('data-greeting', 'true');
         }
@@ -1328,10 +1351,7 @@ function renderSingleGreeting(greetingText, { speak = true } = {}) {
             }
         }
     }
-
-    if (speak) {
-        queueInitialGreeting(greetingText);
-    }
+    pendingGreetingText = null;
 }
 
 async function loadSessionHistory(sessionId) {
@@ -1366,7 +1386,7 @@ async function loadSessionHistory(sessionId) {
     chatBox.innerHTML = '';
     pendingNodes.forEach(node => chatBox.appendChild(node));
     const greetingText = getGreeting();
-    renderSingleGreeting(greetingText, { speak: pendingNodes.length === 0 });
+    renderSingleGreeting(greetingText);
     scrollChatToBottom();
 }
 
@@ -1425,12 +1445,6 @@ async function initializeSession(options = {}) {
 
     const loadHistory = options.loadHistory !== false;
     sessionInitPromise = (async () => {
-        const initialGreeting = getGreeting();
-        const initialGreetingElem = document.getElementById('initial-greeting');
-        if (initialGreetingElem && !userSentMessageInSession) {
-            renderSingleGreeting(initialGreeting, { speak: true });
-        }
-
         let targetSessionId = currentSessionId || getPersistedSessionId();
 
         if (targetSessionId) {
@@ -1480,6 +1494,9 @@ async function initializeSession(options = {}) {
                 fetchTokenTelemetry();
             } catch (createErr) {
                 console.error('Failed to create fallback session:', createErr);
+                if (loadHistory && !userSentMessageInSession) {
+                    renderSingleGreeting(getGreeting());
+                }
             }
         }
         return currentSessionId;
@@ -1538,6 +1555,13 @@ function handleAssistantResponsePayload(data, sessionId = currentSessionId) {
     if (!data || typeof data !== 'object') {
         setStatus('IDLE');
         return;
+    }
+
+    const activeSid = data.session_id || sessionId || currentSessionId;
+    const updatedTitle = (data.session_title || data.title || '').trim();
+    if (updatedTitle && activeSid) {
+        updateSessionTitleInSidebar(activeSid, updatedTitle);
+        refreshSessionSidebar();
     }
 
     const safeResponse = data.response ? sanitizeAssistantText(data.response) : '';
@@ -1834,8 +1858,47 @@ function appendConfirmationCard(actionRequired) {
     rejectBtn.addEventListener('click', () => handleConfirm(false));
 }
 
-async function sendMessage(isVoice = false) {
-    const text = userInput.value.trim();
+function appendRetryableErrorMessage(originalText, isVoice, error) {
+    if (!chatBox) return null;
+    const isTimeout = Boolean(error && (error.isTimeout || error.name === 'AbortError'));
+    const statusMessage = isTimeout
+        ? 'Request timed out after 90 seconds while waiting for a response or tool call.'
+        : 'Temporary connection issue while P.I.X.I.E. was processing your request. Click Retry to send again.';
+
+    const msgDiv = document.createElement('div');
+    msgDiv.classList.add('message', 'system-msg', 'retryable-error-msg');
+
+    const contentDiv = document.createElement('div');
+    contentDiv.classList.add('message-content');
+
+    const statusSpanEl = document.createElement('span');
+    statusSpanEl.textContent = `${statusMessage} `;
+    contentDiv.appendChild(statusSpanEl);
+
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.classList.add('action-btn', 'retry-request-btn');
+    retryBtn.textContent = 'Retry';
+    retryBtn.addEventListener('click', () => {
+        if (typeof msgDiv.remove === 'function') {
+            msgDiv.remove();
+        }
+        sendMessage(isVoice, { textOverride: originalText, skipUserAppend: true });
+    });
+    contentDiv.appendChild(retryBtn);
+
+    msgDiv.appendChild(contentDiv);
+    chatBox.appendChild(msgDiv);
+    scrollChatToBottom();
+    return msgDiv;
+}
+
+async function sendMessage(isVoice = false, retryOptions = null) {
+    const rawText =
+        retryOptions && typeof retryOptions.textOverride === 'string'
+            ? retryOptions.textOverride
+            : userInput.value;
+    const text = rawText.trim();
     if (!text) return;
 
     // Interruption support for typed text
@@ -1845,8 +1908,13 @@ async function sendMessage(isVoice = false) {
 
     userSentMessageInSession = true;
     pendingGreetingText = null;
-    const userMsgDiv = appendMessage(text, 'user', { localPending: true });
-    userInput.value = '';
+    const shouldAppendUser = !(retryOptions && retryOptions.skipUserAppend);
+    const userMsgDiv = shouldAppendUser
+        ? appendMessage(text, 'user', { localPending: true })
+        : null;
+    if (shouldAppendUser) {
+        userInput.value = '';
+    }
 
     // Disable input while waiting
     userInput.disabled = true;
@@ -1859,16 +1927,20 @@ async function sendMessage(isVoice = false) {
     try {
         authPromptDismissed = false;
         await ensureActiveSession({ loadHistory: false });
-        const response = await apiFetch(`${API_BASE}${endpoint}`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                message: text,
-                session_id: currentSessionId
-            })
-        });
+        const response = await apiFetch(
+            `${API_BASE}${endpoint}`,
+            {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    message: text,
+                    session_id: currentSessionId
+                }),
+                timeoutMs: CHAT_REQUEST_TIMEOUT_MS
+            }
+        );
 
         if (!response.ok) {
             if (response.status === 429) {
@@ -1886,7 +1958,7 @@ async function sendMessage(isVoice = false) {
     } catch (error) {
         console.error('Error connecting to backend:', error);
         setStatus('ERROR');
-        appendMessage('Error: Cannot connect to P.I.X.I.E. core backend.', 'system');
+        appendRetryableErrorMessage(text, isVoice, error);
         setTimeout(() => setStatus('IDLE'), 2000);
     } finally {
         if (userMsgDiv) {

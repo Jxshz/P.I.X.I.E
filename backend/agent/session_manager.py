@@ -23,6 +23,21 @@ from backend.storage.memory_store import MemoryStore
 from backend.storage.session_store import SessionStore
 from backend.storage.usage_store import UsageStore
 
+DEFAULT_SESSION_TITLE = "New Chat"
+
+
+def derive_session_title(message: str, max_len: int = 42) -> str:
+    """Derives a clean, concise session title from the first user message."""
+    normalized = " ".join((message or "").split()).strip()
+    if not normalized:
+        return DEFAULT_SESSION_TITLE
+    if len(normalized) <= max_len:
+        return normalized
+    truncated = normalized[:max_len].rsplit(" ", 1)[0].strip()
+    if not truncated or len(truncated) < max_len // 2:
+        truncated = normalized[:max_len].strip()
+    return f"{truncated}..."
+
 
 class SessionManager:
     """
@@ -210,6 +225,34 @@ class SessionManager:
                 return agent
         return self.create_session(title=title, session_id=session_id)
 
+    def _maybe_auto_rename_session(
+        self, session_id: str, user_input: str
+    ) -> str | None:
+        """
+        Automatically updates a default-titled ('New Chat') session title from its
+        first user message. Never overwrites custom titles or later turns.
+        """
+        derived = derive_session_title(user_input)
+        if not derived or derived == DEFAULT_SESSION_TITLE:
+            return None
+
+        meta = self.session_store.get_session(session_id)
+        if not meta:
+            return None
+        current_title = (meta.get("title") or "").strip()
+        if current_title and current_title != DEFAULT_SESSION_TITLE:
+            return current_title
+
+        messages = self.session_store.get_messages(session_id)
+        user_messages = [m for m in messages if m.get("role") == "user"]
+        if len(user_messages) > 1:
+            return current_title or DEFAULT_SESSION_TITLE
+
+        updated = self.session_store.update_session_title(session_id, derived)
+        if updated:
+            return updated.get("title")
+        return derived
+
     async def process_intent(
         self,
         session_id: str,
@@ -217,16 +260,20 @@ class SessionManager:
         storage_unlock_token: str | None = None,
     ) -> tuple[str, str, dict[str, Any] | None]:
         """
-        Processes a user turn for the specified session serially under that session's lock.
+        Processes a user turn for the specified session serially under that session's lock,
+        and auto-renames default 'New Chat' sessions on their first user message.
         """
         agent = self.get_or_create_session(session_id)
         lock = self.get_session_lock(agent.session_id)
         async with lock:
             if storage_unlock_token is not None:
-                return await agent.process_intent(
+                result = await agent.process_intent(
                     user_input, storage_unlock_token=storage_unlock_token
                 )
-            return await agent.process_intent(user_input)
+            else:
+                result = await agent.process_intent(user_input)
+            self._maybe_auto_rename_session(agent.session_id, user_input)
+            return result
 
     async def handle_confirmation(
         self,

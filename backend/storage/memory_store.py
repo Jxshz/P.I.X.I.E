@@ -9,7 +9,7 @@ from backend.memory.models import (
     MemoryRecord,
     MemorySource,
 )
-from backend.storage.db_adapter import connect_sqlite
+from backend.storage.db_adapter import connect_sqlite, is_turso_enabled
 
 
 class MemoryStore:
@@ -23,23 +23,24 @@ class MemoryStore:
             db_path = str(Path(__file__).parent / "memory.db")
         self.db_path = db_path
         self._local = threading.local()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._is_memory = db_path == ":memory:" or "mode=memory" in db_path
+        self._use_shared_conn = self._is_memory or is_turso_enabled()
 
-        if self._is_memory:
-            # Shared connection for in-memory database across threads in testing
+        if self._use_shared_conn:
+            # Shared connection for in-memory DB or process-wide Turso/libSQL singleton
             self._shared_conn = connect_sqlite(self.db_path, check_same_thread=False)
             self._init_db(self._shared_conn)
         else:
             self._init_db(self._get_connection())
 
     def _get_connection(self) -> Any:
-        if self._is_memory:
+        if self._use_shared_conn:
             return self._shared_conn
 
         if not hasattr(self._local, "conn"):
             self._local.conn = connect_sqlite(
-                self.db_path, timeout=10.0, check_same_thread=True
+                self.db_path, timeout=5.0, check_same_thread=True
             )
         return self._local.conn
 
@@ -410,7 +411,7 @@ class MemoryStore:
     def close(self) -> None:
         """Closes database connections safely."""
         with self._lock:
-            if self._is_memory:
+            if self._use_shared_conn:
                 if hasattr(self, "_shared_conn") and self._shared_conn:
                     try:
                         self._shared_conn.close()

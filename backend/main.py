@@ -2,16 +2,24 @@ import asyncio
 import hmac
 import io
 import os
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 try:
     import edge_tts
@@ -198,6 +206,9 @@ class ChatResponse(BaseModel):
     challenge_id: str | None = None
     target_summary: str | None = None
     passcode_challenge: PasscodeChallenge | None = None
+    session_id: str | None = None
+    session_title: str | None = None
+    title: str | None = None
 
 
 class ConfirmRequest(BaseModel):
@@ -217,8 +228,10 @@ class KillSwitchRequest(BaseModel):
 
 
 class CreateSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
     title: str | None = "New Chat"
     session_id: str | None = None
+    device_id: str | None = None
 
 
 class UpdateSessionRequest(BaseModel):
@@ -281,6 +294,8 @@ def _build_chat_response(
         if spoken_response is not None
         else None
     )
+    session_meta = session_manager.session_store.get_session(session_id)
+    session_title = session_meta.get("title") if session_meta else None
     if (
         isinstance(action_required, dict)
         and action_required.get("action_required") == "PASSCODE_REQUIRED"
@@ -299,11 +314,17 @@ def _build_chat_response(
                 path=action_required.get("path"),
                 session_id=session_id,
             ),
+            session_id=session_id,
+            session_title=session_title,
+            title=session_title,
         )
     return ChatResponse(
         response=safe_response,
         spoken_response=safe_spoken,
         action_required=ActionRequest(**action_required) if action_required else None,
+        session_id=session_id,
+        session_title=session_title,
+        title=session_title,
     )
 
 
@@ -708,13 +729,56 @@ def kill_switch_endpoint(request: KillSwitchRequest | None = None):
 # ==========================================
 
 
-@app.post("/sessions", response_model=SessionResponse, status_code=201)
-def create_session_endpoint(request: CreateSessionRequest | None = None):
+async def _parse_optional_create_session(
+    raw_request: Request,
+) -> CreateSessionRequest:
+    """Allows POST /sessions with empty body, {}, or partial fields cleanly."""
+    raw_body = await raw_request.body()
+    if not raw_body or not raw_body.strip():
+        return CreateSessionRequest()
+    try:
+        payload = await raw_request.json()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=422, detail=f"Invalid JSON payload: {exc!s}"
+        ) from exc
+    if payload is None:
+        return CreateSessionRequest()
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=422, detail="Request body must be a JSON object."
+        )
+    try:
+        return CreateSessionRequest.model_validate(payload)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+
+@app.post(
+    "/sessions",
+    response_model=SessionResponse,
+    status_code=201,
+    openapi_extra={
+        "requestBody": {
+            "required": False,
+            "content": {
+                "application/json": {"schema": CreateSessionRequest.model_json_schema()}
+            },
+        }
+    },
+)
+def create_session_endpoint(
+    request: Annotated[CreateSessionRequest, Depends(_parse_optional_create_session)],
+):
     """
     Creates a new persistent chat session via SessionManager.
+    Accepts an empty body, {}, or optional title / session_id / device_id fields.
     """
-    req_title = request.title if request and request.title else "New Chat"
-    req_sid = request.session_id if request else None
+    req_title = (request.title or "").strip() if request else ""
+    if not req_title:
+        req_title = "New Chat"
+    req_sid = (request.session_id or "").strip() if request else ""
+    req_sid = req_sid or None
 
     if req_sid and session_manager.session_store.get_session(req_sid):
         raise HTTPException(status_code=400, detail="Session ID already exists.")
@@ -723,8 +787,8 @@ def create_session_endpoint(request: CreateSessionRequest | None = None):
         created_agent = session_manager.create_session(
             title=req_title, session_id=req_sid
         )
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to create session: {e!s}")
+    except sqlite3.IntegrityError as e:
+        raise HTTPException(status_code=400, detail=f"Session ID already exists: {e!s}")
 
     meta = session_manager.session_store.get_session(created_agent.session_id)
     if not meta:

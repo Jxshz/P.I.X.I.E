@@ -61,20 +61,19 @@ def test_db_lock_is_rlock_and_connect_sets_pragmas_under_lock(tmp_path, monkeypa
     monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
     local_conn = db_adapter.connect_sqlite(str(tmp_path / "pragmas.db"))
     try:
-        assert local_conn.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+        assert local_conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
         assert local_conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert local_conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
     finally:
         local_conn.close()
 
 
-def test_libsql_connect_pragmas_sync_and_wal_checkpoint_hold_db_lock_and_retry(
-    tmp_path, monkeypatch
-):
+def test_libsql_shared_singleton_nonblocking_sync_and_retry(tmp_path, monkeypatch):
     db_adapter.reset_sync_state()
     backing = sqlite3.connect(":memory:", check_same_thread=False)
     recorded_sql: list[str] = []
-    lock_states_during_ops: list[bool] = []
+    connect_lock_states: list[bool] = []
+    sync_lock_states: list[bool] = []
     connect_attempts = {"n": 0}
     sync_attempts = {"n": 0}
     checkpoint_attempts = {"n": 0}
@@ -97,8 +96,6 @@ def test_libsql_connect_pragmas_sync_and_wal_checkpoint_hold_db_lock_and_retry(
     class FakeLibSQLConn:
         def execute(self, sql, params=()):
             recorded_sql.append(sql)
-            if "PRAGMA" in sql.upper():
-                lock_states_during_ops.append(_is_db_lock_held_by_other_thread())
             if sql.strip().upper().startswith("PRAGMA WAL_CHECKPOINT"):
                 checkpoint_attempts["n"] += 1
                 if checkpoint_attempts["n"] < 3:
@@ -112,7 +109,8 @@ def test_libsql_connect_pragmas_sync_and_wal_checkpoint_hold_db_lock_and_retry(
             backing.rollback()
 
         def sync(self):
-            lock_states_during_ops.append(_is_db_lock_held_by_other_thread())
+            # Slow network sync MUST NOT hold _DB_LOCK
+            sync_lock_states.append(_is_db_lock_held_by_other_thread())
             sync_attempts["n"] += 1
             if sync_attempts["n"] < 5:
                 raise ValueError("database is locked")
@@ -121,7 +119,7 @@ def test_libsql_connect_pragmas_sync_and_wal_checkpoint_hold_db_lock_and_retry(
             backing.close()
 
     def _fake_connect(*args, **kwargs):
-        lock_states_during_ops.append(_is_db_lock_held_by_other_thread())
+        connect_lock_states.append(_is_db_lock_held_by_other_thread())
         connect_attempts["n"] += 1
         if connect_attempts["n"] < 5:
             raise ValueError("database is locked")
@@ -139,26 +137,116 @@ def test_libsql_connect_pragmas_sync_and_wal_checkpoint_hold_db_lock_and_retry(
     monkeypatch.setenv("TURSO_DATABASE_URL", "libsql://pixie-lock.turso.io")
     monkeypatch.setenv("TURSO_AUTH_TOKEN", "turso-token")
 
-    conn = db_adapter.connect_sqlite(str(tmp_path / "locked.db"))
+    db_file = str(tmp_path / "locked.db")
+    conn1 = db_adapter.connect_sqlite(db_file)
+    conn2 = db_adapter.connect_sqlite(db_file)
     try:
-        # 5th connect attempt succeeded -> 4 sleeps [0.25, 0.5, 0.75, 1.0]
-        # 5th initial sync attempt succeeded -> 4 sleeps [0.25, 0.5, 0.75, 1.0]
+        # Process-wide singleton reused: libsql.connect called only once (5 retry attempts for that 1 open)
+        assert conn1 is conn2
+        assert fake_libsql.connect.call_count == 5
         assert connect_attempts["n"] == 5
         assert sync_attempts["n"] == 5
         assert sleeps[:4] == [0.25, 0.5, 0.75, 1.0]
         assert sleeps[4:8] == [0.25, 0.5, 0.75, 1.0]
-        assert "PRAGMA busy_timeout = 30000" in recorded_sql
+        assert "PRAGMA busy_timeout = 5000" in recorded_sql
         assert "PRAGMA foreign_keys = ON" in recorded_sql
+        assert all(connect_lock_states)
+        assert sync_lock_states and all(not held for held in sync_lock_states)
 
-        # WAL checkpoint retries and holds _DB_LOCK
+        # WAL checkpoint retries cleanly on locked errors
         sleeps.clear()
-        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        conn1.execute("PRAGMA wal_checkpoint(PASSIVE)")
         assert checkpoint_attempts["n"] == 3
         assert sleeps == [0.25, 0.5]
-        assert all(lock_states_during_ops)
     finally:
-        conn.close()
+        conn2.close()
+        conn1.close()
         db_adapter.reset_sync_state()
+
+
+def test_session_create_empty_body_auto_rename_and_fast_delete(tmp_path):
+    from unittest.mock import AsyncMock, patch
+
+    from backend.agent.session_manager import SessionManager
+    from backend.storage.session_store import SessionStore
+
+    store = SessionStore(str(tmp_path / "api_sessions.db"))
+    mgr = SessionManager(session_store=store)
+    try:
+        with patch("backend.main.session_manager", mgr):
+            with TestClient(main_module.app) as api_client:
+                # 1. Empty JSON {}, no body, raw empty bytes with application/json, and partial fields all succeed (201)
+                r_no_body = api_client.post("/sessions")
+                assert r_no_body.status_code == 201
+                assert r_no_body.json()["title"] == "New Chat"
+
+                r_empty_json = api_client.post("/sessions", json={})
+                assert r_empty_json.status_code == 201
+                assert r_empty_json.json()["title"] == "New Chat"
+
+                r_empty_bytes = api_client.post(
+                    "/sessions",
+                    content=b"",
+                    headers={"Content-Type": "application/json"},
+                )
+                assert r_empty_bytes.status_code == 201
+
+                r_device = api_client.post("/sessions", json={"device_id": "mac"})
+                assert r_device.status_code == 201
+                sid = r_device.json()["id"]
+
+                # 2. First user message auto-renames session title & returns it in /chat response
+                agent = mgr.get_session(sid)
+                agent.governor.tpm_limit = 1000000
+                comp1 = MagicMock()
+                comp1.choices = [
+                    MagicMock(
+                        message=MagicMock(content="Checked your Mac!", tool_calls=None)
+                    )
+                ]
+                comp1.usage = None
+                comp2 = MagicMock()
+                comp2.choices = [
+                    MagicMock(
+                        message=MagicMock(content="Follow-up ok.", tool_calls=None)
+                    )
+                ]
+                comp2.usage = None
+                agent.client.chat.completions.create = AsyncMock(
+                    side_effect=[comp1, comp2]
+                )
+
+                chat1 = api_client.post(
+                    "/chat",
+                    json={
+                        "message": "Check Downloads folder on my MacBook Air",
+                        "session_id": sid,
+                    },
+                )
+                assert chat1.status_code == 200
+                body1 = chat1.json()
+                expected_title = "Check Downloads folder on my MacBook Air"
+                assert body1["session_id"] == sid
+                assert body1["session_title"] == expected_title
+                assert body1["title"] == expected_title
+                assert store.get_session(sid)["title"] == expected_title
+
+                # Second turn preserves the auto-generated title
+                chat2 = api_client.post(
+                    "/chat",
+                    json={"message": "Thanks!", "session_id": sid},
+                )
+                assert chat2.status_code == 200
+                assert chat2.json()["session_title"] == expected_title
+
+                # 3. DELETE /sessions/{id} removes session & messages and returns 200 OK
+                del_res = api_client.delete(f"/sessions/{sid}")
+                assert del_res.status_code == 200
+                assert del_res.json()["status"] == "deleted"
+                assert store.get_session(sid) is None
+                assert store.get_messages(sid) == []
+    finally:
+        mgr.close()
 
 
 def test_db_lock_raises_after_five_failed_attempts(tmp_path, monkeypatch):

@@ -29,6 +29,9 @@ def test_css_scrollback_and_mobile_chronological_layout():
 
     assert 'id="chat-box"' in html
     assert 'data-greeting="true"' in html
+    assert 'class="message system-msg hidden" data-greeting="true"' in html
+    assert "Good morning, Sir." not in html
+    assert "CHAT_REQUEST_TIMEOUT_MS = 90000" in app_js
     assert "viewport-fit=cover" in html
     assert "interactive-widget=resizes-content" in html
     assert "maximum-scale=1.0" in html
@@ -221,6 +224,7 @@ class FakeUtterance {
 
 let rejectPlayWithNotAllowed = false;
 let stallTtsRequest = false;
+let failNextChatRequest = false;
 class FakeAudio {
     constructor(src) {
         this.src = src;
@@ -311,11 +315,24 @@ const fakeFetch = (url, options = {}) => {
         });
     }
     if (u.endsWith('/chat')) {
+        if (failNextChatRequest) {
+            failNextChatRequest = false;
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            err.isTimeout = true;
+            return Promise.reject(err);
+        }
         return Promise.resolve({
             ok: true,
             status: 200,
             headers: new Headers(),
-            json: async () => ({ response: 'Hello right back!', spoken_response: 'Hello right back!' }),
+            json: async () => ({
+                session_id: 'sess-1',
+                session_title: 'Remember this message!',
+                title: 'Remember this message!',
+                response: 'Hello right back!',
+                spoken_response: 'Hello right back!'
+            }),
         });
     }
     return Promise.resolve({
@@ -437,30 +454,52 @@ vm.runInContext(fs.readFileSync('frontend/app.js', 'utf8'), context);
         `Greeting rendered after user message: ${JSON.stringify(afterGreetingTry)}`
     );
 
-    // 2. Greeting deduplication, strict top placement, and NotAllowedError -> Web Speech fallback
+    // 2. Greeting deduplication, NO TTS on static greeting, audio unlock on click, and NotAllowedError fallback on actual replies
     rejectPlayWithNotAllowed = true;
     chatBoxEl.innerHTML = '';
     const g1 = makeElement('div');
-    g1.classList.add('message', 'system-msg');
+    g1.classList.add('message', 'system-msg', 'hidden');
     g1.setAttribute('data-greeting', 'true');
     const c1 = registerEl('initial-greeting', 'div');
     g1.appendChild(c1);
     chatBoxEl.appendChild(g1);
     vm.runInContext('userSentMessageInSession = false; greetingSpoken = false; audioUnlocked = false; pendingGreetingText = null;', context);
 
-    context.renderSingleGreeting('Good afternoon, Sir.', { speak: true });
-    context.renderSingleGreeting('Good afternoon, Sir.', { speak: true });
+    const beforeGreetingSpokenCount = spokenUtterances.length;
+    context.renderSingleGreeting('Good afternoon, Sir.');
+    context.renderSingleGreeting('Good afternoon, Sir.');
     assert.equal(chatBoxEl.children.length, 1, 'Greeting rendered twice instead of once');
+    assert.equal(g1.classList.contains('hidden'), false, 'Greeting row should be unhidden after session load');
 
     context.document.dispatchEvent({ type: 'pointerdown', target: chatBoxEl });
-    await new Promise((r) => setTimeout(r, 350));
+    await new Promise((r) => setTimeout(r, 150));
     assert.equal(audioCtxPrimed, 1);
-    assert.ok(spokenUtterances.includes('Good afternoon, Sir.'));
+    // Static initial greeting must NEVER trigger TTS playback!
+    assert.equal(spokenUtterances.length, beforeGreetingSpokenCount);
 
-    const countAfterFirst = spokenUtterances.length;
-    context.document.dispatchEvent({ type: 'touchstart', target: chatBoxEl });
-    await new Promise((r) => setTimeout(r, 50));
-    assert.equal(spokenUtterances.length, countAfterFirst);
+    // Actual assistant replies DO speak cleanly and fall back on NotAllowedError
+    context.handleAssistantResponsePayload({
+        session_id: 'sess-1',
+        session_title: 'Updated Sidebar Title',
+        response: 'Here is your actual reply.',
+        spoken_response: 'Here is your actual reply.',
+    });
+    await new Promise((r) => setTimeout(r, 350));
+    assert.ok(spokenUtterances.includes('Here is your actual reply.'));
+
+    // 2b. Verify 90s timeout & retryable error UI instead of legacy static error
+    assert.equal(vm.runInContext('CHAT_REQUEST_TIMEOUT_MS', context), 90000);
+    failNextChatRequest = true;
+    userInputEl.value = 'Retryable query';
+    await context.sendMessage(false);
+    const errRow = chatBoxEl.children.find((c) => c.classList.contains('retryable-error-msg'));
+    assert.ok(errRow, 'Expected retryable error bubble on timeout/network failure');
+    assert.ok(!errRow.children[0].children[0].textContent.includes('Cannot connect to P.I.X.I.E. core backend.'));
+    const retryBtn = errRow.querySelector('.retry-request-btn');
+    assert.ok(retryBtn && retryBtn.listeners.click && retryBtn.listeners.click.length > 0);
+    await retryBtn.listeners.click[0]();
+    assert.ok(!chatBoxEl.children.some((c) => c.classList.contains('retryable-error-msg')));
+    assert.ok(chatBoxEl.children.some((c) => c.children[0]?.textContent === 'Hello right back!'));
 
     // 3. No raw tool JSON bubbles rendered in /chat responses or session history reload
     chatBoxEl.innerHTML = '';
