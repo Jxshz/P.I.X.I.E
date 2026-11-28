@@ -301,14 +301,16 @@ class AgentCore:
         self.require_confirmation = True
         self.pending_confirmations: dict[str, PendingConfirmation] = {}
         self.pending_storage_challenges: dict[str, PendingStorageChallenge] = {}
+        self._pending_turn_attachments: list[dict[str, Any]] = []
         self.confirmation_lock = threading.Lock()
 
         # Register core tools
         self.tool_registry.register(SystemDiagnosticsTool())
 
-        # Register Phase 9.2 filesystem tools
+        # Register Phase 9.2 filesystem tools & cross-device grab tool
         from backend.tools.filesystem_read import (
             GetFileMetadataTool,
+            GrabFileTool,
             ListDirectoryTool,
             ReadFileTool,
             SearchFilesTool,
@@ -318,6 +320,7 @@ class AgentCore:
         self.tool_registry.register(GetFileMetadataTool())
         self.tool_registry.register(ReadFileTool())
         self.tool_registry.register(SearchFilesTool())
+        self.tool_registry.register(GrabFileTool())
 
         # Register Phase 9.3 filesystem write tools
         from backend.tools.filesystem_write import (
@@ -774,6 +777,7 @@ class AgentCore:
         """
         async with self.context_lock:
             with self.confirmation_lock:
+                self._pending_turn_attachments.clear()
                 pending = self.pending_confirmations.get(confirmation_id)
                 if (
                     pending
@@ -841,6 +845,7 @@ class AgentCore:
                     {"error": "Execution aborted: User rejected the confirmation."}
                 )
 
+            self._collect_attachment_from_tool_result(tool_result_str)
             self._replace_or_append_tool_placeholder(
                 placeholder, pending.tool_call_id, pending.tool_name, tool_result_str
             )
@@ -854,6 +859,7 @@ class AgentCore:
         """
         async with self.context_lock:
             with self.confirmation_lock:
+                self._pending_turn_attachments.clear()
                 pending = self.pending_storage_challenges.get(challenge_id)
                 if (
                     pending
@@ -915,6 +921,7 @@ class AgentCore:
                     )
                     return self._format_storage_challenge_action(requeued)
 
+            self._collect_attachment_from_tool_result(tool_result_str)
             self._replace_or_append_tool_placeholder(
                 placeholder, pending.tool_call_id, pending.tool_name, tool_result_str
             )
@@ -968,6 +975,8 @@ class AgentCore:
         Process the user's intent via memory commands or Groq LLM.
         """
         async with self.context_lock:
+            with self.confirmation_lock:
+                self._pending_turn_attachments.clear()
             # Phase 8.3/8.4: Memory Command Detection & UX Formatting (Application Control Path)
             if self.memory_command_parser and self.memory_command_executor:
                 cmd = self.memory_command_parser.parse(user_input)
@@ -1043,6 +1052,7 @@ class AgentCore:
         Internal loop to run inference.
         """
         max_iterations = 3
+        seen_tool_calls: dict[tuple[str, str], str] = {}
 
         for iteration in range(max_iterations):
             try:
@@ -1163,6 +1173,31 @@ class AgentCore:
                         )
                         continue
 
+                    dedup_key = self._canonicalize_tool_call_key(name, arguments)
+                    if dedup_key in seen_tool_calls:
+                        dedup_payload = json.dumps(
+                            {
+                                "status": "deduplicated",
+                                "message": (
+                                    f"Identical '{name}' call already executed in this turn. "
+                                    "Do not repeat the tool call; answer the user directly."
+                                ),
+                            }
+                        )
+                        self.conversation_history.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": name,
+                                "content": dedup_payload,
+                            }
+                        )
+                        tool_meta = json.dumps({"tool_call_id": tc.id, "name": name})
+                        self._persist_message(
+                            "tool", dedup_payload, tool_calls_json=tool_meta
+                        )
+                        continue
+
                     try:
                         tool_result_str = await asyncio.to_thread(
                             self.tool_registry.execute_tool,
@@ -1172,6 +1207,8 @@ class AgentCore:
                             session_id=self.session_id,
                             storage_unlock_token=storage_unlock_token,
                         )
+                        seen_tool_calls[dedup_key] = tool_result_str
+                        self._collect_attachment_from_tool_result(tool_result_str)
                         self.conversation_history.append(
                             {
                                 "role": "tool",
@@ -1242,6 +1279,50 @@ class AgentCore:
         display_msg = format_display_response(msg)
         spoken_msg = generate_spoken_response(msg)
         return display_msg, spoken_msg, None
+
+    def pop_turn_attachments(self) -> list[dict[str, Any]]:
+        """Returns and clears attachments generated during the latest turn."""
+        with self.confirmation_lock:
+            items = list(self._pending_turn_attachments)
+            self._pending_turn_attachments.clear()
+            return items
+
+    def _collect_attachment_from_tool_result(self, tool_result_str: str) -> None:
+        try:
+            parsed = json.loads(tool_result_str)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(parsed, dict) or parsed.get("status") != "success":
+            return
+        data = parsed.get("data")
+        if not isinstance(data, dict):
+            return
+        attachment = data.get("attachment")
+        if not isinstance(attachment, dict) or not attachment.get("id"):
+            return
+        with self.confirmation_lock:
+            existing_ids = {a.get("id") for a in self._pending_turn_attachments}
+            if attachment["id"] not in existing_ids:
+                self._pending_turn_attachments.append(attachment)
+
+    @staticmethod
+    def _canonicalize_tool_call_key(tool_name: str, arguments: str) -> tuple[str, str]:
+        try:
+            parsed = json.loads(arguments) if arguments else {}
+        except (TypeError, ValueError):
+            return tool_name, (arguments or "").strip()
+        if isinstance(parsed, dict):
+            normalized = dict(parsed)
+            if "device_id" in normalized and "target_device" not in normalized:
+                normalized["target_device"] = normalize_storage_device_id(
+                    normalized.pop("device_id")
+                )
+            elif "target_device" in normalized:
+                normalized["target_device"] = normalize_storage_device_id(
+                    normalized["target_device"]
+                )
+            return tool_name, json.dumps(normalized, sort_keys=True)
+        return tool_name, json.dumps(parsed, sort_keys=True)
 
     def clear_context(self):
         """Reset the conversation context and clear pending confirmations for active session."""

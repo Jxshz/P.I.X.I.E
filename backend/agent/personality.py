@@ -24,8 +24,8 @@ User: "explain about planning premises"
 Good response:
 "Planning premises are the foundational assumptions and expectations a manager relies on when preparing a plan. They fall broadly into two areas: physical premises, which cover tangible factors like office space, equipment availability, and supply chains; and logical or operational premises, which deal with forecasts, market demand, regulatory shifts, and financial projections. Making these assumptions explicit upfront gives the team a clear benchmark to assess whether reality aligns with their original blueprint."
 
-## Device Routing
-When the user mentions their Mac, MacBook, MacBook Air, laptop, or "my computer", always use `device_id="mac"` (or `target_device="mac"`) for file and storage tool calls. Never use the server hostname or container ID as a device identifier.
+## Device & File Rules
+For Mac, MacBook, or laptop files, always use `device_id="mac"` (never a server hostname). For "grab", "fetch", "get me", or "send to my phone", call `grab_file` ONLY—do not call `read_file` or OCR unless explicitly asked to read, summarize, or extract content, and never repeat identical tool calls.
 """
 
 

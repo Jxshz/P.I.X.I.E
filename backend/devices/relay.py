@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import WebSocket
 
 DEFAULT_RELAY_TIMEOUT_SECONDS = 15.0
+DEFAULT_TRANSFER_TIMEOUT_SECONDS = 30.0
 DEFAULT_HEARTBEAT_SECONDS = 25.0
 
 _BUILTIN_DEVICE_ALIASES: dict[str, str] = {
@@ -138,6 +139,22 @@ def normalize_storage_device_id(device_id: Any = None) -> str:
         return device_relay.normalize(cleaned)
     except (TypeError, ValueError):
         return "mac"
+
+
+def normalize_remote_storage_path(path_value: Any) -> str:
+    """
+    Normalizes remote directory/path inputs so '/', '', '~', '~/', or None resolve
+    to the device worker root ('.') instead of scanning system '/' or failing out-of-root.
+    """
+    if path_value is None:
+        return "."
+    cleaned = str(path_value).strip()
+    if cleaned in ("", ".", "/", "~", "~/"):
+        return "."
+    if cleaned.startswith("~/"):
+        stripped = cleaned[2:].lstrip("/")
+        return stripped or "."
+    return cleaned
 
 
 def should_default_to_mac_relay() -> bool:

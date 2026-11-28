@@ -2,6 +2,8 @@ const chatBox = document.getElementById('chat-box');
 const userInput = document.getElementById('user-input');
 const sendBtn = document.getElementById('send-btn');
 const micBtn = document.getElementById('mic-btn');
+const attachFileBtn = document.getElementById('attach-file-btn');
+const fileUploadInput = document.getElementById('file-upload-input');
 const statusSpan = document.getElementById('agent-status');
 
 const SERVER_URL_STORAGE_KEY = 'pixie_server_url';
@@ -590,10 +592,150 @@ function sanitizeAssistantText(text) {
     return text;
 }
 
+function formatAttachmentBytes(sizeBytes) {
+    const bytes = Number(sizeBytes) || 0;
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function buildTransferUrl(attachment, inline = false) {
+    const rawUrl = String((attachment && attachment.download_url) || '');
+    const fullBase = /^https?:\/\//i.test(rawUrl)
+        ? rawUrl
+        : `${API_BASE}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`;
+    const params = [];
+    if (inline) params.push('inline=1');
+    if (attachment && attachment.token) {
+        params.push(`token=${encodeURIComponent(attachment.token)}`);
+    }
+    if (!params.length) return fullBase;
+    const sep = fullBase.includes('?') ? '&' : '?';
+    return `${fullBase}${sep}${params.join('&')}`;
+}
+
+async function triggerAttachmentDownload(attachment, btnEl = null) {
+    if (!attachment || !attachment.download_url) return;
+    const filename = attachment.filename || 'download';
+    const rawUrl = String(attachment.download_url);
+    const fullUrl = /^https?:\/\//i.test(rawUrl)
+        ? rawUrl
+        : `${API_BASE}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`;
+    const originalLabel = btnEl ? btnEl.textContent : '';
+    if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = 'Downloading...';
+    }
+    try {
+        const res = await apiFetch(fullUrl, { timeoutMs: CHAT_REQUEST_TIMEOUT_MS }, false);
+        if (!res.ok) throw new Error(`Download failed (${res.status})`);
+        const blob = await res.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = blobUrl;
+        anchor.download = filename;
+        if (typeof anchor.style === 'object') {
+            anchor.style.display = 'none';
+        }
+        if (document.body && typeof document.body.appendChild === 'function') {
+            document.body.appendChild(anchor);
+        }
+        if (typeof anchor.click === 'function') {
+            anchor.click();
+        }
+        setTimeout(() => {
+            if (typeof anchor.remove === 'function') anchor.remove();
+            URL.revokeObjectURL(blobUrl);
+        }, 1500);
+    } catch (_) {
+        const fallbackAnchor = document.createElement('a');
+        fallbackAnchor.href = buildTransferUrl(attachment, false);
+        fallbackAnchor.download = filename;
+        fallbackAnchor.target = '_blank';
+        if (typeof fallbackAnchor.click === 'function') {
+            fallbackAnchor.click();
+        }
+    } finally {
+        if (btnEl) {
+            btnEl.disabled = false;
+            btnEl.textContent = originalLabel || 'Download / Save to Phone';
+        }
+    }
+}
+
+function buildAttachmentsContainer(attachments) {
+    if (!Array.isArray(attachments) || attachments.length === 0) return null;
+    const listEl = document.createElement('div');
+    listEl.classList.add('attachment-list');
+
+    attachments.forEach(att => {
+        if (!att || !att.download_url) return;
+        const mime = String(att.mime_type || '').toLowerCase();
+        const isImage = mime.startsWith('image/');
+
+        const card = document.createElement('div');
+        card.classList.add('attachment-card');
+
+        if (isImage) {
+            const frame = document.createElement('div');
+            frame.classList.add('attachment-preview-frame');
+            const img = document.createElement('img');
+            img.classList.add('attachment-preview-img');
+            img.alt = att.filename || 'Image attachment';
+            img.loading = 'lazy';
+            img.src = buildTransferUrl(att, true);
+            apiFetch(buildTransferUrl(att, true), {}, false)
+                .then(r => (r.ok ? r.blob() : null))
+                .then(blob => {
+                    if (blob && blob.size > 0) {
+                        img.src = URL.createObjectURL(blob);
+                    }
+                })
+                .catch(() => {});
+            frame.appendChild(img);
+            card.appendChild(frame);
+        }
+
+        const metaRow = document.createElement('div');
+        metaRow.classList.add('attachment-meta-row');
+
+        const infoDiv = document.createElement('div');
+        infoDiv.classList.add('attachment-file-info');
+
+        const nameEl = document.createElement('span');
+        nameEl.classList.add('attachment-filename');
+        nameEl.textContent = att.filename || 'file';
+
+        const sizeEl = document.createElement('span');
+        sizeEl.classList.add('attachment-filesize');
+        sizeEl.textContent = formatAttachmentBytes(att.size_bytes);
+
+        infoDiv.appendChild(nameEl);
+        infoDiv.appendChild(sizeEl);
+
+        const dlBtn = document.createElement('button');
+        dlBtn.type = 'button';
+        dlBtn.classList.add('action-btn', 'attachment-download-btn');
+        dlBtn.textContent = isImage ? 'Download / Save to Phone' : 'Download';
+        dlBtn.addEventListener('click', () => {
+            triggerAttachmentDownload(att, dlBtn);
+        });
+
+        metaRow.appendChild(infoDiv);
+        metaRow.appendChild(dlBtn);
+        card.appendChild(metaRow);
+        listEl.appendChild(card);
+    });
+
+    return listEl.children.length > 0 ? listEl : null;
+}
+
 function appendMessage(text, sender, options = {}) {
     if (!chatBox) return null;
+    const attachments = Array.isArray(options.attachments) ? options.attachments : [];
+    const hasAttachments = attachments.length > 0;
     const displayText = sender === 'user' ? text : sanitizeAssistantText(text);
-    if (sender !== 'user' && !String(displayText || '').trim()) {
+    if (sender !== 'user' && !String(displayText || '').trim() && !hasAttachments) {
         return null;
     }
 
@@ -619,7 +761,14 @@ function appendMessage(text, sender, options = {}) {
 
     const contentDiv = document.createElement('div');
     contentDiv.classList.add('message-content');
-    contentDiv.textContent = displayText;
+    contentDiv.textContent = displayText || (hasAttachments ? 'File ready for download.' : '');
+
+    if (hasAttachments && sender !== 'user') {
+        const attachmentEl = buildAttachmentsContainer(attachments);
+        if (attachmentEl) {
+            contentDiv.appendChild(attachmentEl);
+        }
+    }
 
     msgDiv.appendChild(contentDiv);
 
@@ -1564,9 +1713,10 @@ function handleAssistantResponsePayload(data, sessionId = currentSessionId) {
         refreshSessionSidebar();
     }
 
+    const attachments = Array.isArray(data.attachments) ? data.attachments : [];
     const safeResponse = data.response ? sanitizeAssistantText(data.response) : '';
-    if (safeResponse) {
-        appendMessage(safeResponse, 'system');
+    if (safeResponse || attachments.length > 0) {
+        appendMessage(safeResponse, 'system', { attachments });
     }
 
     if (data.action_required === 'PASSCODE_REQUIRED') {
@@ -1988,6 +2138,74 @@ userInput.addEventListener('keypress', (e) => {
         sendMessage(false);
     }
 });
+
+async function uploadSelectedFileToMac(file) {
+    if (!file) return;
+    userSentMessageInSession = true;
+    pendingGreetingText = null;
+    appendMessage(`Send file to Mac: ${file.name} (${formatAttachmentBytes(file.size)})`, 'user');
+    setStatus('PROCESSING');
+    if (attachFileBtn) attachFileBtn.disabled = true;
+
+    try {
+        const formData = new FormData();
+        formData.append('file', file, file.name);
+        formData.append('target_device', 'mac');
+        formData.append('destination_dir', 'Downloads');
+
+        const res = await apiFetch(
+            `${API_BASE}/files/upload-to-device`,
+            {
+                method: 'POST',
+                body: formData,
+                timeoutMs: CHAT_REQUEST_TIMEOUT_MS
+            }
+        );
+
+        let payload = null;
+        try {
+            payload = await res.json();
+        } catch (_) {
+            payload = null;
+        }
+
+        if (!res.ok) {
+            const detail = (payload && payload.detail) || `Upload failed with status ${res.status}`;
+            throw new Error(detail);
+        }
+
+        const savedName = (payload && payload.filename) || file.name;
+        const sizeLabel = formatAttachmentBytes((payload && payload.size_bytes) || file.size);
+        appendMessage(
+            `Saved '${savedName}' (${sizeLabel}) to ~/Downloads on your Mac.`,
+            'system'
+        );
+        setStatus('IDLE');
+    } catch (err) {
+        console.error('File upload to Mac failed:', err);
+        setStatus('ERROR');
+        appendMessage(
+            `Failed to send '${file.name}' to your Mac: ${err && err.message ? err.message : 'Connection failed.'}`,
+            'system'
+        );
+        setTimeout(() => setStatus('IDLE'), 2000);
+    } finally {
+        if (attachFileBtn) attachFileBtn.disabled = false;
+        if (fileUploadInput) fileUploadInput.value = '';
+    }
+}
+
+if (attachFileBtn && fileUploadInput) {
+    attachFileBtn.addEventListener('click', () => {
+        fileUploadInput.click();
+    });
+    fileUploadInput.addEventListener('change', (e) => {
+        const files = e && e.target && e.target.files;
+        if (files && files[0]) {
+            uploadSelectedFileToMac(files[0]);
+        }
+    });
+}
 
 // --------------------------------------------------
 // Usage Dashboard Logic

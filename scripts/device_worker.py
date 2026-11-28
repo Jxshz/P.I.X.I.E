@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import binascii
 import datetime
 import fnmatch
 import inspect
 import json
+import mimetypes
 import os
 import platform
 import re
@@ -30,8 +33,24 @@ except ImportError:  # pragma: no cover
 MAX_LIST_ENTRIES = 100
 MAX_READ_SIZE = 50 * 1024
 MAX_WRITE_SIZE = 500 * 1024
+MAX_TRANSFER_BYTES = 15 * 1024 * 1024
+MAX_WS_FRAME_BYTES = 24 * 1024 * 1024
 MAX_SEARCH_RESULTS = 50
 MAX_SEARCH_DEPTH = 5
+
+HEAVY_SKIP_DIRS = frozenset(
+    {
+        "library",
+        ".venv",
+        "venv",
+        "node_modules",
+        ".git",
+        "__pycache__",
+        ".trash",
+        ".cache",
+        "applications",
+    }
+)
 
 
 class DeviceWorkerError(Exception):
@@ -54,7 +73,8 @@ def is_termux_environment() -> bool:
 def get_device_root() -> Path:
     """
     Returns the sandboxed filesystem root for this device worker.
-    Defaults to /storage/emulated/0 on Android Termux and ~/Documents on macOS.
+    Defaults to /storage/emulated/0 on Android Termux and the user's home directory
+    (~ on macOS, avoiding heavy system dirs during search).
     """
     env_root = os.getenv("PIXIE_DEVICE_ROOT", "").strip()
     if env_root:
@@ -63,9 +83,7 @@ def get_device_root() -> Path:
     if is_termux_environment() and platform.system().lower() != "darwin":
         return Path("/storage/emulated/0").resolve()
 
-    docs = Path("~/Documents").expanduser().resolve()
-    docs.mkdir(parents=True, exist_ok=True)
-    return docs
+    return Path.home().resolve()
 
 
 def default_device_id() -> str:
@@ -125,16 +143,32 @@ def is_sensitive_path(path: Path) -> bool:
     return any(fnmatch.fnmatch(name, pattern) for pattern in sensitive_patterns)
 
 
+def normalize_worker_path(path_value: Any) -> str:
+    """
+    Normalizes path/directory arguments so '/', '', '~', '~/', or None resolve
+    to the device worker root ('.') instead of scanning system '/' or failing out-of-root.
+    """
+    if path_value is None:
+        return "."
+    cleaned = str(path_value).strip()
+    if cleaned in ("", ".", "/", "~", "~/"):
+        return "."
+    if cleaned.startswith("~/"):
+        stripped = cleaned[2:].lstrip("/")
+        return stripped or "."
+    return cleaned
+
+
 def resolve_and_validate_path(
-    path_str: str, *, root: Path | None = None, check_sensitive: bool = True
+    path_str: Any, *, root: Path | None = None, check_sensitive: bool = True
 ) -> Path:
     allowed_root = (root or get_device_root()).resolve()
-    expanded = os.path.expanduser(path_str or "")
+    normalized = normalize_worker_path(path_str)
 
-    if os.path.isabs(expanded):
-        target_path = Path(expanded).resolve()
+    if os.path.isabs(normalized):
+        target_path = Path(normalized).resolve()
     else:
-        target_path = (allowed_root / expanded).resolve()
+        target_path = (allowed_root / normalized).resolve()
 
     try:
         target_path.relative_to(allowed_root)
@@ -154,7 +188,12 @@ def resolve_and_validate_path(
 
 
 def _list_directory(payload: dict[str, Any], root: Path) -> list[dict[str, Any]]:
-    path_str = str(payload.get("path", ""))
+    raw_path = (
+        payload.get("path")
+        if payload.get("path") is not None
+        else payload.get("directory")
+    )
+    path_str = normalize_worker_path(raw_path)
     include_hidden = bool(payload.get("include_hidden", False))
     target = resolve_and_validate_path(path_str, root=root)
 
@@ -201,7 +240,7 @@ def _list_directory(payload: dict[str, Any], root: Path) -> list[dict[str, Any]]
 
 
 def _get_file_metadata(payload: dict[str, Any], root: Path) -> dict[str, Any]:
-    path_str = str(payload.get("path", ""))
+    path_str = normalize_worker_path(payload.get("path"))
     target = resolve_and_validate_path(path_str, root=root)
 
     if not target.exists():
@@ -227,7 +266,7 @@ def _get_file_metadata(payload: dict[str, Any], root: Path) -> dict[str, Any]:
 
 
 def _read_file(payload: dict[str, Any], root: Path) -> str:
-    path_str = str(payload.get("path", ""))
+    path_str = normalize_worker_path(payload.get("path"))
     target = resolve_and_validate_path(path_str, root=root)
 
     if not target.exists():
@@ -260,8 +299,25 @@ def _read_file(payload: dict[str, Any], root: Path) -> str:
         ) from exc
 
 
+def _normalize_fuzzy_name(value: str) -> str:
+    unescaped = re.sub(r"\\(.)", r"\1", value)
+    return re.sub(r"[\s_-]+", "", unescaped).lower()
+
+
+def _matches_filename(fname: str, pattern: re.Pattern[str], norm_query: str) -> bool:
+    return bool(
+        pattern.search(fname)
+        or (norm_query and norm_query in _normalize_fuzzy_name(fname))
+    )
+
+
 def _search_files(payload: dict[str, Any], root: Path) -> dict[str, Any]:
-    path_str = str(payload.get("path", ""))
+    raw_path = (
+        payload.get("path")
+        if payload.get("path") is not None
+        else payload.get("directory")
+    )
+    path_str = normalize_worker_path(raw_path)
     query = str(payload.get("query", ""))
     include_hidden = bool(payload.get("include_hidden", False))
 
@@ -272,11 +328,12 @@ def _search_files(payload: dict[str, Any], root: Path) -> dict[str, Any]:
         raise DeviceWorkerError("not_a_directory", f"'{path_str}' is not a directory.")
 
     try:
-        pattern = re.compile(query)
+        pattern = re.compile(query, re.IGNORECASE)
     except re.error as exc:
         raise DeviceWorkerError(
             "invalid_query", f"Invalid regex query: {exc!s}"
         ) from exc
+    norm_query = _normalize_fuzzy_name(query)
 
     results: list[str] = []
     target_parts_len = len(target.resolve().parts)
@@ -286,8 +343,12 @@ def _search_files(payload: dict[str, Any], root: Path) -> dict[str, Any]:
             if depth >= MAX_SEARCH_DEPTH:
                 dirs[:] = []
                 continue
-            if not include_hidden:
-                dirs[:] = [d for d in dirs if not d.startswith(".")]
+            dirs[:] = [
+                d
+                for d in dirs
+                if d.lower() not in HEAVY_SKIP_DIRS
+                and (include_hidden or not d.startswith("."))
+            ]
 
             safe_dirs: list[str] = []
             for d in dirs:
@@ -301,7 +362,7 @@ def _search_files(payload: dict[str, Any], root: Path) -> dict[str, Any]:
             for fname in files:
                 if not include_hidden and fname.startswith("."):
                     continue
-                if pattern.search(fname):
+                if _matches_filename(fname, pattern, norm_query):
                     full_path = Path(walk_root) / fname
                     try:
                         validated = resolve_and_validate_path(str(full_path), root=root)
@@ -316,6 +377,96 @@ def _search_files(payload: dict[str, Any], root: Path) -> dict[str, Any]:
     except PermissionError:
         pass
     return {"results": results}
+
+
+def _fetch_file(payload: dict[str, Any], root: Path) -> dict[str, Any]:
+    path_str = normalize_worker_path(payload.get("path", ""))
+    target = resolve_and_validate_path(path_str, root=root)
+
+    if not target.exists():
+        raise DeviceWorkerError("not_found", f"File '{path_str}' does not exist.")
+    if not target.is_file():
+        raise DeviceWorkerError("not_a_file", f"'{path_str}' is not a file.")
+
+    try:
+        stat = target.stat()
+        if stat.st_size > MAX_TRANSFER_BYTES:
+            raise DeviceWorkerError(
+                "file_too_large",
+                f"File '{path_str}' is {stat.st_size} bytes, exceeding the 15 MB transfer limit.",
+            )
+        raw_bytes = target.read_bytes()
+    except PermissionError as exc:
+        raise DeviceWorkerError(
+            "permission_denied", f"Permission denied fetching '{path_str}'."
+        ) from exc
+    except OSError as exc:
+        raise DeviceWorkerError("os_error", f"Failed to read file: {exc!s}") from exc
+
+    if len(raw_bytes) > MAX_TRANSFER_BYTES:
+        raise DeviceWorkerError(
+            "file_too_large",
+            f"File '{path_str}' exceeds the 15 MB transfer limit.",
+        )
+
+    mime_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+    return {
+        "filename": target.name,
+        "path": str(target.relative_to(root)),
+        "mime_type": mime_type,
+        "size_bytes": len(raw_bytes),
+        "content_base64": base64.b64encode(raw_bytes).decode("ascii"),
+    }
+
+
+def _write_binary_file(payload: dict[str, Any], root: Path) -> dict[str, Any]:
+    raw_filename = str(payload.get("filename", "")).strip()
+    safe_filename = Path(raw_filename).name if raw_filename else ""
+    if not safe_filename or safe_filename in (".", ".."):
+        raise DeviceWorkerError("invalid_arguments", "A valid filename is required.")
+
+    dest_dir = normalize_worker_path(payload.get("destination_dir", "Downloads"))
+    rel_dest = (
+        safe_filename if dest_dir == "." else f"{dest_dir.rstrip('/')}/{safe_filename}"
+    )
+    target = resolve_and_validate_path(rel_dest, root=root)
+
+    if target.is_dir():
+        raise DeviceWorkerError(
+            "is_directory", f"'{rel_dest}' is a directory, not a file."
+        )
+
+    raw_b64 = payload.get("content_base64", "")
+    if not isinstance(raw_b64, str):
+        raise DeviceWorkerError("invalid_arguments", "content_base64 must be a string.")
+    try:
+        raw_bytes = base64.b64decode(raw_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise DeviceWorkerError(
+            "invalid_arguments", f"Invalid base64 data: {exc!s}"
+        ) from exc
+
+    if len(raw_bytes) > MAX_TRANSFER_BYTES:
+        raise DeviceWorkerError(
+            "file_too_large",
+            f"Upload exceeds 15 MB limit ({len(raw_bytes)} bytes).",
+        )
+
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw_bytes)
+        return {
+            "saved_path": str(target),
+            "relative_path": str(target.relative_to(root)),
+            "filename": target.name,
+            "size_bytes": len(raw_bytes),
+        }
+    except PermissionError as exc:
+        raise DeviceWorkerError(
+            "permission_denied", f"Permission denied writing '{rel_dest}'."
+        ) from exc
+    except OSError as exc:
+        raise DeviceWorkerError("os_error", f"Failed to write file: {exc!s}") from exc
 
 
 def _write_file(payload: dict[str, Any], root: Path) -> dict[str, str]:
@@ -431,7 +582,10 @@ _ACTION_HANDLERS = {
     "get_file_metadata": _get_file_metadata,
     "read_file": _read_file,
     "search_files": _search_files,
+    "fetch_file": _fetch_file,
+    "grab_file": _fetch_file,
     "write_file": _write_file,
+    "write_binary_file": _write_binary_file,
     "create_directory": _create_directory,
     "move_file": _move_file,
     "delete_file": _delete_file,
@@ -511,7 +665,11 @@ def build_ws_url(cloud_url: str, device_id: str) -> str:
 
 
 def _connect_kwargs(api_token: str | None) -> dict[str, Any]:
-    kwargs: dict[str, Any] = {"ping_interval": 20, "ping_timeout": 10}
+    kwargs: dict[str, Any] = {
+        "ping_interval": 20,
+        "ping_timeout": 10,
+        "max_size": MAX_WS_FRAME_BYTES,
+    }
     if not api_token:
         return kwargs
     headers = {"Authorization": f"Bearer {api_token}"}

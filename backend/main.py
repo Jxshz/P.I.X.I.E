@@ -1,10 +1,14 @@
 import asyncio
+import base64
 import hmac
+import importlib.util
 import io
 import os
 import sqlite3
 import time
 from contextlib import asynccontextmanager
+from email.parser import BytesParser
+from email.policy import default as email_default_policy
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -18,7 +22,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 try:
@@ -30,7 +34,15 @@ from backend.agent.core import RateLimitException, sanitize_assistant_response
 from backend.agent.personality import generate_spoken_response
 from backend.agent.session_manager import SessionManager
 from backend.automation.scheduler import TriggerScheduler
-from backend.devices.relay import DEFAULT_HEARTBEAT_SECONDS, device_relay
+from backend.devices.relay import (
+    DEFAULT_HEARTBEAT_SECONDS,
+    DEFAULT_TRANSFER_TIMEOUT_SECONDS,
+    DeviceOfflineError,
+    DeviceRelayError,
+    device_relay,
+    normalize_remote_storage_path,
+    normalize_storage_device_id,
+)
 from backend.security.kill_switch import (
     is_killed,
     reset_kill_switch,
@@ -50,6 +62,8 @@ from backend.security.passcode import (
 )
 from backend.storage.automation_store import AutomationStore
 from backend.storage.execution_store import ExecutionStore
+from backend.tools.file_transfer import MAX_TRANSFER_BYTES, transfer_store
+from backend.tools.filesystem_read import is_sensitive_path
 
 # from backend.automation.worker import AutomationWorker  # removed (Phase 11.5 cleanup)
 
@@ -152,14 +166,27 @@ async def enforce_api_token_auth(request: Request, call_next):
     if expected_token and not _is_auth_exempt(request.method, request.url.path):
         auth_header = request.headers.get("Authorization", "")
         scheme, _, provided_token = auth_header.partition(" ")
-        if (
-            scheme.lower() != "bearer"
-            or not provided_token
-            or not hmac.compare_digest(
+        has_valid_bearer = (
+            scheme.lower() == "bearer"
+            and bool(provided_token)
+            and hmac.compare_digest(
                 provided_token.encode("utf-8"),
                 expected_token.encode("utf-8"),
             )
+        )
+        has_valid_transfer_token = False
+        if (
+            not has_valid_bearer
+            and request.method in ("GET", "HEAD")
+            and request.url.path.startswith("/files/transfer/")
         ):
+            tid = request.url.path.removeprefix("/files/transfer/").strip("/")
+            dl_token = request.query_params.get("token", "").strip()
+            has_valid_transfer_token = transfer_store.verify_download_token(
+                tid, dl_token
+            )
+
+        if not has_valid_bearer and not has_valid_transfer_token:
             return JSONResponse(
                 status_code=401,
                 content={"detail": "Unauthorized"},
@@ -199,6 +226,15 @@ class PasscodeChallenge(BaseModel):
     session_id: str | None = None
 
 
+class AttachmentPayload(BaseModel):
+    id: str
+    filename: str
+    mime_type: str
+    size_bytes: int
+    download_url: str
+    token: str | None = None
+
+
 class ChatResponse(BaseModel):
     response: str
     spoken_response: str | None = None
@@ -209,6 +245,7 @@ class ChatResponse(BaseModel):
     session_id: str | None = None
     session_title: str | None = None
     title: str | None = None
+    attachments: list[AttachmentPayload] | None = None
 
 
 class ConfirmRequest(BaseModel):
@@ -296,6 +333,17 @@ def _build_chat_response(
     )
     session_meta = session_manager.session_store.get_session(session_id)
     session_title = session_meta.get("title") if session_meta else None
+    active_agent = session_manager.get_session(session_id)
+    raw_attachments = (
+        active_agent.pop_turn_attachments()
+        if active_agent and hasattr(active_agent, "pop_turn_attachments")
+        else []
+    )
+    attachments = (
+        [AttachmentPayload(**item) for item in raw_attachments]
+        if raw_attachments
+        else None
+    )
     if (
         isinstance(action_required, dict)
         and action_required.get("action_required") == "PASSCODE_REQUIRED"
@@ -317,6 +365,7 @@ def _build_chat_response(
             session_id=session_id,
             session_title=session_title,
             title=session_title,
+            attachments=attachments,
         )
     return ChatResponse(
         response=safe_response,
@@ -325,6 +374,7 @@ def _build_chat_response(
         session_id=session_id,
         session_title=session_title,
         title=session_title,
+        attachments=attachments,
     )
 
 
@@ -906,6 +956,150 @@ def _get_relay_heartbeat_seconds() -> float:
         except ValueError:
             pass
     return DEFAULT_HEARTBEAT_SECONDS
+
+
+def _parse_multipart_with_stdlib(
+    content_type: str, raw_body: bytes
+) -> tuple[str | None, bytes | None, str, str]:
+    header_bytes = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode(
+        "latin-1", errors="replace"
+    )
+    msg = BytesParser(policy=email_default_policy).parsebytes(header_bytes + raw_body)
+    if not msg.is_multipart():
+        raise HTTPException(status_code=400, detail="Expected multipart/form-data.")
+
+    filename: str | None = None
+    file_bytes: bytes | None = None
+    target_device = "mac"
+    destination_dir = "Downloads"
+
+    for part in msg.iter_parts():
+        field_name = part.get_param("name", header="content-disposition")
+        payload = part.get_payload(decode=True)
+        if field_name == "file":
+            filename = part.get_filename() or "uploaded_file"
+            file_bytes = payload if payload is not None else b""
+        elif field_name == "target_device" and payload is not None:
+            target_device = payload.decode("utf-8", errors="replace").strip() or "mac"
+        elif field_name == "destination_dir" and payload is not None:
+            destination_dir = (
+                payload.decode("utf-8", errors="replace").strip() or "Downloads"
+            )
+    return filename, file_bytes, target_device, destination_dir
+
+
+async def _extract_upload_fields(
+    raw_request: Request,
+) -> tuple[str, bytes, str, str]:
+    content_type = raw_request.headers.get("content-type", "")
+    if "multipart/form-data" not in content_type.lower():
+        raise HTTPException(
+            status_code=400, detail="Request must use multipart/form-data."
+        )
+
+    if importlib.util.find_spec("multipart") is not None:
+        form = await raw_request.form()
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            raise HTTPException(status_code=400, detail="Missing 'file' form field.")
+        raw_bytes = await upload.read()
+        filename = getattr(upload, "filename", None) or "uploaded_file"
+        target_device = str(form.get("target_device") or "mac")
+        destination_dir = str(form.get("destination_dir") or "Downloads")
+    else:
+        raw_body = await raw_request.body()
+        filename, raw_bytes, target_device, destination_dir = (
+            _parse_multipart_with_stdlib(content_type, raw_body)
+        )
+        if raw_bytes is None:
+            raise HTTPException(status_code=400, detail="Missing 'file' form field.")
+
+    safe_name = Path(str(filename or "")).name
+    if not safe_name or safe_name in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid upload filename.")
+    if len(raw_bytes) > MAX_TRANSFER_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File exceeds {MAX_TRANSFER_BYTES // (1024 * 1024)} MB upload limit.",
+        )
+
+    norm_device = normalize_storage_device_id(target_device)
+    norm_dest = normalize_remote_storage_path(destination_dir or "Downloads")
+    if ".." in Path(norm_dest.replace("\\", "/")).parts:
+        raise HTTPException(status_code=403, detail="Invalid destination directory.")
+    rel_check = Path(safe_name) if norm_dest == "." else Path(norm_dest) / safe_name
+    if is_sensitive_path(rel_check):
+        raise HTTPException(
+            status_code=403, detail="Restricted filename or destination path."
+        )
+    return safe_name, raw_bytes, norm_device, norm_dest
+
+
+@app.api_route("/files/transfer/{transfer_id}", methods=["GET", "HEAD"])
+async def download_transfer_file(transfer_id: str, inline: int = 0):
+    """Serves a temporarily cached transferred file with proper MIME type and download disposition."""
+    found = transfer_store.get(transfer_id)
+    if found is None:
+        raise HTTPException(
+            status_code=404, detail="Transfer file not found or expired."
+        )
+    record, raw_bytes = found
+    safe_filename = record.filename.replace('"', "")
+    disposition = "inline" if inline else "attachment"
+    return Response(
+        content=raw_bytes,
+        media_type=record.mime_type,
+        headers={
+            "Content-Disposition": f'{disposition}; filename="{safe_filename}"',
+            "Content-Length": str(len(raw_bytes)),
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.post("/files/upload-to-device")
+async def upload_file_to_device(raw_request: Request):
+    """
+    Accepts multipart/form-data (file, target_device='mac', destination_dir='Downloads')
+    and relays the binary bytes over WebSocket to the connected device worker.
+    """
+    filename, raw_bytes, norm_device, norm_dest = await _extract_upload_fields(
+        raw_request
+    )
+    payload = {
+        "filename": filename,
+        "destination_dir": norm_dest,
+        "content_base64": base64.b64encode(raw_bytes).decode("ascii"),
+    }
+    try:
+        worker_res = await device_relay.send_request(
+            norm_device,
+            "write_binary_file",
+            payload,
+            timeout_seconds=DEFAULT_TRANSFER_TIMEOUT_SECONDS,
+        )
+    except DeviceOfflineError as exc:
+        raise HTTPException(status_code=503, detail=exc.message) from exc
+    except DeviceRelayError as exc:
+        status_code = 403 if exc.code == "permission_denied" else 400
+        raise HTTPException(status_code=status_code, detail=exc.message) from exc
+
+    return {
+        "status": "uploaded",
+        "device": norm_device,
+        "filename": worker_res.get("filename", filename)
+        if isinstance(worker_res, dict)
+        else filename,
+        "destination_dir": norm_dest,
+        "relative_path": worker_res.get("relative_path")
+        if isinstance(worker_res, dict)
+        else None,
+        "saved_path": worker_res.get("saved_path")
+        if isinstance(worker_res, dict)
+        else None,
+        "size_bytes": len(raw_bytes),
+    }
 
 
 @app.websocket("/ws/device/{device_id}")

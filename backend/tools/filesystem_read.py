@@ -1,5 +1,8 @@
+import base64
+import binascii
 import datetime
 import fnmatch
+import mimetypes
 import os
 import re
 from pathlib import Path
@@ -7,14 +10,36 @@ from typing import Any
 
 from backend.devices.relay import (
     DEFAULT_RELAY_TIMEOUT_SECONDS,
+    DEFAULT_TRANSFER_TIMEOUT_SECONDS,
     DeviceRelayError,
     device_relay,
+    normalize_remote_storage_path,
     normalize_storage_device_id,
     should_default_to_mac_relay,
 )
 from backend.tools.base import BaseTool
 from backend.tools.execution import ActionExecutionError, ExecutionContext
+from backend.tools.file_transfer import MAX_TRANSFER_BYTES, transfer_store
 from backend.tools.permissions import PermissionLevel
+
+HEAVY_SKIP_DIRS = frozenset(
+    {
+        "library",
+        ".venv",
+        "venv",
+        "node_modules",
+        ".git",
+        "__pycache__",
+        ".trash",
+        ".cache",
+        "applications",
+    }
+)
+
+
+def _normalize_fuzzy_name(value: str) -> str:
+    unescaped = re.sub(r"\\(.)", r"\1", value)
+    return re.sub(r"[\s_-]+", "", unescaped).lower()
 
 
 def get_allowed_root() -> Path:
@@ -129,25 +154,23 @@ def to_relative_path(path: Path) -> str:
     return str(path.relative_to(root))
 
 
-def validate_remote_path(path_str: str) -> str:
-    """Validates a path intended for a remote device worker before relay routing."""
-    if not isinstance(path_str, str):
-        raise ActionExecutionError("invalid_arguments", "Path must be a string.")
-    cleaned = path_str.strip()
-    if "\x00" in cleaned:
+def validate_remote_path(path_str: Any) -> str:
+    """Validates and normalizes a path intended for a remote device worker."""
+    normalized = normalize_remote_storage_path(path_str)
+    if "\x00" in normalized:
         raise ActionExecutionError("permission_denied", "Invalid null byte in path.")
-    parts = Path(cleaned.replace("\\", "/")).parts
+    parts = Path(normalized.replace("\\", "/")).parts
     if ".." in parts:
         raise ActionExecutionError(
             "permission_denied",
             f"Path '{path_str}' cannot contain parent directory traversal ('..').",
         )
-    if cleaned and is_sensitive_path(Path(cleaned)):
+    if normalized != "." and is_sensitive_path(Path(normalized)):
         raise ActionExecutionError(
             "permission_denied",
             "Access to this path is restricted by the sensitive file policy.",
         )
-    return cleaned
+    return normalized
 
 
 def resolve_tool_target_device(
@@ -233,7 +256,10 @@ class ListDirectoryTool(BaseTool):
         self, context: ExecutionContext, target_device: str | None = None, **kwargs
     ) -> Any:
         target_device = resolve_tool_target_device(target_device, kwargs)
-        path_str = kwargs.get("path", "")
+        raw_path = (
+            kwargs.get("path") if "path" in kwargs else kwargs.get("directory", ".")
+        )
+        path_str = normalize_remote_storage_path(raw_path)
         include_hidden = kwargs.get("include_hidden", False)
 
         if target_device:
@@ -520,14 +546,17 @@ class SearchFilesTool(BaseTool):
         self, context: ExecutionContext, target_device: str | None = None, **kwargs
     ) -> Any:
         target_device = resolve_tool_target_device(target_device, kwargs)
-        path_str = kwargs.get("path", "")
+        raw_path = (
+            kwargs.get("path") if "path" in kwargs else kwargs.get("directory", ".")
+        )
+        path_str = normalize_remote_storage_path(raw_path)
         query = kwargs.get("query", "")
         include_hidden = kwargs.get("include_hidden", False)
 
         if target_device:
             clean_path = validate_remote_path(path_str)
             try:
-                re.compile(query)
+                re.compile(query, re.IGNORECASE)
             except re.error as e:
                 raise ActionExecutionError(
                     "invalid_query", f"Invalid regex query: {e!s}"
@@ -554,9 +583,10 @@ class SearchFilesTool(BaseTool):
             )
 
         try:
-            pattern = re.compile(query)
+            pattern = re.compile(query, re.IGNORECASE)
         except re.error as e:
             raise ActionExecutionError("invalid_query", f"Invalid regex query: {e!s}")
+        norm_query = _normalize_fuzzy_name(query)
 
         results = []
         target_parts_len = len(target.resolve().parts)
@@ -572,9 +602,13 @@ class SearchFilesTool(BaseTool):
                     dirs[:] = []
                     continue
 
-                # Filter hidden directories
-                if not include_hidden:
-                    dirs[:] = [d for d in dirs if not d.startswith(".")]
+                # Skip heavy/hidden directories cleanly before recursing
+                dirs[:] = [
+                    d
+                    for d in dirs
+                    if d.lower() not in HEAVY_SKIP_DIRS
+                    and (include_hidden or not d.startswith("."))
+                ]
 
                 # We need to manually validate symlinked directories to prevent escaping the root
                 safe_dirs = []
@@ -591,7 +625,9 @@ class SearchFilesTool(BaseTool):
                 for f in files:
                     if not include_hidden and f.startswith("."):
                         continue
-                    if pattern.search(f):
+                    if pattern.search(f) or (
+                        norm_query and norm_query in _normalize_fuzzy_name(f)
+                    ):
                         full_path = Path(root) / f
                         try:
                             # Verify symlinked files
@@ -609,3 +645,195 @@ class SearchFilesTool(BaseTool):
             pass  # Ignore permission errors during traversal
 
         return {"results": results}
+
+
+class GrabFileTool(BaseTool):
+    requires_storage_passcode = True
+
+    @property
+    def name(self) -> str:
+        return "grab_file"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Fetches a file (images, PDFs, docs, any binary up to 15 MB) from the user's "
+            "Mac or other device and attaches it for direct preview and download on the phone. "
+            "Use this instead of read_file whenever the user says grab, fetch, get me, or send to my phone."
+        )
+
+    @property
+    def schema(self) -> dict:
+        return {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Filename or relative path of the file on the device (e.g. 'day 8.png' or 'Desktop/day 8.png').",
+                },
+                "target_device": {
+                    "type": "string",
+                    "description": "Target device ID (always 'mac' for Mac/MacBook/laptop, 's24', 's23u').",
+                },
+            },
+            "required": ["path"],
+        }
+
+    @property
+    def permission(self) -> PermissionLevel:
+        return PermissionLevel.SAFE
+
+    @property
+    def timeout_seconds(self) -> int:
+        return 30
+
+    def _pick_search_match(self, query_name: str, candidates: list[str]) -> str:
+        target_norm = _normalize_fuzzy_name(Path(query_name).name)
+        for cand in candidates:
+            if _normalize_fuzzy_name(Path(cand).name) == target_norm:
+                return cand
+        return candidates[0]
+
+    def execute(
+        self, context: ExecutionContext, target_device: str | None = None, **kwargs
+    ) -> Any:
+        raw_path = kwargs.get("path") or kwargs.get("filename") or ""
+        path_str = str(raw_path).strip()
+        if not path_str or path_str in (".", "/", "~", "~/"):
+            raise ActionExecutionError(
+                "invalid_arguments", "Please specify a filename or file path to grab."
+            )
+
+        resolved_device = resolve_tool_target_device(target_device, kwargs)
+        if resolved_device is None and device_relay.get_connection("mac") is not None:
+            resolved_device = "mac"
+
+        if resolved_device:
+            clean_path = validate_remote_path(path_str)
+            resolved_path = clean_path
+            fetched: dict[str, Any] | None = None
+
+            try:
+                fetched = execute_remote_storage_action(
+                    context,
+                    resolved_device,
+                    "fetch_file",
+                    {"path": clean_path},
+                    timeout_seconds=DEFAULT_TRANSFER_TIMEOUT_SECONDS,
+                )
+            except ActionExecutionError as exc:
+                if exc.code != "not_found":
+                    raise
+
+            if fetched is None:
+                search_query = Path(clean_path).name or clean_path
+                search_res = execute_remote_storage_action(
+                    context,
+                    resolved_device,
+                    "search_files",
+                    {
+                        "path": ".",
+                        "query": re.escape(search_query),
+                        "include_hidden": False,
+                    },
+                    timeout_seconds=DEFAULT_TRANSFER_TIMEOUT_SECONDS,
+                )
+                candidates = (
+                    search_res.get("results", [])
+                    if isinstance(search_res, dict)
+                    else []
+                )
+                if not candidates:
+                    raise ActionExecutionError(
+                        "not_found",
+                        f"File '{path_str}' was not found on device '{resolved_device}'.",
+                    )
+                resolved_path = self._pick_search_match(search_query, candidates)
+                clean_resolved = validate_remote_path(resolved_path)
+                fetched = execute_remote_storage_action(
+                    context,
+                    resolved_device,
+                    "fetch_file",
+                    {"path": clean_resolved},
+                    timeout_seconds=DEFAULT_TRANSFER_TIMEOUT_SECONDS,
+                )
+
+            if not isinstance(fetched, dict) or not fetched.get("content_base64"):
+                raise ActionExecutionError(
+                    "transfer_failed",
+                    f"Device '{resolved_device}' returned an invalid file payload.",
+                )
+
+            try:
+                raw_bytes = base64.b64decode(fetched["content_base64"], validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ActionExecutionError(
+                    "transfer_failed", f"Corrupt base64 payload from device: {exc!s}"
+                ) from exc
+
+            filename = fetched.get("filename") or Path(resolved_path).name
+            mime_type = fetched.get("mime_type") or mimetypes.guess_type(filename)[0]
+            record = transfer_store.store_bytes(
+                filename=filename, raw_bytes=raw_bytes, mime_type=mime_type
+            )
+            attachment = transfer_store.build_attachment_payload(record)
+            return {
+                "transfer_id": record.transfer_id,
+                "attachment": attachment,
+                "device": resolved_device,
+                "source_path": fetched.get("path", resolved_path),
+                "message": f"Ready to download '{record.filename}' ({record.size_bytes} bytes).",
+            }
+
+        # Local workspace fallback (e.g. unit tests without remote relay)
+        target = resolve_and_validate_path(path_str)
+        if not target.exists():
+            # Fallback local filename search within allowed root
+            root = get_allowed_root()
+            target_norm = _normalize_fuzzy_name(Path(path_str).name)
+            match: Path | None = None
+            for walk_root, dirs, files in os.walk(root):
+                context.check_cancelled()
+                dirs[:] = [
+                    d
+                    for d in dirs
+                    if d.lower() not in HEAVY_SKIP_DIRS and not d.startswith(".")
+                ]
+                for fname in files:
+                    if not fname.startswith(".") and (
+                        fname.lower() == Path(path_str).name.lower()
+                        or target_norm in _normalize_fuzzy_name(fname)
+                    ):
+                        cand = Path(walk_root) / fname
+                        if not is_sensitive_path(cand):
+                            match = cand
+                            break
+                if match is not None:
+                    break
+            if match is None:
+                raise ActionExecutionError(
+                    "not_found", f"File '{path_str}' does not exist."
+                )
+            target = resolve_and_validate_path(str(match))
+
+        if not target.is_file():
+            raise ActionExecutionError("not_a_file", f"'{path_str}' is not a file.")
+
+        if target.stat().st_size > MAX_TRANSFER_BYTES:
+            raise ActionExecutionError(
+                "file_too_large",
+                f"File '{path_str}' exceeds the 15 MB transfer limit.",
+            )
+        raw_bytes = target.read_bytes()
+        mime_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        record = transfer_store.store_bytes(
+            filename=target.name, raw_bytes=raw_bytes, mime_type=mime_type
+        )
+        attachment = transfer_store.build_attachment_payload(record)
+        return {
+            "transfer_id": record.transfer_id,
+            "attachment": attachment,
+            "device": "mac",
+            "source_path": to_relative_path(target),
+            "message": f"Ready to download '{record.filename}' ({record.size_bytes} bytes).",
+        }
