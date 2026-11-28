@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: pixie-core-brain
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PIXIE_HOST
+        value: "0.0.0.0"
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      # Groq LLM API key & model (e.g. llama-3.3-70b-versatile or openai/gpt-oss-120b)
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        sync: false
+      # Strong random token protecting API endpoints & WebSocket /ws/device/{device_id}
+      - key: PIXIE_API_TOKEN
+        sync: false
+      # Generated via: .venv/bin/python scripts/generate_passcode_hash.py
+      - key: PIXIE_PASSCODE_HASH
+        sync: false
+      # Comma-separated browser/WebView origins (e.g. https://pixie-core-brain.onrender.com,http://tauri.localhost,https://tauri.localhost)
+      - key: PIXIE_ALLOWED_ORIGINS
+        sync: false
+      # Turso libSQL database URL (e.g. libsql://pixie-yourorg.turso.io) & auth token
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
