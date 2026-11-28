@@ -1,9 +1,10 @@
-import sqlite3
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from backend.storage.db_adapter import connect_sqlite
 
 
 class UsageStore:
@@ -14,19 +15,17 @@ class UsageStore:
         self.db_path = db_path
         self._lock = threading.Lock()
         self._is_memory = db_path == ":memory:" or "mode=memory" in db_path
-        self._conn: sqlite3.Connection | None = None
+        self._conn: Any = None
         self._init_db()
 
-    def _get_connection(self) -> sqlite3.Connection:
+    def _get_connection(self) -> Any:
         if self._conn is None:
-            conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            if not self._is_memory:
-                conn.execute("PRAGMA journal_mode=WAL")
-            self._conn = conn
+            self._conn = connect_sqlite(
+                self.db_path, timeout=10.0, check_same_thread=False
+            )
         return self._conn
 
-    def _init_db(self, conn: sqlite3.Connection | None = None):
+    def _init_db(self, conn: Any = None):
         with self._lock:
             target_conn = conn or self._get_connection()
             if not self._is_memory:

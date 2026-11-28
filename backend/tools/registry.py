@@ -295,6 +295,8 @@ class ToolRegistry:
         )
 
         timeout_sec = tool.timeout_seconds if hasattr(tool, "timeout_seconds") else 30
+        if kwargs.get("target_device"):
+            timeout_sec = max(timeout_sec, 18)
 
         def _run():
             return tool.execute(context=context, **kwargs)

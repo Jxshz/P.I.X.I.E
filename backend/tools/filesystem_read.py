@@ -5,6 +5,11 @@ import re
 from pathlib import Path
 from typing import Any
 
+from backend.devices.relay import (
+    DEFAULT_RELAY_TIMEOUT_SECONDS,
+    DeviceRelayError,
+    device_relay,
+)
 from backend.tools.base import BaseTool
 from backend.tools.execution import ActionExecutionError, ExecutionContext
 from backend.tools.permissions import PermissionLevel
@@ -122,6 +127,47 @@ def to_relative_path(path: Path) -> str:
     return str(path.relative_to(root))
 
 
+def validate_remote_path(path_str: str) -> str:
+    """Validates a path intended for a remote device worker before relay routing."""
+    if not isinstance(path_str, str):
+        raise ActionExecutionError("invalid_arguments", "Path must be a string.")
+    cleaned = path_str.strip()
+    if "\x00" in cleaned:
+        raise ActionExecutionError("permission_denied", "Invalid null byte in path.")
+    parts = Path(cleaned.replace("\\", "/")).parts
+    if ".." in parts:
+        raise ActionExecutionError(
+            "permission_denied",
+            f"Path '{path_str}' cannot contain parent directory traversal ('..').",
+        )
+    if cleaned and is_sensitive_path(Path(cleaned)):
+        raise ActionExecutionError(
+            "permission_denied",
+            "Access to this path is restricted by the sensitive file policy.",
+        )
+    return cleaned
+
+
+def execute_remote_storage_action(
+    context: ExecutionContext,
+    target_device: str,
+    action: str,
+    payload: dict[str, Any],
+    timeout_seconds: float = DEFAULT_RELAY_TIMEOUT_SECONDS,
+) -> Any:
+    """Routes a validated storage operation to a connected device worker via DeviceRelayManager."""
+    context.check_cancelled()
+    try:
+        return device_relay.send_request_sync(
+            target_device,
+            action=action,
+            payload=payload,
+            timeout_seconds=timeout_seconds,
+        )
+    except DeviceRelayError as exc:
+        raise ActionExecutionError(exc.code, exc.message) from exc
+
+
 class ListDirectoryTool(BaseTool):
     requires_storage_passcode = True
 
@@ -146,6 +192,10 @@ class ListDirectoryTool(BaseTool):
                     "type": "boolean",
                     "description": "Whether to include hidden files/directories (starting with '.'). Defaults to false.",
                 },
+                "target_device": {
+                    "type": "string",
+                    "description": "Optional target device ID or alias (e.g., 'mac', 's24', 's23u'). Omit for local server storage.",
+                },
             },
             "required": ["path"],
         }
@@ -158,9 +208,20 @@ class ListDirectoryTool(BaseTool):
     def timeout_seconds(self) -> int:
         return 5
 
-    def execute(self, context: ExecutionContext, **kwargs) -> Any:
+    def execute(
+        self, context: ExecutionContext, target_device: str | None = None, **kwargs
+    ) -> Any:
         path_str = kwargs.get("path", "")
         include_hidden = kwargs.get("include_hidden", False)
+
+        if target_device:
+            clean_path = validate_remote_path(path_str)
+            return execute_remote_storage_action(
+                context,
+                target_device,
+                "list_directory",
+                {"path": clean_path, "include_hidden": bool(include_hidden)},
+            )
 
         target = resolve_and_validate_path(path_str)
         if not target.exists():
@@ -231,7 +292,14 @@ class GetFileMetadataTool(BaseTool):
         return {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "The file or directory path."}
+                "path": {
+                    "type": "string",
+                    "description": "The file or directory path.",
+                },
+                "target_device": {
+                    "type": "string",
+                    "description": "Optional target device ID or alias (e.g., 'mac', 's24', 's23u'). Omit for local server storage.",
+                },
             },
             "required": ["path"],
         }
@@ -244,8 +312,18 @@ class GetFileMetadataTool(BaseTool):
     def timeout_seconds(self) -> int:
         return 2
 
-    def execute(self, context: ExecutionContext, **kwargs) -> Any:
+    def execute(
+        self, context: ExecutionContext, target_device: str | None = None, **kwargs
+    ) -> Any:
         path_str = kwargs.get("path", "")
+        if target_device:
+            clean_path = validate_remote_path(path_str)
+            return execute_remote_storage_action(
+                context,
+                target_device,
+                "get_file_metadata",
+                {"path": clean_path},
+            )
         target = resolve_and_validate_path(path_str)
 
         if not target.exists():
@@ -291,7 +369,11 @@ class ReadFileTool(BaseTool):
         return {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "The file path to read."}
+                "path": {"type": "string", "description": "The file path to read."},
+                "target_device": {
+                    "type": "string",
+                    "description": "Optional target device ID or alias (e.g., 'mac', 's24', 's23u'). Omit for local server storage.",
+                },
             },
             "required": ["path"],
         }
@@ -304,8 +386,18 @@ class ReadFileTool(BaseTool):
     def timeout_seconds(self) -> int:
         return 10
 
-    def execute(self, context: ExecutionContext, **kwargs) -> Any:
+    def execute(
+        self, context: ExecutionContext, target_device: str | None = None, **kwargs
+    ) -> Any:
         path_str = kwargs.get("path", "")
+        if target_device:
+            clean_path = validate_remote_path(path_str)
+            return execute_remote_storage_action(
+                context,
+                target_device,
+                "read_file",
+                {"path": clean_path},
+            )
         target = resolve_and_validate_path(path_str)
 
         if not target.exists():
@@ -384,6 +476,10 @@ class SearchFilesTool(BaseTool):
                     "type": "boolean",
                     "description": "Whether to search inside hidden directories or match hidden files. Defaults to false.",
                 },
+                "target_device": {
+                    "type": "string",
+                    "description": "Optional target device ID or alias (e.g., 'mac', 's24', 's23u'). Omit for local server storage.",
+                },
             },
             "required": ["path", "query"],
         }
@@ -396,10 +492,31 @@ class SearchFilesTool(BaseTool):
     def timeout_seconds(self) -> int:
         return 15
 
-    def execute(self, context: ExecutionContext, **kwargs) -> Any:
+    def execute(
+        self, context: ExecutionContext, target_device: str | None = None, **kwargs
+    ) -> Any:
         path_str = kwargs.get("path", "")
         query = kwargs.get("query", "")
         include_hidden = kwargs.get("include_hidden", False)
+
+        if target_device:
+            clean_path = validate_remote_path(path_str)
+            try:
+                re.compile(query)
+            except re.error as e:
+                raise ActionExecutionError(
+                    "invalid_query", f"Invalid regex query: {e!s}"
+                )
+            return execute_remote_storage_action(
+                context,
+                target_device,
+                "search_files",
+                {
+                    "path": clean_path,
+                    "query": query,
+                    "include_hidden": bool(include_hidden),
+                },
+            )
 
         target = resolve_and_validate_path(path_str)
         if not target.exists():

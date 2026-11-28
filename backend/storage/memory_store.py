@@ -1,4 +1,3 @@
-import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -10,6 +9,7 @@ from backend.memory.models import (
     MemoryRecord,
     MemorySource,
 )
+from backend.storage.db_adapter import connect_sqlite
 
 
 class MemoryStore:
@@ -28,24 +28,22 @@ class MemoryStore:
 
         if self._is_memory:
             # Shared connection for in-memory database across threads in testing
-            self._shared_conn = sqlite3.connect(self.db_path, check_same_thread=False)
-            self._shared_conn.row_factory = sqlite3.Row
+            self._shared_conn = connect_sqlite(self.db_path, check_same_thread=False)
             self._init_db(self._shared_conn)
         else:
             self._init_db(self._get_connection())
 
-    def _get_connection(self) -> sqlite3.Connection:
+    def _get_connection(self) -> Any:
         if self._is_memory:
             return self._shared_conn
 
         if not hasattr(self._local, "conn"):
-            conn = sqlite3.connect(self.db_path, timeout=10.0)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            self._local.conn = conn
+            self._local.conn = connect_sqlite(
+                self.db_path, timeout=10.0, check_same_thread=True
+            )
         return self._local.conn
 
-    def _init_db(self, conn: sqlite3.Connection):
+    def _init_db(self, conn: Any):
         with self._lock:
             if not self._is_memory:
                 conn.execute("PRAGMA journal_mode=WAL")
@@ -92,7 +90,7 @@ class MemoryStore:
             )
             conn.commit()
 
-    def _record_from_row(self, row: sqlite3.Row) -> MemoryRecord:
+    def _record_from_row(self, row: Any) -> MemoryRecord:
         data = dict(row)
         return MemoryRecord(
             id=data["id"],

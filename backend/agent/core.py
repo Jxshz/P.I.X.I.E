@@ -128,6 +128,8 @@ def _summarize_storage_target(
         args = {}
 
     if isinstance(args, dict):
+        if args.get("target_device"):
+            device = str(args["target_device"]).strip() or device
         if "source" in args and "destination" in args:
             path_summary = f"{args.get('source', '')} -> {args.get('destination', '')}"
         elif "path" in args:

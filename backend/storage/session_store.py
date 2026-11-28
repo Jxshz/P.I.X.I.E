@@ -1,9 +1,10 @@
-import sqlite3
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any
+
+from backend.storage.db_adapter import connect_sqlite
 
 
 class SessionStore:
@@ -21,21 +22,18 @@ class SessionStore:
 
         if self._is_memory:
             # Shared connection for in-memory database
-            self._shared_conn = sqlite3.connect(self.db_path, check_same_thread=False)
-            self._shared_conn.row_factory = sqlite3.Row
+            self._shared_conn = connect_sqlite(self.db_path, check_same_thread=False)
             self._shared_conn.execute("PRAGMA foreign_keys = ON")
             self._init_db(self._shared_conn)
         else:
             self._init_db(self._get_connection())
 
-    def _get_connection(self) -> sqlite3.Connection:
+    def _get_connection(self) -> Any:
         if self._is_memory:
             return self._shared_conn
 
         if not hasattr(self._local, "conn"):
-            conn = sqlite3.connect(self.db_path, timeout=10.0)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
+            conn = connect_sqlite(self.db_path, timeout=10.0, check_same_thread=True)
             conn.execute("PRAGMA foreign_keys = ON")
             self._local.conn = conn
         else:
@@ -43,7 +41,7 @@ class SessionStore:
             self._local.conn.execute("PRAGMA foreign_keys = ON")
         return self._local.conn
 
-    def _init_db(self, conn: sqlite3.Connection):
+    def _init_db(self, conn: Any):
         with self._lock:
             conn.execute("PRAGMA foreign_keys = ON")
             if not self._is_memory:

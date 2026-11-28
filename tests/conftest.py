@@ -130,12 +130,15 @@ def isolate_databases_and_session_manager(tmp_path):
         created_sm = SessionManager(db_path=str(iso_dir / "sessions.db"))
         main_mod.session_manager = created_sm
 
+    from backend.devices.relay import device_relay
     from backend.security.kill_switch import reset_kill_switch
     from backend.security.passcode import reset_passcode_state
 
+    device_relay.reset()
     reset_kill_switch()
     reset_passcode_state()
     yield iso_dir
+    device_relay.reset()
     reset_kill_switch()
     reset_passcode_state()
 
@@ -174,6 +177,8 @@ def isolate_gmail_oauth_for_tests():
     env.pop("PIXIE_PASSCODE", None)
     env.pop("PIXIE_UNLOCK_TTL_MINUTES", None)
     env.pop("PIXIE_STORAGE_UNLOCK_TTL_MINUTES", None)
+    env.pop("TURSO_DATABASE_URL", None)
+    env.pop("TURSO_AUTH_TOKEN", None)
     env["DISABLE_SCHEDULER"] = "1"
 
     oauth_patch = patch(

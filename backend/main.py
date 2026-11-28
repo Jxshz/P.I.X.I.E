@@ -1,11 +1,13 @@
+import asyncio
 import hmac
 import os
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -13,6 +15,7 @@ from pydantic import BaseModel
 from backend.agent.core import RateLimitException
 from backend.agent.session_manager import SessionManager
 from backend.automation.scheduler import TriggerScheduler
+from backend.devices.relay import DEFAULT_HEARTBEAT_SECONDS, device_relay
 from backend.security.kill_switch import (
     is_killed,
     reset_kill_switch,
@@ -70,6 +73,7 @@ async def lifespan(app: FastAPI):
     # await automation_worker.stop()  # removed (Phase 11.5 cleanup)
     if scheduler:
         await scheduler.stop()
+    await device_relay.close_all()
     session_manager.close()
     if automation_store:
         automation_store.close()
@@ -529,6 +533,7 @@ def status_endpoint(raw_request: Request):
         "killed": halted,
         "storage_passcode_enabled": storage_enabled,
         "storage_unlocked": storage_unlocked,
+        "connected_devices": device_relay.list_connected_devices(),
         "model": session_manager.model,
         "requests_minute": req_min,
         "tokens_minute": tok_min,
@@ -699,6 +704,75 @@ def get_session_messages_endpoint(session_id: str):
         raise HTTPException(status_code=404, detail="Session not found")
     messages = session_manager.session_store.get_messages(session_id)
     return [MessageResponse(**m) for m in messages]
+
+
+def _extract_websocket_token(websocket: WebSocket) -> str:
+    auth_header = websocket.headers.get("authorization", "")
+    scheme, _, bearer_token = auth_header.partition(" ")
+    if scheme.lower() == "bearer" and bearer_token.strip():
+        return bearer_token.strip()
+    return websocket.query_params.get("token", "").strip()
+
+
+def _get_relay_heartbeat_seconds() -> float:
+    raw = os.getenv("PIXIE_RELAY_HEARTBEAT_SECONDS", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_HEARTBEAT_SECONDS
+
+
+@app.websocket("/ws/device/{device_id}")
+async def device_relay_websocket(websocket: WebSocket, device_id: str):
+    """
+    Accepts outbound WebSocket connections from remote device workers (mac, s24, s23u, etc.)
+    authenticated with PIXIE_API_TOKEN.
+    """
+    expected_token = os.getenv("PIXIE_API_TOKEN", "").strip()
+    if expected_token:
+        provided = _extract_websocket_token(websocket)
+        if not provided or not hmac.compare_digest(
+            provided.encode(), expected_token.encode()
+        ):
+            await websocket.close(code=4401, reason="Unauthorized")
+            return
+
+    try:
+        device_relay.normalize(device_id)
+    except ValueError:
+        await websocket.close(code=4400, reason="Invalid device ID")
+        return
+
+    await websocket.accept()
+    conn = await device_relay.register(device_id, websocket)
+    heartbeat_interval = _get_relay_heartbeat_seconds()
+
+    try:
+        while True:
+            try:
+                incoming = await asyncio.wait_for(
+                    websocket.receive_json(), timeout=heartbeat_interval
+                )
+            except TimeoutError:
+                async with conn.send_lock:
+                    await websocket.send_json({"type": "ping", "ts": time.time()})
+                continue
+
+            if isinstance(incoming, dict):
+                reply_kind = device_relay.handle_incoming_message(conn, incoming)
+                if reply_kind == "pong":
+                    async with conn.send_lock:
+                        await websocket.send_json({"type": "pong", "ts": time.time()})
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        device_relay.unregister(conn)
 
 
 from fastapi.staticfiles import StaticFiles

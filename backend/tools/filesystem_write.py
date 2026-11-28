@@ -5,7 +5,12 @@ from backend.tools.base import BaseTool
 from backend.tools.execution import ActionExecutionError, ExecutionContext
 
 # Reuse the strict capability boundary implemented in Phase 9.2
-from backend.tools.filesystem_read import is_sensitive_path, resolve_and_validate_path
+from backend.tools.filesystem_read import (
+    execute_remote_storage_action,
+    is_sensitive_path,
+    resolve_and_validate_path,
+    validate_remote_path,
+)
 from backend.tools.permissions import PermissionLevel
 
 
@@ -31,6 +36,10 @@ class WriteFileTool(BaseTool):
                     "type": "string",
                     "description": "The text content to write.",
                 },
+                "target_device": {
+                    "type": "string",
+                    "description": "Optional target device ID or alias (e.g., 'mac', 's24', 's23u'). Omit for local server storage.",
+                },
             },
             "required": ["path", "content"],
         }
@@ -43,21 +52,32 @@ class WriteFileTool(BaseTool):
     def timeout_seconds(self) -> int:
         return 10
 
-    def execute(self, context: ExecutionContext, **kwargs) -> Any:
+    def execute(
+        self, context: ExecutionContext, target_device: str | None = None, **kwargs
+    ) -> Any:
         path_str = kwargs.get("path", "")
         content = kwargs.get("content", "")
+
+        if len(content.encode("utf-8")) > self.MAX_FILE_SIZE:
+            raise ActionExecutionError(
+                "file_too_large",
+                f"Content exceeds maximum write size of {self.MAX_FILE_SIZE} bytes.",
+            )
+
+        if target_device:
+            clean_path = validate_remote_path(path_str)
+            return execute_remote_storage_action(
+                context,
+                target_device,
+                "write_file",
+                {"path": clean_path, "content": content},
+            )
 
         target = resolve_and_validate_path(path_str)
 
         if target.is_dir():
             raise ActionExecutionError(
                 "is_directory", f"'{path_str}' is a directory, not a file."
-            )
-
-        if len(content.encode("utf-8")) > self.MAX_FILE_SIZE:
-            raise ActionExecutionError(
-                "file_too_large",
-                f"Content exceeds maximum write size of {self.MAX_FILE_SIZE} bytes.",
             )
 
         try:
@@ -94,7 +114,11 @@ class CreateDirectoryTool(BaseTool):
                 "path": {
                     "type": "string",
                     "description": "The directory path to create.",
-                }
+                },
+                "target_device": {
+                    "type": "string",
+                    "description": "Optional target device ID or alias (e.g., 'mac', 's24', 's23u'). Omit for local server storage.",
+                },
             },
             "required": ["path"],
         }
@@ -107,8 +131,18 @@ class CreateDirectoryTool(BaseTool):
     def timeout_seconds(self) -> int:
         return 5
 
-    def execute(self, context: ExecutionContext, **kwargs) -> Any:
+    def execute(
+        self, context: ExecutionContext, target_device: str | None = None, **kwargs
+    ) -> Any:
         path_str = kwargs.get("path", "")
+        if target_device:
+            clean_path = validate_remote_path(path_str)
+            return execute_remote_storage_action(
+                context,
+                target_device,
+                "create_directory",
+                {"path": clean_path},
+            )
         target = resolve_and_validate_path(path_str)
 
         if target.exists():
@@ -152,6 +186,10 @@ class MoveFileTool(BaseTool):
                     "description": "The current path of the file or directory.",
                 },
                 "destination": {"type": "string", "description": "The target path."},
+                "target_device": {
+                    "type": "string",
+                    "description": "Optional target device ID or alias (e.g., 'mac', 's24', 's23u'). Omit for local server storage.",
+                },
             },
             "required": ["source", "destination"],
         }
@@ -164,9 +202,21 @@ class MoveFileTool(BaseTool):
     def timeout_seconds(self) -> int:
         return 10
 
-    def execute(self, context: ExecutionContext, **kwargs) -> Any:
+    def execute(
+        self, context: ExecutionContext, target_device: str | None = None, **kwargs
+    ) -> Any:
         source_str = kwargs.get("source", "")
         dest_str = kwargs.get("destination", "")
+
+        if target_device:
+            clean_src = validate_remote_path(source_str)
+            clean_dest = validate_remote_path(dest_str)
+            return execute_remote_storage_action(
+                context,
+                target_device,
+                "move_file",
+                {"source": clean_src, "destination": clean_dest},
+            )
 
         # Validate BOTH paths independently
         source_target = resolve_and_validate_path(source_str)
@@ -222,7 +272,11 @@ class DeleteFileTool(BaseTool):
                 "path": {
                     "type": "string",
                     "description": "The path to the file to delete.",
-                }
+                },
+                "target_device": {
+                    "type": "string",
+                    "description": "Optional target device ID or alias (e.g., 'mac', 's24', 's23u'). Omit for local server storage.",
+                },
             },
             "required": ["path"],
         }
@@ -235,8 +289,18 @@ class DeleteFileTool(BaseTool):
     def timeout_seconds(self) -> int:
         return 10
 
-    def execute(self, context: ExecutionContext, **kwargs) -> Any:
+    def execute(
+        self, context: ExecutionContext, target_device: str | None = None, **kwargs
+    ) -> Any:
         path_str = kwargs.get("path", "")
+        if target_device:
+            clean_path = validate_remote_path(path_str)
+            return execute_remote_storage_action(
+                context,
+                target_device,
+                "delete_file",
+                {"path": clean_path},
+            )
         target = resolve_and_validate_path(path_str)
 
         if not target.exists():
