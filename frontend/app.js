@@ -296,14 +296,16 @@ async function apiFetch(url, options = {}, allowPrompt = true) {
 const VOICE_CONFIG = {
     lang: 'en-US',
     pitch: 1.0,
-    rate: 1.12,
+    rate: 1.15,
+    neuralVoice: 'en-US-EmmaNeural',
+    neuralRate: '+12%',
     audioPlaybackRate: 1.05,
     preferredVoices: [
-        'Daniel',
+        'Emma',
+        'Aria',
         'Ava',
-        'Samantha',
-        'Google UK English Male',
-        'Google US English'
+        'Jenny',
+        'Samantha'
     ],
     qualityKeywords: ['Natural', 'Neural', 'Enhanced']
 };
@@ -496,9 +498,18 @@ function appendMessage(text, sender) {
 
 let activeTtsRequestId = 0;
 let activeTtsAbortController = null;
-let activeAudio = null;
+let currentTtsAudio = null;
 let activeAudioUrl = null;
 let activeAudioCleanupResolve = null;
+let currentTtsVolumeHandler = null;
+
+function isSpeechActive() {
+    const synthSpeaking =
+        typeof window !== 'undefined' &&
+        'speechSynthesis' in window &&
+        Boolean(window.speechSynthesis.speaking);
+    return currentState === 'SPEAKING' || Boolean(currentTtsAudio) || synthSpeaking;
+}
 
 function cleanupActiveAudio() {
     if (activeAudioCleanupResolve) {
@@ -506,17 +517,30 @@ function cleanupActiveAudio() {
         activeAudioCleanupResolve = null;
         resolvePending();
     }
-    if (activeAudio) {
+    if (currentTtsAudio) {
         try {
-            activeAudio.onended = null;
-            activeAudio.onerror = null;
-            activeAudio.pause();
-            activeAudio.src = '';
+            if (
+                currentTtsVolumeHandler &&
+                typeof currentTtsAudio.removeEventListener === 'function'
+            ) {
+                currentTtsAudio.removeEventListener('volumechange', currentTtsVolumeHandler);
+            }
+            currentTtsAudio.onended = null;
+            currentTtsAudio.onerror = null;
+            currentTtsAudio.pause();
+            try {
+                currentTtsAudio.muted = false;
+                currentTtsAudio.volume = 1.0;
+            } catch (_) {
+                // Ignore read-only volume assignment on iOS Safari
+            }
+            currentTtsAudio.src = '';
         } catch (e) {
             // Ignore audio cleanup errors
         }
-        activeAudio = null;
+        currentTtsAudio = null;
     }
+    currentTtsVolumeHandler = null;
     if (activeAudioUrl) {
         URL.revokeObjectURL(activeAudioUrl);
         activeAudioUrl = null;
@@ -601,7 +625,11 @@ async function speakText(text) {
             {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text }),
+                body: JSON.stringify({
+                    text,
+                    voice: VOICE_CONFIG.neuralVoice,
+                    rate: VOICE_CONFIG.neuralRate
+                }),
                 signal: controller ? controller.signal : undefined
             },
             false
@@ -625,9 +653,44 @@ async function speakText(text) {
         const objectUrl = URL.createObjectURL(audioBlob);
         activeAudioUrl = objectUrl;
         const audio = new Audio(objectUrl);
-        activeAudio = audio;
+        currentTtsAudio = audio;
         audio.defaultPlaybackRate = VOICE_CONFIG.audioPlaybackRate;
         audio.playbackRate = VOICE_CONFIG.audioPlaybackRate;
+
+        let lastAudioVolume = 1.0;
+        try {
+            audio.muted = false;
+            audio.volume = 1.0;
+        } catch (_) {
+            // Ignore read-only volume assignment on iOS Safari
+        }
+
+        const onVolumeChange = () => {
+            if (currentTtsAudio !== audio || !isSpeechActive()) return;
+            if (
+                audio.volume < lastAudioVolume ||
+                audio.volume < 1.0 ||
+                audio.muted
+            ) {
+                if (typeof audio.removeEventListener === 'function') {
+                    audio.removeEventListener('volumechange', onVolumeChange);
+                }
+                currentTtsVolumeHandler = null;
+                try {
+                    audio.muted = false;
+                    audio.volume = 1.0;
+                } catch (_) {
+                    // Ignore read-only volume assignment on iOS Safari
+                }
+                stopSpeaking();
+                return;
+            }
+            lastAudioVolume = audio.volume;
+        };
+        currentTtsVolumeHandler = onVolumeChange;
+        if (typeof audio.addEventListener === 'function') {
+            audio.addEventListener('volumechange', onVolumeChange);
+        }
 
         await new Promise((resolve, reject) => {
             activeAudioCleanupResolve = resolve;
@@ -649,7 +712,7 @@ async function speakText(text) {
             if (playPromise && typeof playPromise.then === 'function') {
                 playPromise
                     .then(() => {
-                        if (activeAudio === audio) {
+                        if (currentTtsAudio === audio) {
                             audio.playbackRate = VOICE_CONFIG.audioPlaybackRate;
                         }
                     })
@@ -1846,3 +1909,35 @@ if (
 ) {
     promptForServerUrl('Connect P.I.X.I.E. to your Mac Tailscale URL (e.g. http://100.x.x.x:8000):');
 }
+
+function handleGlobalSpeechStopKeydown(event) {
+    if (!event || !isSpeechActive()) return;
+    const code = event.code || '';
+    const key = event.key || '';
+    const isStopKey =
+        code === 'AltRight' ||
+        key === 'Escape' ||
+        code === 'Escape' ||
+        key === 'AudioVolumeDown' ||
+        code === 'AudioVolumeDown' ||
+        key === 'VolumeDown' ||
+        code === 'VolumeDown' ||
+        key === 'MediaStop' ||
+        code === 'MediaStop';
+
+    if (!isStopKey) return;
+
+    if (
+        (code === 'AltRight' ||
+            key === 'Escape' ||
+            code === 'Escape' ||
+            key === 'MediaStop' ||
+            code === 'MediaStop') &&
+        typeof event.preventDefault === 'function'
+    ) {
+        event.preventDefault();
+    }
+    stopSpeaking();
+}
+
+document.addEventListener('keydown', handleGlobalSpeechStopKeydown);

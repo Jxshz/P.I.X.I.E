@@ -1,10 +1,16 @@
+import json
+import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
 
 import backend.main as main_module
 from backend.agent.personality import SYSTEM_PROMPT
+from backend.integrations.gmail.auth import GmailAuthenticator
+from backend.integrations.gmail.scopes import GMAIL_SCOPES
 
 ROOT = Path(__file__).resolve().parent.parent
 client = TestClient(main_module.app)
@@ -66,8 +72,8 @@ def test_tts_strips_markdown_uses_defaults_and_streams_mp3(monkeypatch):
     assert res.headers["content-type"].startswith("audio/mpeg")
     assert res.headers["content-length"] == "7"
     assert res.content == b"ID3\xff\xfb\x90\x00"
-    assert captured["voice"] == "en-GB-RyanNeural"
-    assert captured["rate"] == "+8%"
+    assert captured["voice"] == "en-US-EmmaNeural"
+    assert captured["rate"] == "+12%"
     assert "Pixie" in captured["text"]
     assert "*" not in captured["text"]
     assert "#" not in captured["text"]
@@ -79,13 +85,13 @@ def test_tts_respects_env_defaults_and_explicit_overrides(monkeypatch):
     captured: dict = {}
     monkeypatch.delenv("PIXIE_API_TOKEN", raising=False)
     monkeypatch.setenv("PIXIE_TTS_VOICE", "en-US-AndrewNeural")
-    monkeypatch.setenv("PIXIE_TTS_RATE", "+12%")
+    monkeypatch.setenv("PIXIE_TTS_RATE", "+15%")
     monkeypatch.setattr(main_module, "edge_tts", _make_fake_edge_tts(captured))
 
     res_env = client.post("/api/tts", json={"text": "Hello from Pixie."})
     assert res_env.status_code == 200
     assert captured["voice"] == "en-US-AndrewNeural"
-    assert captured["rate"] == "+12%"
+    assert captured["rate"] == "+15%"
 
     res_override = client.post(
         "/api/tts",
@@ -168,21 +174,321 @@ def test_tts_is_exempt_from_llm_rate_limits(monkeypatch):
         assert res.status_code == 200
 
 
-def test_persona_and_frontend_voice_upgrade():
+def test_persona_render_defaults_and_frontend_config():
     assert "personal AI companion" in SYSTEM_PROMPT
     assert "macOS" not in SYSTEM_PROMPT
+
+    render_yaml = (ROOT / "render.yaml").read_text(encoding="utf-8")
+    assert "PIXIE_TTS_VOICE" in render_yaml
+    assert "en-US-EmmaNeural" in render_yaml
+    assert "PIXIE_TTS_RATE" in render_yaml
+    assert "+12%" in render_yaml
 
     app_js = (ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
     assert "/tts" in app_js
     assert "new Audio(" in app_js
-    assert "audioPlaybackRate: 1.05" in app_js
-    assert "rate: 1.12" in app_js
+    assert "neuralVoice: 'en-US-EmmaNeural'" in app_js
+    assert "neuralRate: '+12%'" in app_js
+    assert "rate: 1.15" in app_js
     assert "voiceschanged" in app_js
-    for voice_name in (
-        "Daniel",
-        "Ava",
-        "Samantha",
-        "Google UK English Male",
-        "Google US English",
-    ):
+    assert "AltRight" in app_js
+    assert "AudioVolumeDown" in app_js
+    assert "MediaStop" in app_js
+    assert "volumechange" in app_js
+    for voice_name in ("Emma", "Aria", "Ava", "Jenny", "Samantha"):
         assert voice_name in app_js
+
+
+def test_frontend_altright_and_volumechange_stop_shortcuts_runtime():
+    node_script = """
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+function makeElement(id) {
+    return {
+        id,
+        value: '',
+        textContent: '',
+        style: {},
+        attrs: {},
+        listeners: {},
+        classList: {
+            add() {},
+            remove() {},
+            toggle() {},
+            contains() { return false; }
+        },
+        setAttribute(k, v) { this.attrs[k] = v; },
+        getAttribute(k) { return this.attrs[k]; },
+        addEventListener(type, fn) {
+            this.listeners[type] = this.listeners[type] || [];
+            this.listeners[type].push(fn);
+        },
+        appendChild() {},
+        focus() {},
+        scrollTop: 0,
+        scrollHeight: 0,
+    };
+}
+
+const elements = {};
+const docListeners = {};
+function getEl(id) {
+    if (!elements[id]) elements[id] = makeElement(id);
+    return elements[id];
+}
+
+const storageMap = new Map();
+const fakeStorage = {
+    getItem(k) { return storageMap.has(k) ? storageMap.get(k) : null; },
+    setItem(k, v) { storageMap.set(k, String(v)); },
+    removeItem(k) { storageMap.delete(k); },
+};
+
+const synthCancelled = [];
+const synthVoices = [
+    { name: 'Alex', lang: 'en-US' },
+    { name: 'Samantha', lang: 'en-US' },
+    { name: 'Microsoft Emma Online (Natural)', lang: 'en-US' },
+];
+
+const createdAudios = [];
+class FakeAudio {
+    constructor(src) {
+        this.src = src;
+        this.volume = 1.0;
+        this.muted = false;
+        this.playbackRate = 1.0;
+        this.defaultPlaybackRate = 1.0;
+        this.paused = false;
+        this.listeners = {};
+        this.onended = null;
+        this.onerror = null;
+        createdAudios.push(this);
+    }
+    addEventListener(type, fn) {
+        this.listeners[type] = this.listeners[type] || [];
+        this.listeners[type].push(fn);
+    }
+    removeEventListener(type, fn) {
+        if (!this.listeners[type]) return;
+        this.listeners[type] = this.listeners[type].filter((cb) => cb !== fn);
+    }
+    dispatchEvent(evt) {
+        for (const cb of [...(this.listeners[evt.type] || [])]) cb(evt);
+    }
+    play() {
+        return Promise.resolve();
+    }
+    pause() {
+        this.paused = true;
+    }
+}
+
+const ttsFetchBodies = [];
+const fakeFetch = async (url, options = {}) => {
+    if (String(url).endsWith('/tts')) {
+        ttsFetchBodies.push(JSON.parse(options.body));
+        return {
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            blob: async () => new Blob(['fake-mp3'], { type: 'audio/mpeg' }),
+        };
+    }
+    return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({ sessions: [], id: 's1', status: 'ok' }),
+    };
+};
+
+const context = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    URL,
+    Blob,
+    Headers,
+    AbortController,
+    Audio: FakeAudio,
+    fetch: fakeFetch,
+    localStorage: fakeStorage,
+    sessionStorage: fakeStorage,
+    navigator: { userAgent: 'Mozilla/5.0' },
+    document: {
+        readyState: 'complete',
+        body: makeElement('body'),
+        getElementById: getEl,
+        querySelector: (sel) => getEl(sel),
+        createElement: (tag) => makeElement(tag),
+        addEventListener(type, fn) {
+            docListeners[type] = docListeners[type] || [];
+            docListeners[type].push(fn);
+        },
+        dispatchEvent(evt) {
+            for (const cb of [...(docListeners[evt.type] || [])]) cb(evt);
+        },
+    },
+    window: {
+        location: { protocol: 'http:', hostname: '127.0.0.1', origin: 'http://127.0.0.1:8000', port: '8000' },
+        isSecureContext: false,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        speechSynthesis: {
+            speaking: false,
+            getVoices: () => synthVoices,
+            cancel: () => { synthCancelled.push(true); },
+            speak: () => {},
+            addEventListener: () => {},
+            removeEventListener: () => {},
+        },
+    },
+};
+context.window.fetch = fakeFetch;
+context.window.localStorage = fakeStorage;
+context.window.sessionStorage = fakeStorage;
+
+vm.createContext(context);
+const src = fs.readFileSync('frontend/app.js', 'utf8');
+vm.runInContext(src, context);
+
+(async () => {
+    const chosenVoice = context.selectPreferredWebSpeechVoice([
+        { name: 'Samantha', lang: 'en-US' },
+        { name: 'Jenny', lang: 'en-US' },
+        { name: 'Emma (Natural)', lang: 'en-US' },
+    ]);
+    assert.equal(chosenVoice.name, 'Emma (Natural)');
+    const voiceCfg = vm.runInContext('VOICE_CONFIG', context);
+    assert.equal(voiceCfg.neuralVoice, 'en-US-EmmaNeural');
+    assert.equal(voiceCfg.neuralRate, '+12%');
+    assert.equal(voiceCfg.rate, 1.15);
+
+    // 1. AltRight while speaking prevents default and calls stopSpeaking()
+    const play1 = context.speakText('Testing Right Option stop shortcut.');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(elements['agent-status'].textContent, 'SPEAKING');
+    assert.equal(ttsFetchBodies[0].voice, 'en-US-EmmaNeural');
+    assert.equal(ttsFetchBodies[0].rate, '+12%');
+    const audio1 = createdAudios[0];
+    let prevented = false;
+    context.document.dispatchEvent({
+        type: 'keydown',
+        code: 'AltRight',
+        key: 'Alt',
+        preventDefault() { prevented = true; },
+    });
+    await play1;
+    assert.equal(prevented, true);
+    assert.equal(audio1.paused, true);
+    assert.equal(elements['agent-status'].textContent, 'IDLE');
+    assert.ok(synthCancelled.length >= 1);
+
+    // 2. Escape, AudioVolumeDown, MediaStop shortcuts stop active speech
+    for (const evt of [
+        { type: 'keydown', code: 'Escape', key: 'Escape', preventDefault() {} },
+        { type: 'keydown', code: 'AudioVolumeDown', key: 'AudioVolumeDown', preventDefault() {} },
+        { type: 'keydown', code: 'MediaStop', key: 'MediaStop', preventDefault() {} },
+    ]) {
+        const playLoop = context.speakText('Testing shortcut stop.');
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(elements['agent-status'].textContent, 'SPEAKING');
+        context.document.dispatchEvent(evt);
+        await playLoop;
+        assert.equal(elements['agent-status'].textContent, 'IDLE');
+    }
+
+    // 3. volumechange (Volume Down) while speaking stops audio and restores volume=1.0
+    const play2 = context.speakText('Testing volume down stop handler.');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(elements['agent-status'].textContent, 'SPEAKING');
+    const audioLast = createdAudios[createdAudios.length - 1];
+    audioLast.volume = 0.75;
+    audioLast.dispatchEvent({ type: 'volumechange' });
+    await play2;
+    assert.equal(audioLast.paused, true);
+    assert.equal(audioLast.volume, 1.0);
+    assert.equal(elements['agent-status'].textContent, 'IDLE');
+
+    // 4. AltRight when IDLE does not preventDefault
+    let idlePrevented = false;
+    context.document.dispatchEvent({
+        type: 'keydown',
+        code: 'AltRight',
+        key: 'Alt',
+        preventDefault() { idlePrevented = true; },
+    });
+    assert.equal(idlePrevented, false);
+})().catch((err) => {
+    console.error(err);
+    process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        ["node", "-e", node_script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node runtime test failed: {proc.stderr}\n{proc.stdout}"
+    )
+
+
+def test_gmail_authenticator_cloud_token_env_and_readonly_refresh(tmp_path):
+    token_file = tmp_path / ".gmail_token.json"
+    env_token_data = {
+        "token": "expired_cloud_token",
+        "refresh_token": "cloud_refresh_token",
+        "token_uri": "https://oauth2.googleapis.com/token",
+        "client_id": "cloud_client_id",
+        "client_secret": "cloud_client_secret",
+        "scopes": GMAIL_SCOPES,
+    }
+
+    with (
+        patch.dict(
+            os.environ, {"GMAIL_TOKEN_JSON": json.dumps(env_token_data)}, clear=True
+        ),
+        patch("backend.integrations.gmail.auth.Credentials") as mock_creds_cls,
+        patch("backend.integrations.gmail.auth.Request") as mock_request_cls,
+    ):
+        mock_creds = MagicMock()
+        mock_creds.valid = False
+        mock_creds.expired = True
+        mock_creds.refresh_token = "cloud_refresh_token"
+        mock_creds.to_json.return_value = '{"token": "refreshed_cloud_token"}'
+        mock_creds_cls.from_authorized_user_info.return_value = mock_creds
+
+        auth = GmailAuthenticator(token_path=str(token_file))
+
+        # Simulate a read-only container filesystem during credential persistence
+        with patch.object(auth, "_save_credentials", wraps=auth._save_credentials):
+            real_open = open
+
+            def _readonly_open(file, mode="r", *args, **kwargs):
+                if "w" in mode and str(token_file) in str(file):
+                    raise PermissionError("Read-only file system")
+                return real_open(file, mode, *args, **kwargs)
+
+            with patch("builtins.open", side_effect=_readonly_open):
+                creds = auth.get_credentials()
+
+        assert creds is mock_creds
+        mock_creds_cls.from_authorized_user_info.assert_called_once_with(
+            env_token_data, GMAIL_SCOPES
+        )
+        mock_creds.refresh.assert_called_once_with(mock_request_cls.return_value)
+
+
+def test_gmail_authenticator_invalid_env_json_returns_none(tmp_path):
+    token_file = tmp_path / ".gmail_token.json"
+    with patch.dict(os.environ, {"GMAIL_TOKEN_JSON": "{not valid json"}, clear=True):
+        auth = GmailAuthenticator(token_path=str(token_file))
+        assert auth._load_credentials() is None

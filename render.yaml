@@ -29,3 +29,8 @@ services:
         sync: false
       - key: TURSO_AUTH_TOKEN
         sync: false
+      # Neural TTS voice & rate defaults (Edge-TTS)
+      - key: PIXIE_TTS_VOICE
+        value: "en-US-EmmaNeural"
+      - key: PIXIE_TTS_RATE
+        value: "+12%"

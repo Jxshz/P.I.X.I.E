@@ -236,8 +236,8 @@ class StorageCancelRequest(BaseModel):
     session_id: str | None = None
 
 
-DEFAULT_TTS_VOICE = "en-GB-RyanNeural"
-DEFAULT_TTS_RATE = "+8%"
+DEFAULT_TTS_VOICE = "en-US-EmmaNeural"
+DEFAULT_TTS_RATE = "+12%"
 MAX_TTS_CHARS = 1200
 
 

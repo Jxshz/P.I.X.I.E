@@ -20,6 +20,7 @@ class GmailAuthenticator:
     def __init__(self, token_path: str = ".gmail_token.json"):
         # We store the token in the root of the project to isolate from SQLite state
         self.token_path = Path(token_path).resolve()
+        self._loaded_from_env = False
 
     def _get_client_config(self) -> dict:
         """Constructs the client config from environment variables."""
@@ -43,8 +44,24 @@ class GmailAuthenticator:
             }
         }
 
+    def _load_credentials_from_env(self) -> Credentials | None:
+        """Loads authorized user credentials directly from GMAIL_TOKEN_JSON."""
+        raw_token_json = os.getenv("GMAIL_TOKEN_JSON", "").strip()
+        if not raw_token_json:
+            return None
+        try:
+            creds_data = json.loads(raw_token_json)
+            if not isinstance(creds_data, dict):
+                return None
+            creds = Credentials.from_authorized_user_info(creds_data, GMAIL_SCOPES)
+            self._loaded_from_env = True
+            return creds
+        except Exception:
+            return None
+
     def _load_credentials(self) -> Credentials | None:
-        """Loads existing credentials from the secure local file."""
+        """Loads existing credentials from local disk or GMAIL_TOKEN_JSON env var."""
+        self._loaded_from_env = False
         if self.token_path.exists():
             try:
                 # Enforce file permissions check (skip on Windows, but this is a macOS target)
@@ -61,17 +78,22 @@ class GmailAuthenticator:
                         creds_data, GMAIL_SCOPES
                     )
             except Exception:
-                return None
-        return None
+                pass
+
+        return self._load_credentials_from_env()
 
     def _save_credentials(self, creds: Credentials) -> None:
         """Saves the credentials to the secure local file with restrictive permissions."""
-        with open(self.token_path, "w", encoding="utf-8") as f:
-            f.write(creds.to_json())
+        try:
+            with open(self.token_path, "w", encoding="utf-8") as f:
+                f.write(creds.to_json())
 
-        # Enforce 0o600 permissions so only the owner can read/write the token
-        if hasattr(os, "chmod"):
-            self.token_path.chmod(0o600)
+            # Enforce 0o600 permissions so only the owner can read/write the token
+            if hasattr(os, "chmod"):
+                self.token_path.chmod(0o600)
+        except OSError:
+            if not self._loaded_from_env:
+                raise
 
     def get_credentials(self) -> Credentials:
         """
@@ -89,7 +111,7 @@ class GmailAuthenticator:
                 # Run local server on port 0 to find a free port
                 creds = flow.run_local_server(port=0)
 
-            # Save the valid credentials
+            # Save refreshed/new credentials (tolerating read-only cloud disks when loaded from env)
             self._save_credentials(creds)
 
         return creds
