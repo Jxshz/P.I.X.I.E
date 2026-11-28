@@ -1,5 +1,6 @@
 import asyncio
 import hmac
+import io
 import os
 import time
 from contextlib import asynccontextmanager
@@ -9,10 +10,16 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+try:
+    import edge_tts
+except ImportError:
+    edge_tts = None
+
 from backend.agent.core import RateLimitException
+from backend.agent.personality import generate_spoken_response
 from backend.agent.session_manager import SessionManager
 from backend.automation.scheduler import TriggerScheduler
 from backend.devices.relay import DEFAULT_HEARTBEAT_SECONDS, device_relay
@@ -229,6 +236,17 @@ class StorageCancelRequest(BaseModel):
     session_id: str | None = None
 
 
+DEFAULT_TTS_VOICE = "en-GB-RyanNeural"
+DEFAULT_TTS_RATE = "+8%"
+MAX_TTS_CHARS = 1200
+
+
+class TTSRequest(BaseModel):
+    text: str
+    voice: str | None = None
+    rate: str | None = None
+
+
 class SessionResponse(BaseModel):
     id: str
     title: str
@@ -395,6 +413,79 @@ def lock_storage_endpoint(raw_request: Request):
     unlock_token = raw_request.headers.get(STORAGE_UNLOCK_HEADER_NAME, "").strip()
     lock_storage(unlock_token or None)
     return {"locked": True, "status": "locked"}
+
+
+def _prepare_tts_text(raw_text: str) -> str:
+    stripped = raw_text.strip()
+    if not stripped:
+        raise HTTPException(status_code=400, detail="Text must not be empty.")
+    spoken = generate_spoken_response(stripped).strip()
+    if not spoken:
+        raise HTTPException(status_code=400, detail="Spoken text must not be empty.")
+    capped = spoken[:MAX_TTS_CHARS].strip()
+    if not capped:
+        raise HTTPException(status_code=400, detail="Spoken text must not be empty.")
+    return capped
+
+
+@app.post("/api/tts")
+async def tts_endpoint(payload: TTSRequest):
+    """
+    Synthesizes natural neural speech via Edge-TTS and streams audio/mpeg
+    bytes directly from memory (zero disk writes). Exempt from LLM rate limits.
+    """
+    spoken_text = _prepare_tts_text(payload.text)
+    if edge_tts is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Neural TTS backend (edge-tts) is not installed.",
+        )
+
+    default_voice = (
+        os.getenv("PIXIE_TTS_VOICE", DEFAULT_TTS_VOICE).strip() or DEFAULT_TTS_VOICE
+    )
+    default_rate = (
+        os.getenv("PIXIE_TTS_RATE", DEFAULT_TTS_RATE).strip() or DEFAULT_TTS_RATE
+    )
+    voice = (payload.voice or "").strip() or default_voice
+    rate = (payload.rate or "").strip() or default_rate
+
+    audio_buffer = io.BytesIO()
+    try:
+        communicate = edge_tts.Communicate(
+            text=spoken_text,
+            voice=voice,
+            rate=rate,
+        )
+        async for chunk in communicate.stream():
+            if isinstance(chunk, dict) and chunk.get("type") == "audio":
+                data = chunk.get("data")
+                if data:
+                    audio_buffer.write(data)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Neural TTS synthesis failed.",
+        ) from exc
+
+    audio_size = audio_buffer.tell()
+    if audio_size == 0:
+        raise HTTPException(
+            status_code=502,
+            detail="Neural TTS synthesis returned no audio.",
+        )
+
+    audio_buffer.seek(0)
+    return StreamingResponse(
+        audio_buffer,
+        media_type="audio/mpeg",
+        headers={
+            "Content-Length": str(audio_size),
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 def _rate_limit_json_response(exc: RateLimitException) -> JSONResponse:

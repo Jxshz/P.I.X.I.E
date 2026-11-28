@@ -296,32 +296,92 @@ async function apiFetch(url, options = {}, allowPrompt = true) {
 const VOICE_CONFIG = {
     lang: 'en-US',
     pitch: 1.0,
-    rate: 0.95, // Slightly slower for natural conversational feel
-    preferredVoices: ['Samantha', 'Google US English', 'Microsoft Zira', 'Alex']
+    rate: 1.12,
+    audioPlaybackRate: 1.05,
+    preferredVoices: [
+        'Daniel',
+        'Ava',
+        'Samantha',
+        'Google UK English Male',
+        'Google US English'
+    ],
+    qualityKeywords: ['Natural', 'Neural', 'Enhanced']
 };
 
 let selectedVoice = null;
 
-function loadVoices() {
-    const voices = window.speechSynthesis.getVoices();
-    if (!voices.length) return;
+function selectPreferredWebSpeechVoice(voices) {
+    if (!voices || !voices.length) return null;
+    const englishVoices = voices.filter(
+        v => v.lang && v.lang.toLowerCase().startsWith('en')
+    );
+    const pool = englishVoices.length ? englishVoices : voices;
 
-    // Try to find a preferred voice
     for (const name of VOICE_CONFIG.preferredVoices) {
-        const voice = voices.find(v => v.name.includes(name) && v.lang.startsWith('en'));
-        if (voice) {
-            selectedVoice = voice;
-            return;
-        }
+        const enhancedMatch = pool.find(
+            v =>
+                v.name.includes(name) &&
+                VOICE_CONFIG.qualityKeywords.some(kw => v.name.includes(kw))
+        );
+        if (enhancedMatch) return enhancedMatch;
+
+        const match = pool.find(v => v.name.includes(name));
+        if (match) return match;
     }
 
-    // Fallback to first available English voice
-    selectedVoice = voices.find(v => v.lang.startsWith('en')) || voices[0];
+    const neuralOrEnhanced = pool.find(v =>
+        VOICE_CONFIG.qualityKeywords.some(kw => v.name.includes(kw))
+    );
+    if (neuralOrEnhanced) return neuralOrEnhanced;
+
+    return englishVoices[0] || voices[0];
+}
+
+function loadVoices() {
+    if (!('speechSynthesis' in window)) return null;
+    const voices = window.speechSynthesis.getVoices();
+    if (!voices.length) return null;
+    selectedVoice = selectPreferredWebSpeechVoice(voices);
+    return selectedVoice;
+}
+
+function waitForVoices(timeoutMs = 750) {
+    if (!('speechSynthesis' in window)) return Promise.resolve(null);
+    const existing = loadVoices();
+    if (existing) return Promise.resolve(existing);
+
+    return new Promise((resolve) => {
+        let settled = false;
+        let timer = null;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (timer !== null) clearTimeout(timer);
+            if (typeof window.speechSynthesis.removeEventListener === 'function') {
+                window.speechSynthesis.removeEventListener('voiceschanged', onVoicesChanged);
+            }
+            resolve(loadVoices());
+        };
+        const onVoicesChanged = () => {
+            if (window.speechSynthesis.getVoices().length > 0) {
+                finish();
+            }
+        };
+        if (typeof window.speechSynthesis.addEventListener === 'function') {
+            window.speechSynthesis.addEventListener('voiceschanged', onVoicesChanged);
+        }
+        window.speechSynthesis.onvoiceschanged = onVoicesChanged;
+        timer = setTimeout(finish, timeoutMs);
+    });
 }
 
 if ('speechSynthesis' in window) {
     loadVoices();
-    window.speechSynthesis.onvoiceschanged = loadVoices;
+    if (typeof window.speechSynthesis.addEventListener === 'function') {
+        window.speechSynthesis.addEventListener('voiceschanged', loadVoices);
+    } else {
+        window.speechSynthesis.onvoiceschanged = loadVoices;
+    }
 }
 
 let currentState = 'IDLE';
@@ -406,10 +466,7 @@ function stopRecording() {
 micBtn.addEventListener('click', () => {
     // Interruption support: stop speech if currently speaking
     if (currentState === 'SPEAKING') {
-        if ('speechSynthesis' in window) {
-            window.speechSynthesis.cancel();
-        }
-        setStatus('IDLE');
+        stopSpeaking('IDLE');
     }
 
     if (isRecording) {
@@ -437,39 +494,181 @@ function appendMessage(text, sender) {
     chatBox.scrollTop = chatBox.scrollHeight;
 }
 
-function speakText(text) {
-    if ('speechSynthesis' in window) {
-        // Cancel any ongoing speech
-        window.speechSynthesis.cancel();
+let activeTtsRequestId = 0;
+let activeTtsAbortController = null;
+let activeAudio = null;
+let activeAudioUrl = null;
+let activeAudioCleanupResolve = null;
 
-        setStatus('SPEAKING');
-        const utterance = new SpeechSynthesisUtterance(text);
-
-        if (selectedVoice) {
-            utterance.voice = selectedVoice;
+function cleanupActiveAudio() {
+    if (activeAudioCleanupResolve) {
+        const resolvePending = activeAudioCleanupResolve;
+        activeAudioCleanupResolve = null;
+        resolvePending();
+    }
+    if (activeAudio) {
+        try {
+            activeAudio.onended = null;
+            activeAudio.onerror = null;
+            activeAudio.pause();
+            activeAudio.src = '';
+        } catch (e) {
+            // Ignore audio cleanup errors
         }
-        utterance.lang = VOICE_CONFIG.lang;
-        utterance.pitch = VOICE_CONFIG.pitch;
-        utterance.rate = VOICE_CONFIG.rate;
+        activeAudio = null;
+    }
+    if (activeAudioUrl) {
+        URL.revokeObjectURL(activeAudioUrl);
+        activeAudioUrl = null;
+    }
+}
 
-        utterance.onend = () => {
-            if (currentState === 'SPEAKING') {
-                setStatus('IDLE');
-            }
-        };
-        utterance.onerror = (e) => {
-            if (e.error === 'canceled' || e.error === 'interrupted') return;
-            console.error('Speech synthesis error:', e);
-            if (currentState === 'SPEAKING') {
-                setStatus('ERROR');
-                setTimeout(() => {
-                    if (currentState === 'ERROR') setStatus('IDLE');
-                }, 2000);
-            }
-        };
-        window.speechSynthesis.speak(utterance);
+function stopSpeaking(nextStatus = 'IDLE') {
+    activeTtsRequestId += 1;
+    if (activeTtsAbortController) {
+        activeTtsAbortController.abort();
+        activeTtsAbortController = null;
+    }
+    cleanupActiveAudio();
+    if ('speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+    }
+    if (nextStatus !== null) {
+        setStatus(nextStatus);
+    }
+}
+
+async function speakWithWebSpeech(text, requestId) {
+    if (!('speechSynthesis' in window)) {
+        if (requestId === activeTtsRequestId && currentState === 'SPEAKING') {
+            setStatus('IDLE');
+        }
+        return;
+    }
+
+    const voice = await waitForVoices();
+    if (requestId !== activeTtsRequestId) return;
+
+    window.speechSynthesis.cancel();
+    setStatus('SPEAKING');
+
+    const utterance = new SpeechSynthesisUtterance(text);
+    const chosenVoice = voice || selectedVoice;
+    if (chosenVoice) {
+        utterance.voice = chosenVoice;
+        utterance.lang = chosenVoice.lang || VOICE_CONFIG.lang;
     } else {
+        utterance.lang = VOICE_CONFIG.lang;
+    }
+    utterance.pitch = VOICE_CONFIG.pitch;
+    utterance.rate = VOICE_CONFIG.rate;
+
+    utterance.onend = () => {
+        if (requestId === activeTtsRequestId && currentState === 'SPEAKING') {
+            setStatus('IDLE');
+        }
+    };
+    utterance.onerror = (e) => {
+        if (e.error === 'canceled' || e.error === 'interrupted') return;
+        console.error('Speech synthesis error:', e);
+        if (requestId === activeTtsRequestId && currentState === 'SPEAKING') {
+            setStatus('ERROR');
+            setTimeout(() => {
+                if (currentState === 'ERROR') setStatus('IDLE');
+            }, 2000);
+        }
+    };
+    window.speechSynthesis.speak(utterance);
+}
+
+async function speakText(text) {
+    if (!text || !text.trim()) {
         setStatus('IDLE');
+        return;
+    }
+
+    stopSpeaking(null);
+    const requestId = activeTtsRequestId;
+    setStatus('SPEAKING');
+
+    const controller =
+        typeof AbortController === 'function' ? new AbortController() : null;
+    activeTtsAbortController = controller;
+
+    try {
+        const response = await apiFetch(
+            `${API_BASE}/tts`,
+            {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ text }),
+                signal: controller ? controller.signal : undefined
+            },
+            false
+        );
+
+        if (activeTtsAbortController === controller) {
+            activeTtsAbortController = null;
+        }
+        if (requestId !== activeTtsRequestId) return;
+
+        if (!response.ok) {
+            throw new Error(`TTS endpoint failed with status ${response.status}`);
+        }
+
+        const audioBlob = await response.blob();
+        if (requestId !== activeTtsRequestId) return;
+        if (!audioBlob || audioBlob.size === 0) {
+            throw new Error('TTS endpoint returned empty audio');
+        }
+
+        const objectUrl = URL.createObjectURL(audioBlob);
+        activeAudioUrl = objectUrl;
+        const audio = new Audio(objectUrl);
+        activeAudio = audio;
+        audio.defaultPlaybackRate = VOICE_CONFIG.audioPlaybackRate;
+        audio.playbackRate = VOICE_CONFIG.audioPlaybackRate;
+
+        await new Promise((resolve, reject) => {
+            activeAudioCleanupResolve = resolve;
+            audio.onended = () => {
+                activeAudioCleanupResolve = null;
+                cleanupActiveAudio();
+                if (requestId === activeTtsRequestId && currentState === 'SPEAKING') {
+                    setStatus('IDLE');
+                }
+                resolve();
+            };
+            audio.onerror = () => {
+                activeAudioCleanupResolve = null;
+                cleanupActiveAudio();
+                reject(new Error('HTMLAudioElement playback error'));
+            };
+
+            const playPromise = audio.play();
+            if (playPromise && typeof playPromise.then === 'function') {
+                playPromise
+                    .then(() => {
+                        if (activeAudio === audio) {
+                            audio.playbackRate = VOICE_CONFIG.audioPlaybackRate;
+                        }
+                    })
+                    .catch((playErr) => {
+                        activeAudioCleanupResolve = null;
+                        cleanupActiveAudio();
+                        reject(playErr);
+                    });
+            }
+        });
+    } catch (err) {
+        if (activeTtsAbortController === controller) {
+            activeTtsAbortController = null;
+        }
+        if (requestId !== activeTtsRequestId || (err && err.name === 'AbortError')) {
+            return;
+        }
+        console.warn('Edge-TTS playback failed, falling back to browser speech:', err);
+        await speakWithWebSpeech(text, requestId);
     }
 }
 
@@ -1196,9 +1395,7 @@ async function sendMessage(isVoice = false) {
 
     // Interruption support for typed text
     if (currentState === 'SPEAKING') {
-        if ('speechSynthesis' in window) {
-            window.speechSynthesis.cancel();
-        }
+        stopSpeaking(null);
     }
 
     appendMessage(text, 'user');
@@ -1254,10 +1451,7 @@ async function sendMessage(isVoice = false) {
 
 sendBtn.addEventListener('click', () => {
     if (currentState === 'SPEAKING') {
-        if ('speechSynthesis' in window) {
-            window.speechSynthesis.cancel();
-        }
-        setStatus('IDLE');
+        stopSpeaking('IDLE');
         return;
     }
     sendMessage(false);
