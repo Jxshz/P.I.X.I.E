@@ -182,13 +182,16 @@ def test_invalid_session_handling(client):
     assert res.json()["detail"] == "Session not found"
 
 
-# 12. Test strict browser persistence boundary in frontend files (only pixie_active_session_id)
+# 12. Test strict browser persistence boundary in frontend files (only pixie_active_session_id + ephemeral unlock token)
 def test_no_browser_persistence_mechanisms():
     with open("/Users/novus/Documents/P.I.X.I.E/frontend/app.js", "r") as f:
         app_js_content = f.read()
 
     assert "pixie_active_session_id" in app_js_content
-    assert "sessionStorage" not in app_js_content
+    assert "sessionStorage.setItem(UNLOCK_TOKEN_STORAGE_KEY" in app_js_content
+    assert "sessionStorage.setItem('messages'" not in app_js_content
+    assert "sessionStorage.setItem('history'" not in app_js_content
+    assert "sessionStorage.setItem('conversation'" not in app_js_content
     assert "indexedDB" not in app_js_content
     assert "document.cookie" not in app_js_content
 

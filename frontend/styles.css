@@ -533,13 +533,26 @@ body[data-state="SPEAKING"] .icon-stop {
     gap: 2rem;
 }
 
+.dashboard-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 1rem;
+}
+
 .dashboard-header h2 {
     font-size: 1.1rem;
     font-weight: 600;
     letter-spacing: 0.05em;
     color: var(--text);
-    border-bottom: 1px solid var(--border);
-    padding-bottom: 1rem;
+}
+
+.lock-action-btn {
+    color: var(--text);
+    border-color: var(--border);
+    padding: 0.28rem 0.7rem;
 }
 
 .dashboard-content {
@@ -856,4 +869,115 @@ body[data-state="SPEAKING"] .icon-stop {
 .connection-banner-dismiss:hover {
     color: var(--text);
     background-color: var(--surface-soft);
+}
+
+/* 15. Passcode Lock Overlay */
+.passcode-lock-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 2000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1.5rem;
+    background-color: rgba(0, 0, 0, 0.96);
+    backdrop-filter: blur(10px);
+}
+
+.passcode-lock-overlay.hidden,
+.passcode-error.hidden {
+    display: none !important;
+}
+
+.passcode-lock-card {
+    width: 100%;
+    max-width: 340px;
+    background-color: #09090b;
+    border: 1px solid #27272a;
+    border-radius: 8px;
+    padding: 1.5rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+}
+
+.passcode-lock-header {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+}
+
+.passcode-lock-mark {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    border: 3px solid #ffffff;
+    background: radial-gradient(circle, #ffffff 34%, #000000 36%);
+    flex-shrink: 0;
+}
+
+.passcode-lock-title {
+    font-size: 0.85rem;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    color: #ffffff;
+}
+
+.passcode-lock-subtitle {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+}
+
+.passcode-lock-form {
+    display: flex;
+    gap: 0.5rem;
+}
+
+.passcode-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    background-color: #000000;
+    color: #ffffff;
+    border: 1px solid #27272a;
+    border-radius: 4px;
+    padding: 0.55rem 0.7rem;
+    font-family: monospace;
+    font-size: 0.9rem;
+    outline: none;
+    transition: border-color 0.2s ease;
+}
+
+.passcode-input:focus {
+    border-color: #ffffff;
+}
+
+.passcode-unlock-btn {
+    background-color: #ffffff;
+    color: #000000;
+    border: 1px solid #ffffff;
+    border-radius: 4px;
+    padding: 0.55rem 0.9rem;
+    font-family: inherit;
+    font-size: 0.78rem;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition: opacity 0.2s ease;
+}
+
+.passcode-unlock-btn:hover {
+    opacity: 0.88;
+}
+
+.passcode-unlock-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.passcode-error {
+    font-size: 0.75rem;
+    color: #ffffff;
+    border-left: 2px solid #ffffff;
+    padding-left: 0.55rem;
 }

@@ -131,10 +131,13 @@ def isolate_databases_and_session_manager(tmp_path):
         main_mod.session_manager = created_sm
 
     from backend.security.kill_switch import reset_kill_switch
+    from backend.security.passcode import reset_passcode_state
 
     reset_kill_switch()
+    reset_passcode_state()
     yield iso_dir
     reset_kill_switch()
+    reset_passcode_state()
 
     if created_sm is not None:
         try:
@@ -167,6 +170,9 @@ def isolate_gmail_oauth_for_tests():
     env.pop("GMAIL_CLIENT_ID", None)
     env.pop("GMAIL_CLIENT_SECRET", None)
     env.pop("PIXIE_API_TOKEN", None)
+    env.pop("PIXIE_PASSCODE_HASH", None)
+    env.pop("PIXIE_PASSCODE", None)
+    env.pop("PIXIE_UNLOCK_TTL_MINUTES", None)
     env["DISABLE_SCHEDULER"] = "1"
 
     oauth_patch = patch(

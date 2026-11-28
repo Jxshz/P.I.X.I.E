@@ -214,12 +214,14 @@ def test_18_no_duplicate_session_state_variable():
     assert "selectedSessionId" not in js
 
 
-# 19. Test strict browser persistence boundary (only pixie_active_session_id)
+# 19. Test strict browser persistence boundary (only pixie_active_session_id + ephemeral unlock token)
 def test_19_no_browser_persistence_introduced():
     with open("/Users/novus/Documents/P.I.X.I.E/frontend/app.js", "r") as f:
         js = f.read()
     assert "pixie_active_session_id" in js
-    assert "sessionStorage" not in js
+    assert "sessionStorage.setItem(UNLOCK_TOKEN_STORAGE_KEY" in js
+    assert "sessionStorage.setItem('messages'" not in js
+    assert "sessionStorage.setItem('history'" not in js
     assert "document.cookie" not in js
 
 

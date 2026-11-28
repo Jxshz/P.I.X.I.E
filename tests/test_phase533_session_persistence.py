@@ -166,7 +166,10 @@ def test_12_no_forbidden_browser_storage():
     with open("frontend/app.js", "r") as f:
         js = f.read()
 
-    assert "sessionStorage" not in js
+    assert "sessionStorage.setItem(UNLOCK_TOKEN_STORAGE_KEY" in js
+    assert "sessionStorage.setItem('messages'" not in js
+    assert "sessionStorage.setItem('history'" not in js
+    assert "sessionStorage.setItem('conversation'" not in js
     assert "indexedDB" not in js
     assert "document.cookie" not in js
 

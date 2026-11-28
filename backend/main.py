@@ -18,6 +18,18 @@ from backend.security.kill_switch import (
     reset_kill_switch,
     trigger_kill_switch,
 )
+from backend.security.passcode import (
+    UNLOCK_HEADER_NAME,
+    check_unlock_rate_limit,
+    get_unlock_ttl_minutes,
+    is_passcode_configured,
+    issue_unlock_token,
+    lock_session,
+    record_failed_unlock_attempt,
+    reset_failed_unlock_attempts,
+    verify_passcode,
+    verify_unlock_token,
+)
 from backend.storage.automation_store import AutomationStore
 from backend.storage.execution_store import ExecutionStore
 
@@ -112,7 +124,34 @@ def _is_auth_exempt(method: str, path: str) -> bool:
     return False
 
 
+def _is_passcode_protected(method: str, path: str) -> bool:
+    if method == "OPTIONS":
+        return False
+    normalized = path.rstrip("/") or "/"
+    if normalized in ("/chat", "/voice", "/confirm", "/usage/history", "/api/clear"):
+        return True
+    return normalized == "/sessions" or normalized.startswith("/sessions/")
+
+
 app = FastAPI(title="P.I.X.I.E. Backend", version="0.1.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def enforce_passcode_auth(request: Request, call_next):
+    if is_passcode_configured() and _is_passcode_protected(
+        request.method, request.url.path
+    ):
+        unlock_token = request.headers.get(UNLOCK_HEADER_NAME, "").strip()
+        if not verify_unlock_token(unlock_token):
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "detail": "Passcode unlock required",
+                    "passcode_required": True,
+                },
+                headers={"WWW-Authenticate": "Pixie-Unlock"},
+            )
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -144,6 +183,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=[UNLOCK_HEADER_NAME],
 )
 
 
@@ -189,6 +229,10 @@ class UpdateSessionRequest(BaseModel):
     title: str
 
 
+class PasscodeUnlockRequest(BaseModel):
+    passcode: str
+
+
 class SessionResponse(BaseModel):
     id: str
     title: str
@@ -213,7 +257,63 @@ def resolve_target_session_id(session_id: str | None) -> str:
 
 @app.get("/health")
 def health_check():
+    if is_passcode_configured():
+        return {"status": "ok", "passcode_required": True}
     return {"status": "ok"}
+
+
+@app.post("/api/auth/unlock")
+def unlock_auth_endpoint(payload: PasscodeUnlockRequest, request: Request):
+    """
+    Verifies the user passcode and returns a signed short-lived X-Pixie-Unlock token.
+    Rate-limited to max 5 failed attempts per minute per client.
+    """
+    if not is_passcode_configured():
+        raise HTTPException(status_code=400, detail="Passcode lock is not configured.")
+
+    client_key = request.client.host if request.client else "local"
+    allowed, retry_after = check_unlock_rate_limit(client_key)
+    if not allowed:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "detail": "Too many failed passcode attempts. Try again later.",
+                "retry_after": retry_after,
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    if not verify_passcode(payload.passcode):
+        record_failed_unlock_attempt(client_key)
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "Invalid passcode"},
+            headers={"WWW-Authenticate": "Pixie-Unlock"},
+        )
+
+    reset_failed_unlock_attempts(client_key)
+    token, expires_at = issue_unlock_token()
+    return JSONResponse(
+        status_code=200,
+        content={
+            "unlocked": True,
+            "token": token,
+            "expires_at": expires_at,
+            "ttl_minutes": get_unlock_ttl_minutes(),
+        },
+        headers={UNLOCK_HEADER_NAME: token},
+    )
+
+
+@app.post("/api/auth/lock")
+def lock_auth_endpoint(request: Request):
+    """
+    Immediately locks the active session by revoking the provided X-Pixie-Unlock token
+    (or invalidating all issued unlock tokens when no token header is provided).
+    """
+    unlock_token = request.headers.get(UNLOCK_HEADER_NAME, "").strip()
+    lock_session(unlock_token or None)
+    return {"locked": True, "status": "locked"}
 
 
 def _rate_limit_json_response(exc: RateLimitException) -> JSONResponse:
