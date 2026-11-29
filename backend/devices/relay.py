@@ -141,20 +141,56 @@ def normalize_storage_device_id(device_id: Any = None) -> str:
         return "mac"
 
 
+_ANDROID_ROOT_PREFIXES = (
+    "/storage/emulated/0",
+    "/storage/self/primary",
+    "/sdcard",
+)
+_USER_HOME_PREFIX_RE = re.compile(r"^/(?:Users|home)/[^/]+(?:/(.*))?$")
+
+
+def _strip_root_prefix(cleaned: str, prefix: str) -> str | None:
+    norm_prefix = re.sub(r"/+", "/", prefix).rstrip("/")
+    if not norm_prefix or norm_prefix == "/":
+        return None
+    if cleaned == norm_prefix or cleaned.rstrip("/") == norm_prefix:
+        return "."
+    if cleaned.startswith(norm_prefix + "/"):
+        return cleaned[len(norm_prefix) + 1 :].strip("/") or "."
+    return None
+
+
 def normalize_remote_storage_path(path_value: Any) -> str:
     """
-    Normalizes remote directory/path inputs so '/', '', '~', '~/', or None resolve
-    to the device worker root ('.') instead of scanning system '/' or failing out-of-root.
+    Normalizes remote directory/path inputs so '/', '', '~', '~/', None, or
+    worker root prefixes (e.g. '/storage/emulated/0/', '/Users/novus/') resolve
+    to relative paths inside the device worker root instead of failing out-of-root.
     """
     if path_value is None:
         return "."
-    cleaned = str(path_value).strip()
+    cleaned = re.sub(r"/+", "/", str(path_value).strip())
     if cleaned in ("", ".", "/", "~", "~/"):
         return "."
     if cleaned.startswith("~/"):
-        stripped = cleaned[2:].lstrip("/")
-        return stripped or "."
-    return cleaned
+        return cleaned[2:].strip("/") or "."
+
+    env_root = os.getenv("PIXIE_DEVICE_ROOT", "").strip()
+    if env_root:
+        stripped_env = _strip_root_prefix(cleaned, env_root)
+        if stripped_env is not None:
+            return stripped_env
+
+    for android_prefix in _ANDROID_ROOT_PREFIXES:
+        stripped = _strip_root_prefix(cleaned, android_prefix)
+        if stripped is not None:
+            return stripped
+
+    home_match = _USER_HOME_PREFIX_RE.match(cleaned)
+    if home_match:
+        rel = (home_match.group(1) or "").strip("/")
+        return rel or "."
+
+    return cleaned.rstrip("/") if cleaned != "/" else "."
 
 
 def should_default_to_mac_relay() -> bool:

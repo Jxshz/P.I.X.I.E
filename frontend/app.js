@@ -329,9 +329,9 @@ const VOICE_CONFIG = {
     enabled: true,
     lang: 'en-US',
     pitch: 1.0,
-    rate: 1.0,
+    rate: 1.12,
     neuralVoice: 'en-US-EmmaNeural',
-    neuralRate: '+0%',
+    neuralRate: '+12%',
     audioPlaybackRate: 1.0,
     ttsTimeoutMs: 4000,
     voiceWaitTimeoutMs: 300,
@@ -340,10 +340,31 @@ const VOICE_CONFIG = {
         'Aria',
         'Ava',
         'Jenny',
-        'Samantha'
+        'Samantha',
+        'Daniel',
+        'Alex',
+        'Google UK English',
+        'Google US English'
     ],
     qualityKeywords: ['Natural', 'Neural', 'Enhanced']
 };
+
+function clampSpeechRate(rate, fallback = 1.12) {
+    const numeric = Number(rate);
+    if (!Number.isFinite(numeric) || numeric <= 0) {
+        return fallback;
+    }
+    return Math.max(1.0, Math.min(1.3, numeric));
+}
+
+function clampNeuralRate(rate, fallback = '+12%') {
+    const match = typeof rate === 'string' && rate.trim().match(/^([+-]?\d+(?:\.\d+)?)%$/);
+    if (!match) {
+        return fallback;
+    }
+    const pct = Math.max(5, Math.min(30, Number(match[1])));
+    return `+${Math.round(pct)}%`;
+}
 
 let selectedVoice = null;
 let audioUnlocked = false;
@@ -356,24 +377,34 @@ const AUDIO_UNLOCK_EVENTS = ['pointerdown', 'touchstart', 'keydown'];
 function selectPreferredWebSpeechVoice(voices) {
     if (!voices || !voices.length) return null;
     const englishVoices = voices.filter(
-        v => v.lang && v.lang.toLowerCase().startsWith('en')
+        v =>
+            (v.lang && v.lang.toLowerCase().startsWith('en')) ||
+            (!v.lang &&
+                VOICE_CONFIG.preferredVoices.some(name =>
+                    (v.name || '').toLowerCase().includes(name.toLowerCase())
+                ))
     );
     const pool = englishVoices.length ? englishVoices : voices;
 
     for (const name of VOICE_CONFIG.preferredVoices) {
+        const needle = name.toLowerCase();
         const enhancedMatch = pool.find(
             v =>
-                v.name.includes(name) &&
-                VOICE_CONFIG.qualityKeywords.some(kw => v.name.includes(kw))
+                (v.name || '').toLowerCase().includes(needle) &&
+                VOICE_CONFIG.qualityKeywords.some(kw =>
+                    (v.name || '').toLowerCase().includes(kw.toLowerCase())
+                )
         );
         if (enhancedMatch) return enhancedMatch;
 
-        const match = pool.find(v => v.name.includes(name));
+        const match = pool.find(v => (v.name || '').toLowerCase().includes(needle));
         if (match) return match;
     }
 
     const neuralOrEnhanced = pool.find(v =>
-        VOICE_CONFIG.qualityKeywords.some(kw => v.name.includes(kw))
+        VOICE_CONFIG.qualityKeywords.some(kw =>
+            (v.name || '').toLowerCase().includes(kw.toLowerCase())
+        )
     );
     if (neuralOrEnhanced) return neuralOrEnhanced;
 
@@ -843,7 +874,7 @@ function stopSpeaking(nextStatus = 'IDLE') {
     }
 }
 
-async function speakWithWebSpeech(text, requestId) {
+async function speakWithWebSpeech(text, requestId, options = {}) {
     if (!('speechSynthesis' in window)) {
         if (requestId === activeTtsRequestId && currentState === 'SPEAKING') {
             setStatus('IDLE');
@@ -858,7 +889,7 @@ async function speakWithWebSpeech(text, requestId) {
     setStatus('SPEAKING');
 
     const utterance = new SpeechSynthesisUtterance(text);
-    const chosenVoice = voice || selectedVoice;
+    const chosenVoice = voice || selectedVoice || loadVoices();
     if (chosenVoice) {
         utterance.voice = chosenVoice;
         utterance.lang = chosenVoice.lang || VOICE_CONFIG.lang;
@@ -866,7 +897,8 @@ async function speakWithWebSpeech(text, requestId) {
         utterance.lang = VOICE_CONFIG.lang;
     }
     utterance.pitch = VOICE_CONFIG.pitch;
-    utterance.rate = VOICE_CONFIG.rate;
+    const rawRate = options && options.rate !== undefined ? options.rate : VOICE_CONFIG.rate;
+    utterance.rate = clampSpeechRate(rawRate, 1.12);
 
     utterance.onend = () => {
         if (requestId === activeTtsRequestId && currentState === 'SPEAKING') {
@@ -921,14 +953,14 @@ async function speakText(text) {
 
     try {
         const response = await apiFetch(
-            `${API_BASE}/tts`,
+            `${API_BASE}/api/tts`,
             {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     text,
                     voice: VOICE_CONFIG.neuralVoice,
-                    rate: VOICE_CONFIG.neuralRate
+                    rate: clampNeuralRate(VOICE_CONFIG.neuralRate, '+12%')
                 }),
                 signal: controller ? controller.signal : undefined
             },
@@ -965,8 +997,9 @@ async function speakText(text) {
         activeAudioUrl = objectUrl;
         const audio = new Audio(objectUrl);
         currentTtsAudio = audio;
-        audio.defaultPlaybackRate = VOICE_CONFIG.audioPlaybackRate;
-        audio.playbackRate = VOICE_CONFIG.audioPlaybackRate;
+        const lockedPlaybackRate = clampSpeechRate(VOICE_CONFIG.audioPlaybackRate, 1.0);
+        audio.defaultPlaybackRate = lockedPlaybackRate;
+        audio.playbackRate = lockedPlaybackRate;
 
         let lastAudioVolume = 1.0;
         try {
@@ -1024,7 +1057,10 @@ async function speakText(text) {
                 playPromise
                     .then(() => {
                         if (currentTtsAudio === audio) {
-                            audio.playbackRate = VOICE_CONFIG.audioPlaybackRate;
+                            audio.playbackRate = clampSpeechRate(
+                                VOICE_CONFIG.audioPlaybackRate,
+                                1.0
+                            );
                         }
                     })
                     .catch((playErr) => {

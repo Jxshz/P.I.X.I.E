@@ -4,6 +4,7 @@ import hmac
 import importlib.util
 import io
 import os
+import re
 import sqlite3
 import time
 from contextlib import asynccontextmanager
@@ -287,8 +288,20 @@ class StorageCancelRequest(BaseModel):
 
 
 DEFAULT_TTS_VOICE = "en-US-EmmaNeural"
-DEFAULT_TTS_RATE = "+0%"
+DEFAULT_TTS_RATE = "+12%"
 MAX_TTS_CHARS = 1200
+
+
+def _clamp_tts_rate(raw_rate: str | None, fallback: str = DEFAULT_TTS_RATE) -> str:
+    """Clamps Edge-TTS percentage rate strings to [+5%, +30%] so playback stays crisp."""
+    candidate = (raw_rate or "").strip()
+    if not candidate:
+        return fallback
+    match = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)%", candidate)
+    if not match:
+        return fallback
+    pct = max(5.0, min(30.0, float(match.group(1))))
+    return f"+{round(pct)}%"
 
 
 class TTSRequest(BaseModel):
@@ -506,6 +519,7 @@ def _prepare_tts_text(raw_text: str) -> str:
 
 
 @app.post("/api/tts")
+@app.post("/voice/tts", include_in_schema=False)
 async def tts_endpoint(payload: TTSRequest):
     """
     Synthesizes natural neural speech via Edge-TTS and streams audio/mpeg
@@ -521,11 +535,11 @@ async def tts_endpoint(payload: TTSRequest):
     default_voice = (
         os.getenv("PIXIE_TTS_VOICE", DEFAULT_TTS_VOICE).strip() or DEFAULT_TTS_VOICE
     )
-    default_rate = (
-        os.getenv("PIXIE_TTS_RATE", DEFAULT_TTS_RATE).strip() or DEFAULT_TTS_RATE
+    default_rate = _clamp_tts_rate(
+        os.getenv("PIXIE_TTS_RATE", DEFAULT_TTS_RATE), DEFAULT_TTS_RATE
     )
     voice = (payload.voice or "").strip() or default_voice
-    rate = (payload.rate or "").strip() or default_rate
+    rate = _clamp_tts_rate(payload.rate, default_rate)
 
     audio_buffer = io.BytesIO()
     try:

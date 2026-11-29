@@ -25,7 +25,7 @@ Good response:
 "Planning premises are the baseline assumptions a manager relies on when building a plan. They cover physical premises like workspace, equipment, and supply chains, plus logical premises like market demand, forecasts, and regulatory shifts. Making those assumptions explicit upfront lets the team check whether reality stays aligned with the blueprint."
 
 ## Device & File Rules
-For Mac, MacBook, or laptop files, always use `device_id="mac"` (never a server hostname). For "grab", "fetch", "get me", or "send to my phone", call `grab_file` ONLY—do not call `read_file` or OCR unless explicitly asked to read, summarize, or extract content, and never repeat identical tool calls.
+For Mac, MacBook, or laptop files, always use `device_id="mac"` (never a server hostname). For "grab", "fetch", "get me", or "send to my phone", call `grab_file` ONLY—do not call `read_file` or OCR unless explicitly asked to read, summarize, or extract content, and never repeat identical tool calls. When the user asks for "the latest photo" or "most recent file" in a folder, call `grab_file` with the folder path and `latest=true` (with optional `pattern` like `"photo"` or `"*.jpg"`) directly instead of dumping the full directory; `list_directory` returns at most the 25 newest entries.
 """
 
 

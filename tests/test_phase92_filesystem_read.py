@@ -6,6 +6,7 @@ import pytest
 from backend.tools.execution import ActionExecutionError, ExecutionContext
 from backend.tools.filesystem_read import (
     GetFileMetadataTool,
+    GrabFileTool,
     ListDirectoryTool,
     ReadFileTool,
     SearchFilesTool,
@@ -70,15 +71,41 @@ def test_list_directory_tool(isolated_root, context):
 
     # Default without hidden
     res = tool.execute(context, path="")
-    names = [e["name"] for e in res]
+    assert res["truncated"] is False
+    assert res["total_count"] == len(res["entries"])
+    names = [e["name"] for e in res["entries"]]
     assert "test1.txt" in names
     assert "dir1" in names
     assert ".hidden" not in names
 
     # With hidden
     res_hidden = tool.execute(context, path="", include_hidden=True)
-    names_hidden = [e["name"] for e in res_hidden]
+    assert res_hidden["truncated"] is False
+    assert res_hidden["total_count"] == res["total_count"] + 1
+    names_hidden = [e["name"] for e in res_hidden["entries"]]
     assert ".hidden" in names_hidden
+
+
+def test_list_directory_sorts_newest_mtime_and_caps_25(isolated_root, context):
+    camera = isolated_root / "Camera"
+    camera.mkdir()
+    base_ts = 1_700_000_000
+    for idx in range(40):
+        p = camera / f"IMG_{idx:04d}.jpg"
+        p.write_bytes(b"img")
+        os.utime(p, (base_ts + idx * 10, base_ts + idx * 10))
+
+    tool = ListDirectoryTool()
+    res = tool.execute(context, path="Camera")
+    assert res["total_count"] == 40
+    assert res["truncated"] is True
+    assert len(res["entries"]) == 25
+    assert res["entries"][0]["name"] == "IMG_0039.jpg"
+    assert res["entries"][-1]["name"] == "IMG_0015.jpg"
+
+    grab = GrabFileTool()
+    latest_res = grab.execute(context, path="Camera", latest=True, pattern="photo")
+    assert latest_res["attachment"]["filename"] == "IMG_0039.jpg"
 
 
 def test_get_file_metadata_tool(isolated_root, context):

@@ -343,7 +343,11 @@ def test_mac_device_id_normalization_and_no_hostname_fallback(monkeypatch, tmp_p
             registry.execute_tool("list_directory", json.dumps({"path": ""}))
         )
         assert res_list["status"] == "success"
-        assert [entry["name"] for entry in res_list["data"]] == ["roadmap.txt"]
+        assert res_list["data"]["total_count"] == 1
+        assert res_list["data"]["truncated"] is False
+        assert [entry["name"] for entry in res_list["data"]["entries"]] == [
+            "roadmap.txt"
+        ]
 
         # 3. Direct execute() with device_id="MacBook" also routes to 'mac'
         read_res = ReadFileTool().execute(

@@ -22,6 +22,29 @@ from backend.tools.execution import ActionExecutionError, ExecutionContext
 from backend.tools.file_transfer import MAX_TRANSFER_BYTES, transfer_store
 from backend.tools.permissions import PermissionLevel
 
+MAX_LIST_ENTRIES = 25
+
+IMAGE_EXTENSIONS = frozenset(
+    {
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".gif",
+        ".webp",
+        ".heic",
+        ".heif",
+        ".bmp",
+        ".tiff",
+        ".tif",
+        ".dng",
+        ".raw",
+    }
+)
+VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".mkv", ".webm", ".3gp", ".m4v", ".avi"})
+DOCUMENT_EXTENSIONS = frozenset(
+    {".pdf", ".doc", ".docx", ".txt", ".md", ".csv", ".xls", ".xlsx", ".ppt", ".pptx"}
+)
+
 HEAVY_SKIP_DIRS = frozenset(
     {
         "library",
@@ -40,6 +63,94 @@ HEAVY_SKIP_DIRS = frozenset(
 def _normalize_fuzzy_name(value: str) -> str:
     unescaped = re.sub(r"\\(.)", r"\1", value)
     return re.sub(r"[\s_-]+", "", unescaped).lower()
+
+
+def _normalize_local_path(path_value: Any) -> str:
+    if path_value is None:
+        return "."
+    cleaned = str(path_value).strip()
+    if cleaned in ("", ".", "/", "~", "~/"):
+        return "."
+    if cleaned.startswith("~/"):
+        return cleaned[2:].lstrip("/") or "."
+    return cleaned
+
+
+def _parse_list_limit(raw_limit: Any) -> int:
+    if raw_limit is None or isinstance(raw_limit, bool):
+        return MAX_LIST_ENTRIES
+    try:
+        parsed = int(raw_limit)
+    except (TypeError, ValueError):
+        return MAX_LIST_ENTRIES
+    return max(1, min(MAX_LIST_ENTRIES, parsed))
+
+
+def _matches_latest_filter(filename: str, pattern: str | None) -> bool:
+    if not pattern:
+        return True
+    cleaned = pattern.strip()
+    if cleaned in ("", "*", "*.*"):
+        return True
+    if "," in cleaned or "|" in cleaned:
+        parts = [p.strip() for p in re.split(r"[,|]", cleaned) if p.strip()]
+        return any(_matches_latest_filter(filename, part) for part in parts)
+
+    lower_name = filename.lower()
+    lower_pat = cleaned.lower()
+    suffix = Path(lower_name).suffix
+
+    if lower_pat in (
+        "photo",
+        "photos",
+        "image",
+        "images",
+        "picture",
+        "pictures",
+        "pic",
+        "pics",
+    ):
+        return suffix in IMAGE_EXTENSIONS or lower_pat in lower_name
+    if lower_pat in ("video", "videos", "clip", "clips"):
+        return suffix in VIDEO_EXTENSIONS or lower_pat in lower_name
+    if lower_pat in ("document", "documents", "doc", "docs"):
+        return suffix in DOCUMENT_EXTENSIONS or lower_pat in lower_name
+    if lower_pat in ("screenshot", "screenshots"):
+        return (
+            "screenshot" in lower_name
+            or "screen shot" in lower_name
+            or "screen_shot" in lower_name
+        ) and (not suffix or suffix in IMAGE_EXTENSIONS)
+
+    if lower_pat.startswith(".") and not any(ch in lower_pat for ch in "*?[]"):
+        return lower_name.endswith(lower_pat)
+    if lower_pat in (
+        "jpg",
+        "jpeg",
+        "png",
+        "gif",
+        "webp",
+        "heic",
+        "pdf",
+        "mp4",
+        "mov",
+        "txt",
+        "csv",
+        "md",
+    ):
+        return suffix == f".{lower_pat}" or lower_pat in lower_name
+    if any(ch in lower_pat for ch in "*?["):
+        return fnmatch.fnmatch(lower_name, lower_pat)
+
+    norm_pat = _normalize_fuzzy_name(cleaned)
+    if lower_pat in lower_name or (
+        norm_pat and norm_pat in _normalize_fuzzy_name(filename)
+    ):
+        return True
+    try:
+        return bool(re.search(cleaned, filename, re.IGNORECASE))
+    except re.error:
+        return False
 
 
 def get_allowed_root() -> Path:
@@ -221,7 +332,10 @@ class ListDirectoryTool(BaseTool):
 
     @property
     def description(self) -> str:
-        return "Lists the contents of a directory. Paths should be relative to the workspace root."
+        return (
+            "Lists up to 25 newest entries (sorted by newest modification time first) "
+            "in a directory, returning entries, total_count, and truncated flag."
+        )
 
     @property
     def schema(self) -> dict:
@@ -235,6 +349,10 @@ class ListDirectoryTool(BaseTool):
                 "include_hidden": {
                     "type": "boolean",
                     "description": "Whether to include hidden files/directories (starting with '.'). Defaults to false.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": f"Optional max entries to return (1-{MAX_LIST_ENTRIES}, defaults to {MAX_LIST_ENTRIES}).",
                 },
                 "target_device": {
                     "type": "string",
@@ -259,18 +377,26 @@ class ListDirectoryTool(BaseTool):
         raw_path = (
             kwargs.get("path") if "path" in kwargs else kwargs.get("directory", ".")
         )
-        path_str = normalize_remote_storage_path(raw_path)
-        include_hidden = kwargs.get("include_hidden", False)
+        include_hidden = bool(kwargs.get("include_hidden", False))
+        raw_limit = kwargs.get("limit")
+        effective_limit = _parse_list_limit(raw_limit)
 
         if target_device:
-            clean_path = validate_remote_path(path_str)
+            clean_path = validate_remote_path(raw_path)
+            payload: dict[str, Any] = {
+                "path": clean_path,
+                "include_hidden": include_hidden,
+            }
+            if raw_limit is not None:
+                payload["limit"] = effective_limit
             return execute_remote_storage_action(
                 context,
                 target_device,
                 "list_directory",
-                {"path": clean_path, "include_hidden": bool(include_hidden)},
+                payload,
             )
 
+        path_str = _normalize_local_path(raw_path)
         target = resolve_and_validate_path(path_str)
         if not target.exists():
             raise ActionExecutionError(
@@ -281,47 +407,49 @@ class ListDirectoryTool(BaseTool):
                 "not_a_directory", f"'{path_str}' is not a directory."
             )
 
-        entries = []
+        collected: list[tuple[float, str, dict[str, Any]]] = []
         try:
-            for entry in target.iterdir():
-                context.check_cancelled()
-                if not include_hidden and entry.name.startswith("."):
-                    continue
-
-                if is_sensitive_path(entry):
-                    continue
-
-                # Gracefully handle broken symlinks or inaccessible files
-                try:
-                    stat = entry.stat()
-                    entry_type = "directory" if entry.is_dir() else "file"
-                    entries.append(
-                        {
+            with os.scandir(target) as it:
+                for entry in it:
+                    context.check_cancelled()
+                    if not include_hidden and entry.name.startswith("."):
+                        continue
+                    if is_sensitive_path(Path(entry.path)):
+                        continue
+                    try:
+                        stat = entry.stat()
+                        mtime = stat.st_mtime
+                        entry_type = "directory" if entry.is_dir() else "file"
+                        item: dict[str, Any] = {
                             "name": entry.name,
                             "type": entry_type,
                             "size": stat.st_size,
                             "modified": datetime.datetime.fromtimestamp(
-                                stat.st_mtime, datetime.timezone.utc
+                                mtime, datetime.timezone.utc
                             ).isoformat(),
                         }
-                    )
-                except OSError:
-                    entries.append(
-                        {"name": entry.name, "type": "unknown", "error": "inaccessible"}
-                    )
-
-                if len(entries) >= 100:
-                    entries.append(
-                        {"error": "TRUNCATED: Maximum of 100 entries returned."}
-                    )
-                    break
+                    except OSError:
+                        mtime = float("-inf")
+                        item = {
+                            "name": entry.name,
+                            "type": "unknown",
+                            "error": "inaccessible",
+                        }
+                    collected.append((mtime, entry.name, item))
         except PermissionError:
             raise ActionExecutionError(
                 "permission_denied",
                 f"Permission denied accessing directory '{path_str}'.",
             )
 
-        return entries
+        collected.sort(key=lambda row: (-row[0], row[1]))
+        total_count = len(collected)
+        entries = [row[2] for row in collected[:effective_limit]]
+        return {
+            "entries": entries,
+            "total_count": total_count,
+            "truncated": total_count > effective_limit,
+        }
 
 
 class GetFileMetadataTool(BaseTool):
@@ -549,12 +677,11 @@ class SearchFilesTool(BaseTool):
         raw_path = (
             kwargs.get("path") if "path" in kwargs else kwargs.get("directory", ".")
         )
-        path_str = normalize_remote_storage_path(raw_path)
         query = kwargs.get("query", "")
         include_hidden = kwargs.get("include_hidden", False)
 
         if target_device:
-            clean_path = validate_remote_path(path_str)
+            clean_path = validate_remote_path(raw_path)
             try:
                 re.compile(query, re.IGNORECASE)
             except re.error as e:
@@ -572,6 +699,7 @@ class SearchFilesTool(BaseTool):
                 },
             )
 
+        path_str = _normalize_local_path(raw_path)
         target = resolve_and_validate_path(path_str)
         if not target.exists():
             raise ActionExecutionError(
@@ -659,7 +787,9 @@ class GrabFileTool(BaseTool):
         return (
             "Fetches a file (images, PDFs, docs, any binary up to 15 MB) from the user's "
             "Mac or other device and attaches it for direct preview and download on the phone. "
-            "Use this instead of read_file whenever the user says grab, fetch, get me, or send to my phone."
+            "Set latest=true with a folder path (and optional pattern) to grab the newest matching "
+            "file directly without listing thousands of filenames. Use this instead of read_file "
+            "whenever the user says grab, fetch, get me, or send to my phone."
         )
 
     @property
@@ -669,7 +799,24 @@ class GrabFileTool(BaseTool):
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Filename or relative path of the file on the device (e.g. 'day 8.png' or 'Desktop/day 8.png').",
+                    "description": (
+                        "Filename, relative path, or folder path on the device "
+                        "(e.g. 'day 8.png', 'Desktop/day 8.png', or 'DCIM/Camera' when latest=true)."
+                    ),
+                },
+                "latest": {
+                    "type": "boolean",
+                    "description": (
+                        "When true (or when path is a directory/glob), grabs the single newest "
+                        "matching file by modification time without dumping directory contents."
+                    ),
+                },
+                "pattern": {
+                    "type": "string",
+                    "description": (
+                        "Optional filename glob, extension, or media filter when grabbing the latest "
+                        "file (e.g. '*.jpg', '.pdf', 'photo', 'image', 'video', or 'screenshot')."
+                    ),
                 },
                 "target_device": {
                     "type": "string",
@@ -694,12 +841,99 @@ class GrabFileTool(BaseTool):
                 return cand
         return candidates[0]
 
+    @staticmethod
+    def _pick_latest_from_listing(
+        listing: Any, *, dir_path: str, pattern: str
+    ) -> str | None:
+        raw_entries = (
+            listing.get("entries", [])
+            if isinstance(listing, dict)
+            else listing
+            if isinstance(listing, list)
+            else []
+        )
+        file_entries = [
+            e
+            for e in raw_entries
+            if isinstance(e, dict)
+            and e.get("type") == "file"
+            and isinstance(e.get("name"), str)
+            and _matches_latest_filter(e["name"], pattern)
+        ]
+        if not file_entries:
+            return None
+        file_entries.sort(
+            key=lambda e: (str(e.get("modified") or ""), str(e.get("name") or "")),
+            reverse=True,
+        )
+        chosen_name = file_entries[0]["name"]
+        return chosen_name if dir_path == "." else f"{dir_path.rstrip('/')}/{chosen_name}"
+
+    @staticmethod
+    def _find_latest_matching_file_local(
+        target_dir: Path, *, path_label: str, pattern: str, include_hidden: bool
+    ) -> Path:
+        best_mtime = float("-inf")
+        best_path: Path | None = None
+        try:
+            with os.scandir(target_dir) as it:
+                for entry in it:
+                    if not include_hidden and entry.name.startswith("."):
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                    except OSError:
+                        continue
+                    cand = Path(entry.path)
+                    if is_sensitive_path(cand):
+                        continue
+                    try:
+                        validated = resolve_and_validate_path(str(cand))
+                        stat = entry.stat()
+                    except (ActionExecutionError, OSError):
+                        continue
+                    if not _matches_latest_filter(entry.name, pattern):
+                        continue
+                    if stat.st_mtime > best_mtime or (
+                        stat.st_mtime == best_mtime
+                        and best_path is not None
+                        and entry.name > best_path.name
+                    ):
+                        best_mtime = stat.st_mtime
+                        best_path = validated
+        except PermissionError as exc:
+            raise ActionExecutionError(
+                "permission_denied",
+                f"Permission denied accessing directory '{path_label}'.",
+            ) from exc
+
+        if best_path is None:
+            desc = f" matching '{pattern}'" if pattern else ""
+            raise ActionExecutionError(
+                "not_found", f"No files{desc} found in '{path_label}'."
+            )
+        return best_path
+
     def execute(
         self, context: ExecutionContext, target_device: str | None = None, **kwargs
     ) -> Any:
-        raw_path = kwargs.get("path") or kwargs.get("filename") or ""
+        raw_path = (
+            kwargs.get("path")
+            if kwargs.get("path") is not None
+            else (kwargs.get("filename") or kwargs.get("directory") or "")
+        )
         path_str = str(raw_path).strip()
-        if not path_str or path_str in (".", "/", "~", "~/"):
+        latest = bool(kwargs.get("latest", False))
+        pattern = str(
+            kwargs.get("pattern")
+            or kwargs.get("query")
+            or kwargs.get("file_type")
+            or ""
+        ).strip()
+        include_hidden = bool(kwargs.get("include_hidden", False))
+
+        if (not path_str or path_str in (".", "/", "~", "~/")) and not latest:
             raise ActionExecutionError(
                 "invalid_arguments", "Please specify a filename or file path to grab."
             )
@@ -711,21 +945,83 @@ class GrabFileTool(BaseTool):
         if resolved_device:
             clean_path = validate_remote_path(path_str)
             resolved_path = clean_path
+            has_wildcard = any(ch in Path(clean_path).name for ch in "*?[")
             fetched: dict[str, Any] | None = None
+            fetch_payload: dict[str, Any] = {
+                "path": clean_path,
+                "latest": latest or has_wildcard,
+                "allow_dir_latest": True,
+                "include_hidden": include_hidden,
+            }
+            if pattern:
+                fetch_payload["pattern"] = pattern
 
             try:
                 fetched = execute_remote_storage_action(
                     context,
                     resolved_device,
                     "fetch_file",
-                    {"path": clean_path},
+                    fetch_payload,
                     timeout_seconds=DEFAULT_TRANSFER_TIMEOUT_SECONDS,
                 )
             except ActionExecutionError as exc:
-                if exc.code != "not_found":
+                if exc.code == "not_a_file":
+                    listing = execute_remote_storage_action(
+                        context,
+                        resolved_device,
+                        "list_directory",
+                        {"path": clean_path, "include_hidden": include_hidden},
+                        timeout_seconds=DEFAULT_TRANSFER_TIMEOUT_SECONDS,
+                    )
+                    picked = self._pick_latest_from_listing(
+                        listing, dir_path=clean_path, pattern=pattern
+                    )
+                    if not picked:
+                        raise ActionExecutionError(
+                            "not_found",
+                            f"No matching files found in '{path_str}' on device '{resolved_device}'.",
+                        ) from exc
+                    resolved_path = validate_remote_path(picked)
+                    fetched = execute_remote_storage_action(
+                        context,
+                        resolved_device,
+                        "fetch_file",
+                        {"path": resolved_path},
+                        timeout_seconds=DEFAULT_TRANSFER_TIMEOUT_SECONDS,
+                    )
+                elif exc.code != "not_found":
                     raise
 
-            if fetched is None:
+            if fetched is None and has_wildcard:
+                parent_dir = str(Path(clean_path).parent)
+                dir_clean = "." if parent_dir in ("", ".") else parent_dir
+                listing = execute_remote_storage_action(
+                    context,
+                    resolved_device,
+                    "list_directory",
+                    {"path": dir_clean, "include_hidden": include_hidden},
+                    timeout_seconds=DEFAULT_TRANSFER_TIMEOUT_SECONDS,
+                )
+                picked = self._pick_latest_from_listing(
+                    listing,
+                    dir_path=dir_clean,
+                    pattern=pattern or Path(clean_path).name,
+                )
+                if not picked:
+                    raise ActionExecutionError(
+                        "not_found",
+                        f"No files matching '{path_str}' found on device '{resolved_device}'.",
+                    )
+                resolved_path = validate_remote_path(picked)
+                fetched = execute_remote_storage_action(
+                    context,
+                    resolved_device,
+                    "fetch_file",
+                    {"path": resolved_path},
+                    timeout_seconds=DEFAULT_TRANSFER_TIMEOUT_SECONDS,
+                )
+
+            if fetched is None and not latest:
                 search_query = Path(clean_path).name or clean_path
                 search_res = execute_remote_storage_action(
                     context,
@@ -758,6 +1054,12 @@ class GrabFileTool(BaseTool):
                     timeout_seconds=DEFAULT_TRANSFER_TIMEOUT_SECONDS,
                 )
 
+            if fetched is None:
+                raise ActionExecutionError(
+                    "not_found",
+                    f"No matching files found in '{path_str}' on device '{resolved_device}'.",
+                )
+
             if not isinstance(fetched, dict) or not fetched.get("content_base64"):
                 raise ActionExecutionError(
                     "transfer_failed",
@@ -786,8 +1088,33 @@ class GrabFileTool(BaseTool):
             }
 
         # Local workspace fallback (e.g. unit tests without remote relay)
-        target = resolve_and_validate_path(path_str)
+        local_path_str = _normalize_local_path(path_str)
+        target = resolve_and_validate_path(local_path_str)
+        if not target.exists() and any(ch in Path(local_path_str).name for ch in "*?["):
+            base_pat = Path(local_path_str).name
+            parent_part = str(Path(local_path_str).parent)
+            dir_str = "." if parent_part in ("", ".") else parent_part
+            parent_target = resolve_and_validate_path(dir_str)
+            if parent_target.is_dir():
+                target = self._find_latest_matching_file_local(
+                    parent_target,
+                    path_label=dir_str,
+                    pattern=pattern or base_pat,
+                    include_hidden=include_hidden,
+                )
+        elif target.exists() and target.is_dir():
+            target = self._find_latest_matching_file_local(
+                target,
+                path_label=local_path_str,
+                pattern=pattern,
+                include_hidden=include_hidden,
+            )
+
         if not target.exists():
+            if latest:
+                raise ActionExecutionError(
+                    "not_found", f"Directory '{path_str}' does not exist."
+                )
             # Fallback local filename search within allowed root
             root = get_allowed_root()
             target_norm = _normalize_fuzzy_name(Path(path_str).name)

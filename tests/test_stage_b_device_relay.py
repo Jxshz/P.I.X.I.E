@@ -250,8 +250,10 @@ def test_cross_device_offline_and_end_to_end_filesystem_routing(monkeypatch, tmp
             read_tool.execute(ctx, path="hello.txt", target_device="Galaxy S24")
             == "Hello from Galaxy S24"
         )
-        entries = list_tool.execute(ctx, path="", target_device="s24")
-        assert [e["name"] for e in entries] == ["hello.txt"]
+        listing = list_tool.execute(ctx, path="", target_device="s24")
+        assert listing["total_count"] == 1
+        assert listing["truncated"] is False
+        assert [e["name"] for e in listing["entries"]] == ["hello.txt"]
 
         meta = meta_tool.execute(ctx, path="hello.txt", target_device="s24")
         assert meta["size"] == len("Hello from Galaxy S24")

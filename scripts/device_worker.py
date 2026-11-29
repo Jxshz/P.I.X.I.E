@@ -30,13 +30,41 @@ try:
 except ImportError:  # pragma: no cover
     websockets = None
 
-MAX_LIST_ENTRIES = 100
+MAX_LIST_ENTRIES = 25
 MAX_READ_SIZE = 50 * 1024
 MAX_WRITE_SIZE = 500 * 1024
 MAX_TRANSFER_BYTES = 15 * 1024 * 1024
 MAX_WS_FRAME_BYTES = 24 * 1024 * 1024
 MAX_SEARCH_RESULTS = 50
 MAX_SEARCH_DEPTH = 5
+
+_ANDROID_ROOT_PREFIXES = (
+    "/storage/emulated/0",
+    "/storage/self/primary",
+    "/sdcard",
+)
+_USER_HOME_PREFIX_RE = re.compile(r"^/(Users|home)/([^/]+)(?:/(.*))?$")
+
+IMAGE_EXTENSIONS = frozenset(
+    {
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".gif",
+        ".webp",
+        ".heic",
+        ".heif",
+        ".bmp",
+        ".tiff",
+        ".tif",
+        ".dng",
+        ".raw",
+    }
+)
+VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".mkv", ".webm", ".3gp", ".m4v", ".avi"})
+DOCUMENT_EXTENSIONS = frozenset(
+    {".pdf", ".doc", ".docx", ".txt", ".md", ".csv", ".xls", ".xlsx", ".ppt", ".pptx"}
+)
 
 HEAVY_SKIP_DIRS = frozenset(
     {
@@ -143,27 +171,86 @@ def is_sensitive_path(path: Path) -> bool:
     return any(fnmatch.fnmatch(name, pattern) for pattern in sensitive_patterns)
 
 
-def normalize_worker_path(path_value: Any) -> str:
+def _strip_root_prefix(cleaned: str, prefix: str) -> str | None:
+    norm_prefix = re.sub(r"/+", "/", prefix).rstrip("/")
+    if not norm_prefix or norm_prefix == "/":
+        return None
+    if cleaned == norm_prefix or cleaned.rstrip("/") == norm_prefix:
+        return "."
+    if cleaned.startswith(norm_prefix + "/"):
+        return cleaned[len(norm_prefix) + 1 :].strip("/") or "."
+    return None
+
+
+def normalize_worker_path(path_value: Any, *, root: Path | None = None) -> str:
     """
-    Normalizes path/directory arguments so '/', '', '~', '~/', or None resolve
-    to the device worker root ('.') instead of scanning system '/' or failing out-of-root.
+    Normalizes path/directory arguments so '/', '', '~', '~/', None, or the worker's
+    root prefix (e.g., '/storage/emulated/0/' or '/Users/novus/') resolve to clean
+    relative paths inside the device worker root instead of failing out-of-root.
     """
     if path_value is None:
         return "."
-    cleaned = str(path_value).strip()
+    cleaned = re.sub(r"/+", "/", str(path_value).strip())
     if cleaned in ("", ".", "/", "~", "~/"):
         return "."
     if cleaned.startswith("~/"):
-        stripped = cleaned[2:].lstrip("/")
-        return stripped or "."
-    return cleaned
+        return cleaned[2:].strip("/") or "."
+
+    candidate_roots: list[Path] = []
+    if root is not None:
+        candidate_roots.append(root)
+        try:
+            resolved = root.resolve()
+            if resolved != root:
+                candidate_roots.append(resolved)
+        except OSError:
+            pass
+    else:
+        try:
+            candidate_roots.append(get_device_root())
+        except OSError:
+            pass
+
+    for cand in candidate_roots:
+        stripped = _strip_root_prefix(cleaned, str(cand))
+        if stripped is not None:
+            return stripped
+
+    for android_prefix in _ANDROID_ROOT_PREFIXES:
+        stripped = _strip_root_prefix(cleaned, android_prefix)
+        if stripped is not None:
+            return stripped
+
+    home_match = _USER_HOME_PREFIX_RE.match(cleaned)
+    if home_match:
+        top_dir, user_name, remainder = (
+            home_match.group(1),
+            home_match.group(2),
+            home_match.group(3) or "",
+        )
+        root_home_conflict = False
+        for cand in candidate_roots:
+            cand_match = _USER_HOME_PREFIX_RE.match(
+                re.sub(r"/+", "/", str(cand).rstrip("/"))
+            )
+            if cand_match and (
+                cand_match.group(1) != top_dir
+                or cand_match.group(2) != user_name
+                or bool(cand_match.group(3))
+            ):
+                root_home_conflict = True
+                break
+        if not root_home_conflict:
+            return remainder.strip("/") or "."
+
+    return cleaned.rstrip("/") if cleaned != "/" else "."
 
 
 def resolve_and_validate_path(
     path_str: Any, *, root: Path | None = None, check_sensitive: bool = True
 ) -> Path:
     allowed_root = (root or get_device_root()).resolve()
-    normalized = normalize_worker_path(path_str)
+    normalized = normalize_worker_path(path_str, root=allowed_root)
 
     if os.path.isabs(normalized):
         target_path = Path(normalized).resolve()
@@ -187,14 +274,25 @@ def resolve_and_validate_path(
     return target_path
 
 
-def _list_directory(payload: dict[str, Any], root: Path) -> list[dict[str, Any]]:
+def _parse_list_limit(raw_limit: Any) -> int:
+    if raw_limit is None or isinstance(raw_limit, bool):
+        return MAX_LIST_ENTRIES
+    try:
+        parsed = int(raw_limit)
+    except (TypeError, ValueError):
+        return MAX_LIST_ENTRIES
+    return max(1, min(MAX_LIST_ENTRIES, parsed))
+
+
+def _list_directory(payload: dict[str, Any], root: Path) -> dict[str, Any]:
     raw_path = (
         payload.get("path")
         if payload.get("path") is not None
         else payload.get("directory")
     )
-    path_str = normalize_worker_path(raw_path)
+    path_str = normalize_worker_path(raw_path, root=root)
     include_hidden = bool(payload.get("include_hidden", False))
+    effective_limit = _parse_list_limit(payload.get("limit"))
     target = resolve_and_validate_path(path_str, root=root)
 
     if not target.exists():
@@ -202,45 +300,50 @@ def _list_directory(payload: dict[str, Any], root: Path) -> list[dict[str, Any]]
     if not target.is_dir():
         raise DeviceWorkerError("not_a_directory", f"'{path_str}' is not a directory.")
 
-    entries: list[dict[str, Any]] = []
+    collected: list[tuple[float, str, dict[str, Any]]] = []
     try:
-        for entry in target.iterdir():
-            if not include_hidden and entry.name.startswith("."):
-                continue
-            if is_sensitive_path(entry):
-                continue
-            try:
-                stat = entry.stat()
-                entries.append(
-                    {
+        with os.scandir(target) as it:
+            for entry in it:
+                if not include_hidden and entry.name.startswith("."):
+                    continue
+                if is_sensitive_path(Path(entry.path)):
+                    continue
+                try:
+                    stat = entry.stat()
+                    mtime = stat.st_mtime
+                    item: dict[str, Any] = {
                         "name": entry.name,
                         "type": "directory" if entry.is_dir() else "file",
                         "size": stat.st_size,
                         "modified": datetime.datetime.fromtimestamp(
-                            stat.st_mtime, datetime.timezone.utc
+                            mtime, datetime.timezone.utc
                         ).isoformat(),
                     }
-                )
-            except OSError:
-                entries.append(
-                    {"name": entry.name, "type": "unknown", "error": "inaccessible"}
-                )
-            if len(entries) >= MAX_LIST_ENTRIES:
-                entries.append(
-                    {
-                        "error": f"TRUNCATED: Maximum of {MAX_LIST_ENTRIES} entries returned."
+                except OSError:
+                    mtime = float("-inf")
+                    item = {
+                        "name": entry.name,
+                        "type": "unknown",
+                        "error": "inaccessible",
                     }
-                )
-                break
+                collected.append((mtime, entry.name, item))
     except PermissionError as exc:
         raise DeviceWorkerError(
             "permission_denied", f"Permission denied accessing directory '{path_str}'."
         ) from exc
-    return entries
+
+    collected.sort(key=lambda row: (-row[0], row[1]))
+    total_count = len(collected)
+    entries = [row[2] for row in collected[:effective_limit]]
+    return {
+        "entries": entries,
+        "total_count": total_count,
+        "truncated": total_count > effective_limit,
+    }
 
 
 def _get_file_metadata(payload: dict[str, Any], root: Path) -> dict[str, Any]:
-    path_str = normalize_worker_path(payload.get("path"))
+    path_str = normalize_worker_path(payload.get("path"), root=root)
     target = resolve_and_validate_path(path_str, root=root)
 
     if not target.exists():
@@ -266,7 +369,7 @@ def _get_file_metadata(payload: dict[str, Any], root: Path) -> dict[str, Any]:
 
 
 def _read_file(payload: dict[str, Any], root: Path) -> str:
-    path_str = normalize_worker_path(payload.get("path"))
+    path_str = normalize_worker_path(payload.get("path"), root=root)
     target = resolve_and_validate_path(path_str, root=root)
 
     if not target.exists():
@@ -317,7 +420,7 @@ def _search_files(payload: dict[str, Any], root: Path) -> dict[str, Any]:
         if payload.get("path") is not None
         else payload.get("directory")
     )
-    path_str = normalize_worker_path(raw_path)
+    path_str = normalize_worker_path(raw_path, root=root)
     query = str(payload.get("query", ""))
     include_hidden = bool(payload.get("include_hidden", False))
 
@@ -379,13 +482,177 @@ def _search_files(payload: dict[str, Any], root: Path) -> dict[str, Any]:
     return {"results": results}
 
 
-def _fetch_file(payload: dict[str, Any], root: Path) -> dict[str, Any]:
-    path_str = normalize_worker_path(payload.get("path", ""))
-    target = resolve_and_validate_path(path_str, root=root)
+def _matches_latest_filter(filename: str, pattern: str | None) -> bool:
+    if not pattern:
+        return True
+    cleaned = pattern.strip()
+    if cleaned in ("", "*", "*.*"):
+        return True
+    if "," in cleaned or "|" in cleaned:
+        parts = [p.strip() for p in re.split(r"[,|]", cleaned) if p.strip()]
+        return any(_matches_latest_filter(filename, part) for part in parts)
 
+    lower_name = filename.lower()
+    lower_pat = cleaned.lower()
+    suffix = Path(lower_name).suffix
+
+    if lower_pat in (
+        "photo",
+        "photos",
+        "image",
+        "images",
+        "picture",
+        "pictures",
+        "pic",
+        "pics",
+    ):
+        return suffix in IMAGE_EXTENSIONS or lower_pat in lower_name
+    if lower_pat in ("video", "videos", "clip", "clips"):
+        return suffix in VIDEO_EXTENSIONS or lower_pat in lower_name
+    if lower_pat in ("document", "documents", "doc", "docs"):
+        return suffix in DOCUMENT_EXTENSIONS or lower_pat in lower_name
+    if lower_pat in ("screenshot", "screenshots"):
+        return (
+            "screenshot" in lower_name
+            or "screen shot" in lower_name
+            or "screen_shot" in lower_name
+        ) and (not suffix or suffix in IMAGE_EXTENSIONS)
+
+    if lower_pat.startswith(".") and not any(ch in lower_pat for ch in "*?[]"):
+        return lower_name.endswith(lower_pat)
+    if lower_pat in (
+        "jpg",
+        "jpeg",
+        "png",
+        "gif",
+        "webp",
+        "heic",
+        "pdf",
+        "mp4",
+        "mov",
+        "txt",
+        "csv",
+        "md",
+    ):
+        return suffix == f".{lower_pat}" or lower_pat in lower_name
+    if any(ch in lower_pat for ch in "*?["):
+        return fnmatch.fnmatch(lower_name, lower_pat)
+
+    norm_pat = _normalize_fuzzy_name(cleaned)
+    if lower_pat in lower_name or (
+        norm_pat and norm_pat in _normalize_fuzzy_name(filename)
+    ):
+        return True
+    try:
+        return bool(re.search(cleaned, filename, re.IGNORECASE))
+    except re.error:
+        return False
+
+
+def _find_latest_matching_file(
+    target_dir: Path,
+    *,
+    root: Path,
+    path_label: str,
+    pattern: str,
+    include_hidden: bool,
+) -> Path:
+    best_mtime = float("-inf")
+    best_path: Path | None = None
+    try:
+        with os.scandir(target_dir) as it:
+            for entry in it:
+                if not include_hidden and entry.name.startswith("."):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                except OSError:
+                    continue
+                cand = Path(entry.path)
+                if is_sensitive_path(cand):
+                    continue
+                try:
+                    resolved_cand = resolve_and_validate_path(str(cand), root=root)
+                    stat = entry.stat()
+                except (DeviceWorkerError, OSError):
+                    continue
+                if not _matches_latest_filter(entry.name, pattern):
+                    continue
+                if stat.st_mtime > best_mtime or (
+                    stat.st_mtime == best_mtime
+                    and best_path is not None
+                    and entry.name > best_path.name
+                ):
+                    best_mtime = stat.st_mtime
+                    best_path = resolved_cand
+    except PermissionError as exc:
+        raise DeviceWorkerError(
+            "permission_denied",
+            f"Permission denied accessing directory '{path_label}'.",
+        ) from exc
+
+    if best_path is None:
+        desc = f" matching '{pattern}'" if pattern else ""
+        raise DeviceWorkerError(
+            "not_found",
+            f"No files{desc} found in '{path_label}'.",
+        )
+    return best_path
+
+
+def _fetch_file(
+    payload: dict[str, Any], root: Path, *, allow_dir_latest: bool = False
+) -> dict[str, Any]:
+    raw_path = (
+        payload.get("path")
+        if payload.get("path") is not None
+        else payload.get("directory", "")
+    )
+    path_str = normalize_worker_path(raw_path, root=root)
+    latest = bool(payload.get("latest", False))
+    allow_dir = allow_dir_latest or bool(payload.get("allow_dir_latest", False))
+    pattern = str(
+        payload.get("pattern")
+        or payload.get("query")
+        or payload.get("file_type")
+        or ""
+    ).strip()
+    include_hidden = bool(payload.get("include_hidden", False))
+
+    target = resolve_and_validate_path(path_str, root=root)
     if not target.exists():
-        raise DeviceWorkerError("not_found", f"File '{path_str}' does not exist.")
-    if not target.is_file():
+        base_name = Path(path_str).name
+        if any(ch in base_name for ch in "*?[]"):
+            parent_part = Path(path_str).parent
+            dir_str = "." if str(parent_part) in ("", ".") else str(parent_part)
+            parent_target = resolve_and_validate_path(dir_str, root=root)
+            if parent_target.is_dir():
+                target = _find_latest_matching_file(
+                    parent_target,
+                    root=root,
+                    path_label=dir_str,
+                    pattern=pattern or base_name,
+                    include_hidden=include_hidden,
+                )
+            else:
+                raise DeviceWorkerError(
+                    "not_found", f"Directory '{dir_str}' does not exist."
+                )
+        else:
+            raise DeviceWorkerError("not_found", f"File '{path_str}' does not exist.")
+
+    if target.is_dir():
+        if not latest and not allow_dir:
+            raise DeviceWorkerError("not_a_file", f"'{path_str}' is not a file.")
+        target = _find_latest_matching_file(
+            target,
+            root=root,
+            path_label=path_str,
+            pattern=pattern,
+            include_hidden=include_hidden,
+        )
+    elif not target.is_file():
         raise DeviceWorkerError("not_a_file", f"'{path_str}' is not a file.")
 
     try:
@@ -419,13 +686,19 @@ def _fetch_file(payload: dict[str, Any], root: Path) -> dict[str, Any]:
     }
 
 
+def _grab_file(payload: dict[str, Any], root: Path) -> dict[str, Any]:
+    return _fetch_file(payload, root, allow_dir_latest=True)
+
+
 def _write_binary_file(payload: dict[str, Any], root: Path) -> dict[str, Any]:
     raw_filename = str(payload.get("filename", "")).strip()
     safe_filename = Path(raw_filename).name if raw_filename else ""
     if not safe_filename or safe_filename in (".", ".."):
         raise DeviceWorkerError("invalid_arguments", "A valid filename is required.")
 
-    dest_dir = normalize_worker_path(payload.get("destination_dir", "Downloads"))
+    dest_dir = normalize_worker_path(
+        payload.get("destination_dir", "Downloads"), root=root
+    )
     rel_dest = (
         safe_filename if dest_dir == "." else f"{dest_dir.rstrip('/')}/{safe_filename}"
     )
@@ -583,7 +856,7 @@ _ACTION_HANDLERS = {
     "read_file": _read_file,
     "search_files": _search_files,
     "fetch_file": _fetch_file,
-    "grab_file": _fetch_file,
+    "grab_file": _grab_file,
     "write_file": _write_file,
     "write_binary_file": _write_binary_file,
     "create_directory": _create_directory,

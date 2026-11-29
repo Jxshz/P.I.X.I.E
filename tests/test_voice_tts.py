@@ -73,7 +73,7 @@ def test_tts_strips_markdown_uses_defaults_and_streams_mp3(monkeypatch):
     assert res.headers["content-length"] == "7"
     assert res.content == b"ID3\xff\xfb\x90\x00"
     assert captured["voice"] == "en-US-EmmaNeural"
-    assert captured["rate"] == "+0%"
+    assert captured["rate"] == "+12%"
     assert "Pixie" in captured["text"]
     assert "*" not in captured["text"]
     assert "#" not in captured["text"]
@@ -99,6 +99,14 @@ def test_tts_respects_env_defaults_and_explicit_overrides(monkeypatch):
     )
     assert res_override.status_code == 200
     assert captured["voice"] == "en-GB-SoniaNeural"
+    assert captured["rate"] == "+5%"
+
+    # Sluggish or negative rates are clamped up to at least +5% (never 0.5x)
+    res_slow = client.post(
+        "/voice/tts",
+        json={"text": "No sluggish speed.", "rate": "-50%"},
+    )
+    assert res_slow.status_code == 200
     assert captured["rate"] == "+5%"
 
 
@@ -182,20 +190,31 @@ def test_persona_render_defaults_and_frontend_config():
     assert "PIXIE_TTS_VOICE" in render_yaml
     assert "en-US-EmmaNeural" in render_yaml
     assert "PIXIE_TTS_RATE" in render_yaml
-    assert "+0%" in render_yaml
+    assert "+12%" in render_yaml
 
     app_js = (ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
-    assert "/tts" in app_js
+    assert "/api/tts" in app_js
     assert "new Audio(" in app_js
     assert "neuralVoice: 'en-US-EmmaNeural'" in app_js
-    assert "neuralRate: '+0%'" in app_js
-    assert "rate: 1.0" in app_js
+    assert "neuralRate: '+12%'" in app_js
+    assert "rate: 1.12" in app_js
+    assert "Math.max(1.0, Math.min(1.3," in app_js
     assert "voiceschanged" in app_js
     assert "AltRight" in app_js
     assert "AudioVolumeDown" in app_js
     assert "MediaStop" in app_js
     assert "volumechange" in app_js
-    for voice_name in ("Emma", "Aria", "Ava", "Jenny", "Samantha"):
+    for voice_name in (
+        "Emma",
+        "Aria",
+        "Ava",
+        "Jenny",
+        "Samantha",
+        "Daniel",
+        "Alex",
+        "Google UK English",
+        "Google US English",
+    ):
         assert voice_name in app_js
 
 
@@ -247,11 +266,26 @@ const fakeStorage = {
 };
 
 const synthCancelled = [];
-const synthVoices = [
+const spokenUtterances = [];
+let synthVoices = [
+    { name: 'Albert', lang: 'en-US' },
     { name: 'Alex', lang: 'en-US' },
     { name: 'Samantha', lang: 'en-US' },
     { name: 'Microsoft Emma Online (Natural)', lang: 'en-US' },
 ];
+let failTtsEndpoint = false;
+
+class FakeUtterance {
+    constructor(text) {
+        this.text = text;
+        this.voice = null;
+        this.lang = '';
+        this.pitch = 1.0;
+        this.rate = 1.0;
+        this.onend = null;
+        this.onerror = null;
+    }
+}
 
 const createdAudios = [];
 class FakeAudio {
@@ -290,6 +324,14 @@ const ttsFetchBodies = [];
 const fakeFetch = async (url, options = {}) => {
     const u = String(url);
     if (u.endsWith('/tts')) {
+        if (failTtsEndpoint) {
+            return {
+                ok: false,
+                status: 502,
+                headers: new Headers(),
+                blob: async () => new Blob([]),
+            };
+        }
         ttsFetchBodies.push(JSON.parse(options.body));
         return {
             ok: true,
@@ -325,6 +367,7 @@ const context = {
     Headers,
     AbortController,
     Audio: FakeAudio,
+    SpeechSynthesisUtterance: FakeUtterance,
     fetch: fakeFetch,
     localStorage: fakeStorage,
     sessionStorage: fakeStorage,
@@ -356,7 +399,10 @@ const context = {
             speaking: false,
             getVoices: () => synthVoices,
             cancel: () => { synthCancelled.push(true); },
-            speak: () => {},
+            speak: (utt) => {
+                spokenUtterances.push(utt);
+                if (typeof utt.onend === 'function') utt.onend();
+            },
             addEventListener: () => {},
             removeEventListener: () => {},
         },
@@ -377,17 +423,50 @@ vm.runInContext(src, context);
         { name: 'Emma (Natural)', lang: 'en-US' },
     ]);
     assert.equal(chosenVoice.name, 'Emma (Natural)');
+    assert.equal(
+        context.selectPreferredWebSpeechVoice([
+            { name: 'Albert', lang: 'en-US' },
+            { name: 'Google UK English Female', lang: 'en-GB' },
+        ]).name,
+        'Google UK English Female'
+    );
+    assert.equal(
+        context.selectPreferredWebSpeechVoice([
+            { name: 'fr-FR', lang: 'fr-FR' },
+            { name: 'Daniel', lang: 'en-GB' },
+        ]).name,
+        'Daniel'
+    );
+    assert.equal(
+        context.selectPreferredWebSpeechVoice([
+            { name: 'Bad News', lang: 'en-US' },
+            { name: 'Alex', lang: 'en-US' },
+        ]).name,
+        'Alex'
+    );
+    assert.equal(
+        context.selectPreferredWebSpeechVoice([
+            { name: 'Robotic', lang: 'en-US' },
+            { name: 'Google US English', lang: 'en-US' },
+        ]).name,
+        'Google US English'
+    );
+
     const voiceCfg = vm.runInContext('VOICE_CONFIG', context);
     assert.equal(voiceCfg.neuralVoice, 'en-US-EmmaNeural');
-    assert.equal(voiceCfg.neuralRate, '+0%');
-    assert.equal(voiceCfg.rate, 1.0);
+    assert.equal(voiceCfg.neuralRate, '+12%');
+    assert.equal(voiceCfg.rate, 1.12);
+    assert.equal(context.clampSpeechRate(0.5), 1.0);
+    assert.equal(context.clampSpeechRate(1.12), 1.12);
+    assert.equal(context.clampSpeechRate(2.0), 1.3);
+    assert.equal(context.clampSpeechRate(NaN), 1.12);
 
     // 1. AltRight while speaking prevents default and calls stopSpeaking()
     const play1 = context.speakText('Testing Right Option stop shortcut.');
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(elements['agent-status'].textContent, 'SPEAKING');
     assert.equal(ttsFetchBodies[0].voice, 'en-US-EmmaNeural');
-    assert.equal(ttsFetchBodies[0].rate, '+0%');
+    assert.equal(ttsFetchBodies[0].rate, '+12%');
     const audio1 = createdAudios[0];
     let prevented = false;
     context.document.dispatchEvent({
@@ -437,6 +516,25 @@ vm.runInContext(src, context);
         preventDefault() { idlePrevented = true; },
     });
     assert.equal(idlePrevented, false);
+
+    // 5. Fallback from /api/tts enforces rate=1.12 (clamped 1.0..1.3) and natural English voice
+    failTtsEndpoint = true;
+    synthVoices = [
+        { name: 'Albert', lang: 'en-US' },
+        { name: 'Samantha', lang: 'en-US' },
+    ];
+    context.loadVoices();
+    await context.speakText('Testing fallback voice and rate.');
+    assert.equal(spokenUtterances.length, 1);
+    assert.equal(spokenUtterances[0].rate, 1.12);
+    assert.equal(spokenUtterances[0].voice.name, 'Samantha');
+
+    // Clamps any slow rate like 0.5x up to >= 1.0
+    voiceCfg.rate = 0.5;
+    await context.speakText('Testing slow rate clamp.');
+    assert.equal(spokenUtterances.length, 2);
+    assert.equal(spokenUtterances[1].rate, 1.0);
+    voiceCfg.rate = 1.12;
 })().catch((err) => {
     console.error(err);
     process.exit(1);
