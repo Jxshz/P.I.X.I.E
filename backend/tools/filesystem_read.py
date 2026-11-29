@@ -76,12 +76,47 @@ def _normalize_local_path(path_value: Any) -> str:
     return cleaned
 
 
+def _coerce_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("true", "1", "yes", "y", "on"):
+            return True
+        if norm in ("false", "0", "no", "n", "off", ""):
+            return False
+    return bool(value)
+
+
+def _coerce_int(value: Any, default: int | None = None) -> int | None:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else default
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return default
+        try:
+            return int(cleaned)
+        except ValueError:
+            try:
+                as_float = float(cleaned)
+                return int(as_float) if as_float.is_integer() else default
+            except ValueError:
+                return default
+    return default
+
+
 def _parse_list_limit(raw_limit: Any) -> int:
-    if raw_limit is None or isinstance(raw_limit, bool):
-        return MAX_LIST_ENTRIES
-    try:
-        parsed = int(raw_limit)
-    except (TypeError, ValueError):
+    parsed = _coerce_int(raw_limit, default=None)
+    if parsed is None:
         return MAX_LIST_ENTRIES
     return max(1, min(MAX_LIST_ENTRIES, parsed))
 
@@ -377,7 +412,7 @@ class ListDirectoryTool(BaseTool):
         raw_path = (
             kwargs.get("path") if "path" in kwargs else kwargs.get("directory", ".")
         )
-        include_hidden = bool(kwargs.get("include_hidden", False))
+        include_hidden = _coerce_bool(kwargs.get("include_hidden"), default=False)
         raw_limit = kwargs.get("limit")
         effective_limit = _parse_list_limit(raw_limit)
 
@@ -678,7 +713,7 @@ class SearchFilesTool(BaseTool):
             kwargs.get("path") if "path" in kwargs else kwargs.get("directory", ".")
         )
         query = kwargs.get("query", "")
-        include_hidden = kwargs.get("include_hidden", False)
+        include_hidden = _coerce_bool(kwargs.get("include_hidden"), default=False)
 
         if target_device:
             clean_path = validate_remote_path(raw_path)
@@ -918,20 +953,24 @@ class GrabFileTool(BaseTool):
     def execute(
         self, context: ExecutionContext, target_device: str | None = None, **kwargs
     ) -> Any:
-        raw_path = (
-            kwargs.get("path")
-            if kwargs.get("path") is not None
-            else (kwargs.get("filename") or kwargs.get("directory") or "")
-        )
+        raw_path = kwargs.get("path")
+        if raw_path is None or str(raw_path).strip() == "":
+            for alt_key in ("filename", "directory", "folder"):
+                alt_val = kwargs.get(alt_key)
+                if alt_val is not None and str(alt_val).strip() != "":
+                    raw_path = alt_val
+                    break
+        if raw_path is None:
+            raw_path = ""
         path_str = str(raw_path).strip()
-        latest = bool(kwargs.get("latest", False))
+        latest = _coerce_bool(kwargs.get("latest"), default=False)
         pattern = str(
             kwargs.get("pattern")
             or kwargs.get("query")
             or kwargs.get("file_type")
             or ""
         ).strip()
-        include_hidden = bool(kwargs.get("include_hidden", False))
+        include_hidden = _coerce_bool(kwargs.get("include_hidden"), default=False)
 
         if (not path_str or path_str in (".", "/", "~", "~/")) and not latest:
             raise ActionExecutionError(

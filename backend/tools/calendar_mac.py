@@ -110,7 +110,6 @@ class ListEventsTool(BaseTool):
                 "days_ahead": {
                     "type": "integer",
                     "description": "Number of days ahead to search (default 7).",
-                    "default": 7,
                 }
             },
         }

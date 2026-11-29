@@ -14,7 +14,7 @@ from backend.security.kill_switch import (
     trigger_kill_switch,
 )
 from backend.security.passcode import is_passcode_configured, verify_unlock_token
-from backend.tools.base import BaseTool
+from backend.tools.base import BaseTool, sanitize_tool_schema
 from backend.tools.execution import (
     ActionExecutionError,
     ExecutionContext,
@@ -28,6 +28,7 @@ __all__ = [
     "ToolRegistry",
     "is_killed",
     "reset_kill_switch",
+    "sanitize_tool_schema",
     "trigger_kill_switch",
 ]
 
@@ -110,21 +111,14 @@ class ToolRegistry:
             raise KeyError(f"Tool '{name}' is not registered.")
         return self._tools[name]
 
+    @staticmethod
+    def to_openai_schema(tool: BaseTool) -> dict[str, Any]:
+        """Builds a sanitized OpenAI/Groq-compatible function schema for a tool."""
+        return tool.to_openai_schema()
+
     def get_all_tool_schemas(self) -> list[dict[str, Any]]:
-        """Returns the OpenAI-compatible tool schemas for the LLM."""
-        schemas = []
-        for tool in self._tools.values():
-            schemas.append(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.schema,
-                    },
-                }
-            )
-        return schemas
+        """Returns the sanitized OpenAI-compatible tool schemas for the LLM."""
+        return [self.to_openai_schema(tool) for tool in self._tools.values()]
 
     def execute_tool(
         self,

@@ -1,6 +1,9 @@
 import json
+import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import groq
+import httpx
 import pytest
 
 from backend.agent.session_manager import SessionManager
@@ -242,3 +245,133 @@ def test_intelligence_tools_share_governor_and_usage_store(tmp_path):
     finally:
         unbind_shared_governance(mgr.governor, mgr.usage_store)
         mgr.close()
+
+
+def _make_bad_request_error(
+    code: str = "tool_use_failed",
+    message: str = "Failed to call a function. Please adjust your prompt.",
+    failed_generation: str = '<function=grab_file>{"path": "DCIM/Camera", "latest": "true"}</function>',
+) -> groq.BadRequestError:
+    payload = {
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "code": code,
+            "failed_generation": failed_generation,
+        }
+    }
+    req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    resp = httpx.Response(400, request=req, json=payload)
+    return groq.BadRequestError("Error code: 400", response=resp, body=payload)
+
+
+@pytest.mark.asyncio
+async def test_provider_logs_full_groq_400_body(tmp_path, caplog):
+    from backend.agent.token_governor import TokenGovernor
+
+    gov = TokenGovernor()
+    store = UsageStore(db_path=str(tmp_path / "usage.db"))
+    try:
+        provider = LLMProvider(
+            governor=gov,
+            usage_store=store,
+            model="openai/gpt-oss-120b",
+            timeout=5.0,
+            max_retries=1,
+            retry_base_delay=0.0,
+        )
+        client = MagicMock()
+        bad_err = _make_bad_request_error()
+        client.chat.completions.create = AsyncMock(side_effect=bad_err)
+
+        with caplog.at_level(logging.ERROR, logger="backend.llm.provider"):
+            with pytest.raises(groq.BadRequestError):
+                await provider.achat_completion(
+                    messages=[{"role": "user", "content": "Grab latest photo"}],
+                    client=client,
+                )
+
+        assert client.chat.completions.create.call_count == 1
+        assert gov.get_status()["requests_minute"] == 0
+        assert "tool_use_failed" in caplog.text
+        assert "Failed to call a function." in caplog.text
+        assert "failed_generation" in caplog.text
+        assert "<function=grab_file>" in caplog.text
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_auto_recovers_once_from_tool_use_failed(
+    tmp_path, monkeypatch, caplog
+):
+    from backend.agent.core import AgentCore
+
+    monkeypatch.setenv("PIXIE_ALLOWED_FS_ROOT", str(tmp_path))
+    monkeypatch.delenv("PIXIE_PASSCODE_HASH", raising=False)
+    monkeypatch.delenv("PIXIE_PASSCODE", raising=False)
+    cam = tmp_path / "DCIM" / "Camera"
+    cam.mkdir(parents=True)
+    (cam / "IMG_999.jpg").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    agent = AgentCore(enable_memory=False)
+    agent.model = "openai/gpt-oss-120b"
+    agent.governor.tpm_limit = 100000
+
+    tc = MagicMock()
+    tc.id = "tc-recover-1"
+    tc.function = MagicMock()
+    tc.function.name = "grab_file"
+    tc.function.arguments = json.dumps(
+        {"path": "DCIM/Camera", "latest": "true", "pattern": "photo"}
+    )
+
+    tool_comp = MagicMock()
+    tool_msg = MagicMock()
+    tool_msg.content = None
+    tool_msg.tool_calls = [tc]
+    tool_comp.choices = [MagicMock(message=tool_msg)]
+    tool_comp.usage = MagicMock(prompt_tokens=20, total_tokens=45)
+
+    final_comp = _make_completion("Grabbed IMG_999.jpg.", prompt_tokens=25, total_tokens=40)
+
+    agent.client.chat.completions.create = AsyncMock(
+        side_effect=[_make_bad_request_error(), tool_comp, final_comp]
+    )
+
+    with caplog.at_level(logging.ERROR, logger="backend.llm.provider"):
+        disp, spoken, action = await agent.process_intent(
+            "Grab the latest photo from DCIM/Camera"
+        )
+
+    assert action is None
+    assert "IMG_999.jpg" in disp
+    assert "400" not in disp
+    assert agent.client.chat.completions.create.call_count == 3
+
+    retry_call_kwargs = agent.client.chat.completions.create.call_args_list[1].kwargs
+    assert retry_call_kwargs["model"] == "llama-3.3-70b-versatile"
+    assert retry_call_kwargs["temperature"] == 0.0
+    assert any(
+        "tool_use_failed" in str(m.get("content", ""))
+        for m in retry_call_kwargs["messages"]
+    )
+    # Retry formatting instruction is transient and not persisted to conversation_history
+    assert not any(
+        "tool_use_failed" in str(m.get("content", ""))
+        for m in agent.conversation_history
+    )
+    attachments = agent.pop_turn_attachments()
+    assert len(attachments) == 1
+    assert attachments[0]["filename"] == "IMG_999.jpg"
+    assert "tool_use_failed" in caplog.text
+
+    # When retry ALSO fails with 400, do not loop infinitely and sanitize safely
+    agent2 = AgentCore(enable_memory=False)
+    agent2.model = "openai/gpt-oss-120b"
+    agent2.client.chat.completions.create = AsyncMock(
+        side_effect=[_make_bad_request_error(), _make_bad_request_error()]
+    )
+    disp2, _, _ = await agent2.process_intent("Grab the latest photo")
+    assert agent2.client.chat.completions.create.call_count == 2
+    assert disp2 == "Error connecting to Groq API: AI provider returned an error (status 400)."

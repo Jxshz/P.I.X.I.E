@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import re
 import secrets
@@ -22,7 +23,13 @@ from backend.agent.personality import (
 from backend.agent.token_governor import TokenGovernor
 from backend.audit.observer import AuditEventType
 from backend.devices.relay import normalize_storage_device_id
-from backend.llm import LLMProvider, ProviderRateLimitError, get_groq_timeout
+from backend.llm import (
+    LLMProvider,
+    ProviderRateLimitError,
+    get_groq_timeout,
+    is_tool_use_failed_error,
+    resolve_tool_use_fallback_model,
+)
 from backend.llm.provider import extract_retry_after_seconds
 from backend.memory import (
     MemoryCommandExecutor,
@@ -47,6 +54,15 @@ from backend.tools.registry import (
 # Load .env from the project root
 env_path = Path(__file__).parent.parent.parent / ".env"
 load_dotenv(dotenv_path=env_path)
+
+logger = logging.getLogger(__name__)
+
+_TOOL_USE_RETRY_INSTRUCTION = (
+    "Your previous tool call failed JSON schema validation (tool_use_failed). "
+    "Retry using strictly valid JSON arguments matching the tool schema "
+    "(use native JSON booleans true/false and integers, never stringified primitives), "
+    "or answer directly without calling a tool if none is required."
+)
 
 
 class RateLimitException(Exception):
@@ -1053,6 +1069,7 @@ class AgentCore:
         """
         max_iterations = 3
         seen_tool_calls: dict[tuple[str, str], str] = {}
+        tool_use_retried = False
 
         for iteration in range(max_iterations):
             try:
@@ -1092,17 +1109,53 @@ class AgentCore:
                 raise RateLimitException(error_msg)
 
             try:
-                chat_completion = await self.llm_provider.achat_completion(
-                    messages=llm_messages,
-                    tools=tools or None,
-                    model=self.model,
-                    temperature=0.7,
-                    max_tokens=self.governor.max_completion_tokens,
-                    reservation=reservation,
-                    governor=self.governor,
-                    usage_store=self.usage_store,
-                    client=self.client,
-                )
+                try:
+                    chat_completion = await self.llm_provider.achat_completion(
+                        messages=llm_messages,
+                        tools=tools or None,
+                        model=self.model,
+                        temperature=0.7,
+                        max_tokens=self.governor.max_completion_tokens,
+                        reservation=reservation,
+                        governor=self.governor,
+                        usage_store=self.usage_store,
+                        client=self.client,
+                    )
+                except Exception as exc:
+                    if not tool_use_retried and is_tool_use_failed_error(exc):
+                        tool_use_retried = True
+                        retry_model = resolve_tool_use_fallback_model(self.model)
+                        logger.warning(
+                            "Groq tool_use_failed on model=%s; retrying turn once with model=%s",
+                            self.model,
+                            retry_model,
+                        )
+                        retry_messages = [
+                            *llm_messages,
+                            {"role": "system", "content": _TOOL_USE_RETRY_INSTRUCTION},
+                        ]
+                        (
+                            is_retry_allowed,
+                            retry_err_msg,
+                            retry_reservation,
+                        ) = self.governor.preflight(retry_messages, tools=tools)
+                        if not is_retry_allowed or retry_reservation is None:
+                            self.usage_store.record_rate_limit(retry_model)
+                            raise ProviderRateLimitError(retry_err_msg) from exc
+                        reservation = retry_reservation
+                        chat_completion = await self.llm_provider.achat_completion(
+                            messages=retry_messages,
+                            tools=tools or None,
+                            model=retry_model,
+                            temperature=0.0,
+                            max_tokens=self.governor.max_completion_tokens,
+                            reservation=retry_reservation,
+                            governor=self.governor,
+                            usage_store=self.usage_store,
+                            client=self.client,
+                        )
+                    else:
+                        raise
 
                 message = chat_completion.choices[0].message
 

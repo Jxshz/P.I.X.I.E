@@ -138,6 +138,101 @@ def extract_retry_after_seconds(exc: Exception) -> int | None:
     return None
 
 
+DEFAULT_TOOL_USE_FALLBACK_MODEL = "llama-3.3-70b-versatile"
+
+
+def extract_groq_error_details(exc: Exception) -> dict[str, Any]:
+    """
+    Safely parses structured JSON details (status_code, error.code, error.type,
+    error.message, error.failed_generation, body) from a Groq APIStatusError.
+    """
+    status_code = getattr(exc, "status_code", None)
+    body = getattr(exc, "body", None)
+    if body is None:
+        resp = getattr(exc, "response", None)
+        if resp is not None:
+            try:
+                body = resp.json()
+            except Exception:
+                raw_text = getattr(resp, "text", None)
+                if isinstance(raw_text, str) and raw_text.strip():
+                    try:
+                        body = json.loads(raw_text)
+                    except Exception:
+                        body = raw_text
+    elif isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except Exception:
+            pass
+
+    err_obj = (
+        body.get("error")
+        if isinstance(body, dict) and isinstance(body.get("error"), dict)
+        else body
+    )
+    if isinstance(err_obj, dict):
+        code = err_obj.get("code")
+        err_type = err_obj.get("type")
+        message = err_obj.get("message")
+        failed_generation = err_obj.get("failed_generation")
+    else:
+        code = None
+        err_type = None
+        message = str(body) if body is not None else None
+        failed_generation = None
+
+    return {
+        "status_code": status_code,
+        "code": code,
+        "type": err_type,
+        "message": message,
+        "failed_generation": failed_generation,
+        "body": body,
+    }
+
+
+def is_tool_use_failed_error(exc: Exception) -> bool:
+    """Returns True when Groq returned HTTP 400 with tool_use_failed."""
+    details = extract_groq_error_details(exc)
+    is_400 = details.get("status_code") == 400 or isinstance(exc, groq.BadRequestError)
+    if not is_400:
+        return False
+    code = str(details.get("code") or "").strip().lower()
+    if code == "tool_use_failed":
+        return True
+    combined = f"{details.get('message') or ''} {exc!s}".lower()
+    return "tool_use_failed" in combined
+
+
+def resolve_tool_use_fallback_model(active_model: str) -> str:
+    """Returns the fallback model for retrying a Groq tool_use_failed turn."""
+    configured = os.getenv("GROQ_FALLBACK_MODEL", "").strip()
+    if configured:
+        return configured
+    if active_model and active_model != DEFAULT_TOOL_USE_FALLBACK_MODEL:
+        return DEFAULT_TOOL_USE_FALLBACK_MODEL
+    return active_model or DEFAULT_TOOL_USE_FALLBACK_MODEL
+
+
+def _log_bad_request(exc: Exception, model_name: str) -> None:
+    details = extract_groq_error_details(exc)
+    if details.get("status_code") != 400 and not isinstance(exc, groq.BadRequestError):
+        return
+    logger.error(
+        "Groq API HTTP 400 Bad Request (model=%s, error.code=%r, error.type=%r, "
+        "error.message=%r, error.failed_generation=%r, body=%s)",
+        model_name,
+        details.get("code"),
+        details.get("type"),
+        details.get("message"),
+        details.get("failed_generation"),
+        json.dumps(details.get("body"), default=str)
+        if details.get("body") is not None
+        else None,
+    )
+
+
 def is_transient_network_error(exc: Exception) -> bool:
     """Returns True only for transient network/server errors safe for bounded retry."""
     if isinstance(exc, groq.RateLimitError):
@@ -285,6 +380,7 @@ class LLMProvider:
                     retry_after=retry_after,
                 ) from exc
             except Exception as exc:
+                _log_bad_request(exc, active_model)
                 if is_transient_network_error(exc) and attempt < self.max_retries:
                     attempt += 1
                     delay = self.retry_base_delay * (2 ** (attempt - 1))
@@ -359,6 +455,7 @@ class LLMProvider:
                     retry_after=retry_after,
                 ) from exc
             except Exception as exc:
+                _log_bad_request(exc, active_model)
                 if is_transient_network_error(exc) and attempt < self.max_retries:
                     attempt += 1
                     delay = self.retry_base_delay * (2 ** (attempt - 1))

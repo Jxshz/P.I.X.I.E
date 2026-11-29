@@ -274,12 +274,47 @@ def resolve_and_validate_path(
     return target_path
 
 
+def _coerce_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("true", "1", "yes", "y", "on"):
+            return True
+        if norm in ("false", "0", "no", "n", "off", ""):
+            return False
+    return bool(value)
+
+
+def _coerce_int(value: Any, default: int | None = None) -> int | None:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else default
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return default
+        try:
+            return int(cleaned)
+        except ValueError:
+            try:
+                as_float = float(cleaned)
+                return int(as_float) if as_float.is_integer() else default
+            except ValueError:
+                return default
+    return default
+
+
 def _parse_list_limit(raw_limit: Any) -> int:
-    if raw_limit is None or isinstance(raw_limit, bool):
-        return MAX_LIST_ENTRIES
-    try:
-        parsed = int(raw_limit)
-    except (TypeError, ValueError):
+    parsed = _coerce_int(raw_limit, default=None)
+    if parsed is None:
         return MAX_LIST_ENTRIES
     return max(1, min(MAX_LIST_ENTRIES, parsed))
 
@@ -291,7 +326,7 @@ def _list_directory(payload: dict[str, Any], root: Path) -> dict[str, Any]:
         else payload.get("directory")
     )
     path_str = normalize_worker_path(raw_path, root=root)
-    include_hidden = bool(payload.get("include_hidden", False))
+    include_hidden = _coerce_bool(payload.get("include_hidden"), default=False)
     effective_limit = _parse_list_limit(payload.get("limit"))
     target = resolve_and_validate_path(path_str, root=root)
 
@@ -422,7 +457,7 @@ def _search_files(payload: dict[str, Any], root: Path) -> dict[str, Any]:
     )
     path_str = normalize_worker_path(raw_path, root=root)
     query = str(payload.get("query", ""))
-    include_hidden = bool(payload.get("include_hidden", False))
+    include_hidden = _coerce_bool(payload.get("include_hidden"), default=False)
 
     target = resolve_and_validate_path(path_str, root=root)
     if not target.exists():
@@ -610,15 +645,17 @@ def _fetch_file(
         else payload.get("directory", "")
     )
     path_str = normalize_worker_path(raw_path, root=root)
-    latest = bool(payload.get("latest", False))
-    allow_dir = allow_dir_latest or bool(payload.get("allow_dir_latest", False))
+    latest = _coerce_bool(payload.get("latest"), default=False)
+    allow_dir = allow_dir_latest or _coerce_bool(
+        payload.get("allow_dir_latest"), default=False
+    )
     pattern = str(
         payload.get("pattern")
         or payload.get("query")
         or payload.get("file_type")
         or ""
     ).strip()
-    include_hidden = bool(payload.get("include_hidden", False))
+    include_hidden = _coerce_bool(payload.get("include_hidden"), default=False)
 
     target = resolve_and_validate_path(path_str, root=root)
     if not target.exists():

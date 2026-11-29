@@ -1,23 +1,31 @@
 from backend.llm.provider import (
+    DEFAULT_TOOL_USE_FALLBACK_MODEL,
     LLMProvider,
     ProviderRateLimitError,
     bind_shared_governance,
+    extract_groq_error_details,
     get_groq_max_retries,
     get_groq_timeout,
     get_shared_governor,
     get_shared_provider,
     get_shared_usage_store,
+    is_tool_use_failed_error,
+    resolve_tool_use_fallback_model,
     unbind_shared_governance,
 )
 
 __all__ = [
+    "DEFAULT_TOOL_USE_FALLBACK_MODEL",
     "LLMProvider",
     "ProviderRateLimitError",
     "bind_shared_governance",
+    "extract_groq_error_details",
     "get_groq_max_retries",
     "get_groq_timeout",
     "get_shared_governor",
     "get_shared_provider",
     "get_shared_usage_store",
+    "is_tool_use_failed_error",
+    "resolve_tool_use_fallback_model",
     "unbind_shared_governance",
 ]

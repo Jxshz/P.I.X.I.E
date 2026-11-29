@@ -399,17 +399,14 @@ class FindFreeTimeTool(BaseTool):
                 "working_hours_start": {
                     "type": "integer",
                     "description": "Optional start of working hours (0-23). Default is 9.",
-                    "default": 9,
                 },
                 "working_hours_end": {
                     "type": "integer",
                     "description": "Optional end of working hours (0-23). Default is 17.",
-                    "default": 17,
                 },
                 "work_days_only": {
                     "type": "boolean",
                     "description": "Whether to only search within Monday-Friday. Default is true.",
-                    "default": True,
                 },
             },
             "required": [
