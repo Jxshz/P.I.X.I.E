@@ -19,6 +19,10 @@ class GmailReauthRequiredError(Exception):
     """Raised when Gmail OAuth credentials are expired or revoked (invalid_grant)."""
 
 
+class GmailNotConfiguredError(Exception):
+    """Raised when Gmail OAuth credentials or tokens are missing on the server."""
+
+
 class GmailAuthenticator:
     """Manages the lifecycle of Gmail OAuth2 credentials securely."""
 
@@ -100,6 +104,16 @@ class GmailAuthenticator:
             if not self._loaded_from_env:
                 raise
 
+    def has_configured_credentials(self) -> bool:
+        """Returns True if Gmail OAuth credentials exist locally or in GMAIL_TOKEN_JSON."""
+        return self._load_credentials() is not None
+
+    @staticmethod
+    def _is_headless_server() -> bool:
+        return bool(os.getenv("RENDER")) or (
+            os.getenv("PIXIE_HEADLESS", "").strip().lower() in ("1", "true", "yes")
+        )
+
     def get_credentials(self) -> Credentials:
         """
         Retrieves valid Gmail credentials.
@@ -116,10 +130,21 @@ class GmailAuthenticator:
                         "Gmail OAuth token expired or revoked (invalid_grant). Run scripts/refresh_gmail_token.py to re-authenticate."
                     ) from exc
             else:
+                if self._is_headless_server():
+                    raise GmailNotConfiguredError(
+                        "Gmail is not connected on this server because Gmail OAuth credentials or tokens are missing. "
+                        "Run scripts/refresh_gmail_token.py locally and set GMAIL_TOKEN_JSON."
+                    )
                 client_config = self._get_client_config()
                 flow = InstalledAppFlow.from_client_config(client_config, GMAIL_SCOPES)
                 # Run local server on port 0 to find a free port
-                creds = flow.run_local_server(port=0)
+                try:
+                    creds = flow.run_local_server(port=0)
+                except OSError as exc:
+                    raise GmailNotConfiguredError(
+                        "Gmail is not connected on this server and interactive OAuth could not run. "
+                        "Run scripts/refresh_gmail_token.py locally and set GMAIL_TOKEN_JSON."
+                    ) from exc
 
             # Save refreshed/new credentials (tolerating read-only cloud disks when loaded from env)
             self._save_credentials(creds)

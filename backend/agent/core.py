@@ -112,6 +112,105 @@ _GMAIL_REAUTH_USER_MESSAGE = (
     "Gmail access expired or was revoked. Please run scripts/refresh_gmail_token.py "
     "to re-authenticate and update GMAIL_TOKEN_JSON."
 )
+_GMAIL_NOT_CONFIGURED_USER_MESSAGE = (
+    "Gmail is not connected on this server because Gmail credentials or tokens are missing. "
+    "Run scripts/refresh_gmail_token.py locally and set GMAIL_TOKEN_JSON "
+    "(or provide .gmail_token.json) to enable email access."
+)
+_EMAIL_TOOL_REQUIRED_INSTRUCTION = (
+    "The user asked to check, search, or read their mails/emails. "
+    "Do NOT respond with a greeting or introduction. Immediately invoke `search_emails` "
+    "(e.g. with query='placement OR job OR interview OR recruiter' when applicable) "
+    "or `read_emails` now."
+)
+_EMAIL_INTENT_PATTERN = re.compile(
+    r"\b(gmail|e?mails?|mailbox(?:es)?|inbox|unread|placement(?:s)?|jobs?|interview(?:s)?|offer(?:s)?|recruiter(?:s)?|application(?:s)?)\b",
+    re.IGNORECASE,
+)
+_GENERIC_GREETING_PATTERN = re.compile(
+    r"^\s*(?:hello|hi|hey|greetings|good\s+(?:morning|afternoon|evening)|i['’]?m\s+p\.?i\.?x\.?i\.?e\.?|personal intelligence executing ideas|ready whenever you are)\b"
+    r"|\b(i['’]?m\s+p\.?i\.?x\.?i\.?e\.?|personal intelligence executing ideas|ready whenever you are|how can i help|how may i assist|at your service)\b",
+    re.IGNORECASE,
+)
+_GMAIL_READ_TOOL_NAMES = frozenset(
+    {
+        "read_emails",
+        "search_emails",
+        "get_email",
+        "get_email_thread",
+        "summarize_email",
+        "summarize_email_thread",
+        "extract_email_tasks",
+    }
+)
+
+
+def _extract_gmail_auth_status_message(payload: dict[str, Any] | str | None) -> str | None:
+    """Returns an actionable user message when a tool payload reports missing or expired Gmail auth."""
+    parsed: dict[str, Any] | None = None
+    if isinstance(payload, dict):
+        parsed = payload
+    elif isinstance(payload, str):
+        stripped = payload.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                loaded = json.loads(stripped)
+                if isinstance(loaded, dict):
+                    parsed = loaded
+            except (ValueError, TypeError):
+                parsed = None
+    if not parsed:
+        return None
+
+    error_code = str(parsed.get("error") or "").strip().lower()
+    message = str(parsed.get("message") or "").strip()
+    combined = f"{error_code} {message}".lower()
+    if error_code == "gmail_not_configured" or "gmail is not connected" in combined:
+        return _GMAIL_NOT_CONFIGURED_USER_MESSAGE
+    if (
+        error_code == "gmail_reauth_required"
+        or "invalid_grant" in combined
+        or "token has been expired or revoked" in combined
+    ):
+        return _GMAIL_REAUTH_USER_MESSAGE
+    return None
+
+
+def _has_gmail_credentials_configured() -> bool:
+    """Checks whether Gmail OAuth credentials exist locally or via GMAIL_TOKEN_JSON."""
+    try:
+        from backend.integrations.gmail.auth import GmailAuthenticator
+
+        return GmailAuthenticator().has_configured_credentials()
+    except Exception:
+        return False
+
+
+def _get_latest_user_message(conversation_history: list[dict[str, Any]]) -> str:
+    for msg in reversed(conversation_history):
+        if msg.get("role") == "user" and msg.get("content"):
+            return str(msg["content"])
+    return ""
+
+
+def _is_generic_greeting_reply(text: str | None) -> bool:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True
+    lowered = cleaned.lower()
+    if any(
+        marker in lowered
+        for marker in (
+            "gmail is not connected",
+            "refresh_gmail_token",
+            "inbox",
+            "subject:",
+            "from:",
+            "no matching emails",
+        )
+    ):
+        return False
+    return bool(_GENERIC_GREETING_PATTERN.search(cleaned))
 
 
 def sanitize_assistant_response(raw_text: str | None) -> str:
@@ -138,15 +237,10 @@ def sanitize_assistant_response(raw_text: str | None) -> str:
             or "tool_output" in parsed
             or "error" in parsed
         ):
-            error_code = str(parsed.get("error") or "").strip().lower()
+            gmail_msg = _extract_gmail_auth_status_message(parsed)
+            if gmail_msg:
+                return gmail_msg
             message = str(parsed.get("message") or "").strip()
-            combined = f"{error_code} {message}".lower()
-            if (
-                error_code == "gmail_reauth_required"
-                or "invalid_grant" in combined
-                or "token has been expired or revoked" in combined
-            ):
-                return _GMAIL_REAUTH_USER_MESSAGE
             if message and not (message.startswith("{") and message.endswith("}")):
                 return message
             if parsed.get("status") == "error" or "error" in parsed:
@@ -1070,6 +1164,9 @@ class AgentCore:
         max_iterations = 3
         seen_tool_calls: dict[tuple[str, str], str] = {}
         tool_use_retried = False
+        email_tool_attempted = False
+        email_greeting_retried = False
+        last_user_msg = _get_latest_user_message(self.conversation_history)
 
         for iteration in range(max_iterations):
             try:
@@ -1159,6 +1256,62 @@ class AgentCore:
 
                 message = chat_completion.choices[0].message
 
+                if (
+                    not message.tool_calls
+                    and "gmail_read" in active_caps
+                    and not email_tool_attempted
+                    and _EMAIL_INTENT_PATTERN.search(last_user_msg)
+                    and _is_generic_greeting_reply(message.content)
+                ):
+                    if not email_greeting_retried:
+                        email_greeting_retried = True
+                        retry_messages = [
+                            *llm_messages,
+                            {
+                                "role": "system",
+                                "content": _EMAIL_TOOL_REQUIRED_INSTRUCTION,
+                            },
+                        ]
+                        (
+                            is_retry_allowed,
+                            retry_err_msg,
+                            retry_reservation,
+                        ) = self.governor.preflight(retry_messages, tools=tools)
+                        if not is_retry_allowed or retry_reservation is None:
+                            self.usage_store.record_rate_limit(self.model)
+                            raise ProviderRateLimitError(retry_err_msg)
+                        reservation = retry_reservation
+                        chat_completion = await self.llm_provider.achat_completion(
+                            messages=retry_messages,
+                            tools=tools or None,
+                            model=self.model,
+                            temperature=0.0,
+                            max_tokens=self.governor.max_completion_tokens,
+                            reservation=retry_reservation,
+                            governor=self.governor,
+                            usage_store=self.usage_store,
+                            client=self.client,
+                        )
+                        message = chat_completion.choices[0].message
+
+                    if not message.tool_calls and _is_generic_greeting_reply(
+                        message.content
+                    ):
+                        fallback_msg = (
+                            _GMAIL_NOT_CONFIGURED_USER_MESSAGE
+                            if not _has_gmail_credentials_configured()
+                            else "I couldn't check your inbox automatically on that attempt. Please try asking me to search or read your emails again."
+                        )
+                        self.conversation_history.append(
+                            {"role": "assistant", "content": fallback_msg}
+                        )
+                        self._persist_message("assistant", fallback_msg)
+                        return (
+                            format_display_response(fallback_msg),
+                            generate_spoken_response(fallback_msg),
+                            None,
+                        )
+
                 # Construct dictionary for history safely
                 assistant_msg = {"role": "assistant"}
                 if message.content is not None:
@@ -1200,10 +1353,13 @@ class AgentCore:
                 skip_remaining = False
                 pending_conf = None
                 pending_storage = None
+                pending_gmail_auth_msg = None
 
                 for tc in message.tool_calls:
                     name = tc.function.name
                     arguments = tc.function.arguments
+                    if name in _GMAIL_READ_TOOL_NAMES:
+                        email_tool_attempted = True
 
                     if skip_remaining:
                         skipped_reason = (
@@ -1262,6 +1418,10 @@ class AgentCore:
                         )
                         seen_tool_calls[dedup_key] = tool_result_str
                         self._collect_attachment_from_tool_result(tool_result_str)
+                        if pending_gmail_auth_msg is None:
+                            pending_gmail_auth_msg = _extract_gmail_auth_status_message(
+                                tool_result_str
+                            )
                         self.conversation_history.append(
                             {
                                 "role": "tool",
@@ -1290,6 +1450,17 @@ class AgentCore:
                             arguments_json=e.arguments_json,
                         )
                         skip_remaining = True
+
+                if pending_gmail_auth_msg:
+                    self.conversation_history.append(
+                        {"role": "assistant", "content": pending_gmail_auth_msg}
+                    )
+                    self._persist_message("assistant", pending_gmail_auth_msg)
+                    return (
+                        format_display_response(pending_gmail_auth_msg),
+                        generate_spoken_response(pending_gmail_auth_msg),
+                        None,
+                    )
 
                 if skip_remaining and pending_storage:
                     return self._format_storage_challenge_action(pending_storage)

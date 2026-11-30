@@ -80,12 +80,19 @@ class CapabilityRouter:
         "gmail_read": [
             r"\bgmail\b",
             r"\bemail(?:s)?\b",
-            r"\bmail(?:s)?\b",
+            r"\bmails?\b",
+            r"\bmailbox(?:es)?\b",
+            r"\bunread\b",
             r"\binbox\b",
             r"\bmessage(?:s)?\b",
             r"\bthread(?:s)?\b",
-            r"\bunread\b",
             r"\bsearch\b",
+            r"\bplacement(?:s)?\b",
+            r"\bjobs?\b",
+            r"\binterview(?:s)?\b",
+            r"\boffer(?:s)?\b",
+            r"\brecruiter(?:s)?\b",
+            r"\bapplication(?:s)?\b",
         ],
         "gmail_write": [
             r"\bdraft(?:s)?\b",
@@ -133,6 +140,8 @@ class CapabilityRouter:
             r"\bworkflow\b",
         ],
     }
+
+    _MAIL_WORD_PATTERN = re.compile(r"\bmails?\b", re.IGNORECASE)
 
     def __init__(self):
         self.compiled_domains = {
@@ -206,9 +215,15 @@ class CapabilityRouter:
                 # The user asked for an action but we couldn't resolve the domain exactly.
                 # Safe fallback: enable all domains rather than silently breaking.
                 return set(self.DOMAIN_KEYWORDS.keys())
+            if self._MAIL_WORD_PATTERN.search(last_user_msg):
+                capabilities.add("gmail_read")
             else:
                 # The user is just chatting (e.g., "Hello", "How are you?")
                 return set()
+
+        # Always guarantee email tools when "mail" or "mails" appears as a whole word
+        if self._MAIL_WORD_PATTERN.search(last_user_msg):
+            capabilities.add("gmail_read")
 
         # 4. Orchestration is always useful alongside any active domain if they ask to make a plan
         if "plan" in last_user_msg.lower() or "orchestrat" in last_user_msg.lower():

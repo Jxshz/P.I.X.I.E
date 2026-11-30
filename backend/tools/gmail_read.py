@@ -3,7 +3,10 @@ from typing import Any, NoReturn
 from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 
-from backend.integrations.gmail.auth import GmailReauthRequiredError
+from backend.integrations.gmail.auth import (
+    GmailNotConfiguredError,
+    GmailReauthRequiredError,
+)
 from backend.integrations.gmail.client import GmailClient
 from backend.integrations.gmail.parser import EmailParser
 from backend.tools.base import BaseTool
@@ -21,12 +24,28 @@ def is_gmail_reauth_error(exc: Exception) -> bool:
     )
 
 
+def is_gmail_not_configured_error(exc: Exception) -> bool:
+    """Returns True when Gmail OAuth credentials or tokens are not configured."""
+    msg = str(exc or "").lower()
+    return (
+        isinstance(exc, GmailNotConfiguredError)
+        or "gmail is not connected" in msg
+        or "must be set in the environment" in msg
+        or "could not locate runnable browser" in msg
+    )
+
+
 def _handle_gmail_error(e: Exception) -> str:
     """Normalizes provider failures."""
     if is_gmail_reauth_error(e):
         return (
             "Gmail OAuth token expired or revoked. Please run scripts/refresh_gmail_token.py "
             "and update GMAIL_TOKEN_JSON."
+        )
+    if is_gmail_not_configured_error(e):
+        return (
+            "Gmail is not connected on this server because Gmail credentials or tokens are missing. "
+            "Run scripts/refresh_gmail_token.py locally and set GMAIL_TOKEN_JSON to connect Gmail."
         )
     if isinstance(e, HttpError):
         if e.resp.status in (401, 403):
@@ -41,10 +60,14 @@ def _handle_gmail_error(e: Exception) -> str:
 
 
 def raise_gmail_execution_error(e: Exception) -> NoReturn:
-    """Raises ActionExecutionError with gmail_reauth_required or gmail_api_error."""
+    """Raises ActionExecutionError with gmail_reauth_required, gmail_not_configured, or gmail_api_error."""
     if is_gmail_reauth_error(e):
         raise ActionExecutionError(
             "gmail_reauth_required", _handle_gmail_error(e)
+        ) from e
+    if is_gmail_not_configured_error(e):
+        raise ActionExecutionError(
+            "gmail_not_configured", _handle_gmail_error(e)
         ) from e
     raise ActionExecutionError("gmail_api_error", _handle_gmail_error(e)) from e
 
