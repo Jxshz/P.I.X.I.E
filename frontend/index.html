@@ -13,7 +13,7 @@
     <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
     <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png">
     <link rel="stylesheet" href="styles.css">
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet">
 </head>
 
 <body data-state="IDLE">
@@ -27,10 +27,6 @@
                     <span class="kill-switch-dot"></span>
                     <span id="kill-switch-label">ACTIVE</span>
                 </button>
-                <div class="status-pill" aria-live="polite">
-                    <div class="status-indicator"></div>
-                    <span class="status" id="agent-status">IDLE</span>
-                </div>
                 <button id="chat-history-btn" class="action-btn icon-only-btn" type="button" aria-label="Toggle Chat History" title="Chat History">
                     <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none"
                         stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -75,11 +71,21 @@
                     <div id="connection-banner-error" class="connection-editor-error hidden"></div>
                 </div>
 
-                <main class="chat-area" id="chat-box">
-                    <!-- Chat messages will be appended here -->
+                <section id="hero-stage" class="hero-stage" aria-label="P.I.X.I.E. Status Stage">
                     <div class="message system-msg hidden" data-greeting="true">
-                        <div class="message-content" id="initial-greeting"></div>
+                        <div class="message-content hero-greeting-text" id="initial-greeting"></div>
                     </div>
+                    <div class="status-pill hero-status-pill" aria-live="polite">
+                        <div class="status-indicator"></div>
+                        <span class="status" id="agent-status">IDLE</span>
+                    </div>
+                    <div class="plasma-orb-container" aria-hidden="true">
+                        <canvas id="plasma-orb-canvas" class="plasma-orb-canvas" width="260" height="260"></canvas>
+                    </div>
+                </section>
+
+                <main class="chat-area hidden" id="chat-box">
+                    <!-- Chat messages will be appended here -->
                 </main>
 
         <section class="usage-dashboard hidden" id="usage-dashboard">

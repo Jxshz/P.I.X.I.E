@@ -187,6 +187,10 @@ async def test_email_query_blocks_greeting_fallback_and_handles_missing_gmail_au
         "Good evening, Sir.",
         "Hi there! How may I help?",
         "Sure, how may I help you today?",
+        "How can I assist you?",
+        "How may I assist you?",
+        "How can I help you?",
+        "How may I help you?",
     ):
         assert _is_generic_greeting_reply(greeting) is True
     assert (

@@ -5,17 +5,18 @@
     padding: 0;
 }
 
-/* 2. Design tokens */
+/* 2. Design tokens — Strict Neutral Monochrome */
 :root {
-    --bg: #09090b;
-    --surface: #121214;
-    --surface-soft: #1c1c1f;
-    --text: #f4f4f5;
-    --text-muted: #a1a1aa;
-    --border: #27272a;
-    --accent: #e4e4e7; /* Monochrome Accent */
-    --accent-glow: rgba(228, 228, 231, 0.1);
-    --danger: #ef4444;
+    --bg: #000000;
+    --surface: #0a0a0a;
+    --surface-soft: #141414;
+    --text: #ffffff;
+    --text-muted: #9ca3af;
+    --text-subtle: #737373;
+    --text-dim: #525252;
+    --border: #262626;
+    --accent: #ffffff;
+    --accent-glow: rgba(255, 255, 255, 0.14);
 }
 
 /* 3. Layout */
@@ -206,7 +207,7 @@ body {
 }
 
 .session-delete-btn:hover {
-    color: var(--danger);
+    color: var(--text);
 }
 
 /* 4. Header */
@@ -341,14 +342,74 @@ body {
 }
 
 .kill-switch-pill.halted {
-    border-color: rgba(239, 68, 68, 0.55);
-    color: var(--danger);
-    background-color: rgba(239, 68, 68, 0.08);
+    border-color: #525252;
+    color: #d4d4d4;
+    background-color: #121212;
 }
 
 .kill-switch-pill.halted .kill-switch-dot {
-    background-color: var(--danger);
-    box-shadow: 0 0 6px rgba(239, 68, 68, 0.7);
+    background-color: #525252;
+    box-shadow: none;
+}
+
+/* 4b. Centered Home Hero Stage & Plasma Orb */
+.hero-stage {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 2rem 1.5rem;
+    gap: 1rem;
+    text-align: center;
+    overflow-y: auto;
+    background-color: var(--bg);
+}
+
+.hero-stage.hidden {
+    display: none !important;
+}
+
+.hero-stage .message {
+    width: auto;
+    justify-content: center;
+    align-self: center;
+}
+
+.hero-stage .hero-greeting-text {
+    max-width: 100%;
+    padding-left: 0;
+    border-left: none;
+    text-align: center;
+    font-size: clamp(1.45rem, 3.8vw, 2rem);
+    font-weight: 300;
+    letter-spacing: -0.01em;
+    line-height: 1.25;
+    color: var(--text);
+}
+
+.hero-status-pill {
+    padding: 0.3rem 0.85rem;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background-color: #0b0b0b;
+}
+
+.plasma-orb-container {
+    width: clamp(180px, 44vw, 240px);
+    height: clamp(180px, 44vw, 240px);
+    margin-top: 0.35rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.plasma-orb-canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
 }
 
 /* 5. Conversation */
@@ -439,14 +500,14 @@ body {
 }
 
 .confirmation-card .danger-btn {
-    color: var(--danger);
-    border-color: rgba(239, 68, 68, 0.3);
+    color: var(--text);
+    border-color: #525252;
 }
 
 .confirmation-card .danger-btn:hover {
-    color: white;
-    background-color: var(--danger);
-    border-color: var(--danger);
+    color: #000000;
+    background-color: #ffffff;
+    border-color: #ffffff;
 }
 
 .confirmation-card .action-btn:disabled {
@@ -522,25 +583,36 @@ body[data-state="LISTENING"] .mic-btn {
     animation: slowPulse 2s infinite ease-in-out;
 }
 
-body[data-state="PROCESSING"] .status-indicator {
+body[data-state="PROCESSING"] .status-indicator,
+body[data-state="THINKING"] .status-indicator {
     background-color: var(--text);
+    box-shadow: 0 0 8px var(--accent-glow);
 }
-body[data-state="PROCESSING"] .status {
+body[data-state="PROCESSING"] .status,
+body[data-state="THINKING"] .status {
     color: var(--text);
 }
 
 body[data-state="SPEAKING"] .status-indicator {
-    background-color: var(--accent);
+    background-color: var(--text);
+    box-shadow: 0 0 10px var(--accent-glow);
 }
 body[data-state="SPEAKING"] .status {
-    color: var(--accent);
+    color: var(--text);
+}
+
+body[data-state="HALTED"] .status-indicator {
+    background-color: var(--text-dim);
+}
+body[data-state="HALTED"] .status {
+    color: var(--text-muted);
 }
 
 body[data-state="ERROR"] .status-indicator {
-    background-color: var(--danger);
+    background-color: var(--text-muted);
 }
 body[data-state="ERROR"] .status {
-    color: var(--danger);
+    color: var(--text);
 }
 
 /* 9. Button Icons (Send vs Stop) */
@@ -991,7 +1063,7 @@ body[data-state="SPEAKING"] .icon-stop {
 
 .connection-editor-error {
     font-size: 0.72rem;
-    color: var(--danger);
+    color: var(--text-muted);
 }
 
 .connection-banner {

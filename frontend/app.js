@@ -543,16 +543,184 @@ if ('speechSynthesis' in window) {
 
 let currentState = 'IDLE';
 
+let plasmaCanvas = null;
+let plasmaCtx = null;
+let plasmaAnimId = null;
+let plasmaTime = 0;
+let plasmaState = 'IDLE';
+
+function updatePlasmaOrbState(state) {
+    plasmaState = state;
+}
+
+function initPlasmaOrb() {
+    plasmaCanvas = document.getElementById('plasma-orb-canvas');
+    if (!plasmaCanvas || typeof plasmaCanvas.getContext !== 'function') {
+        return;
+    }
+
+    plasmaCtx = plasmaCanvas.getContext('2d');
+    if (!plasmaCtx) return;
+
+    let width = 260;
+    let height = 260;
+
+    function resizeCanvas() {
+        if (!plasmaCanvas) return;
+        const rect = plasmaCanvas.getBoundingClientRect ? plasmaCanvas.getBoundingClientRect() : null;
+        const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+        const w = (rect && rect.width) || plasmaCanvas.width || 260;
+        const h = (rect && rect.height) || plasmaCanvas.height || 260;
+        width = w;
+        height = h;
+        plasmaCanvas.width = Math.round(w * dpr);
+        plasmaCanvas.height = Math.round(h * dpr);
+        if (plasmaCtx.setTransform) {
+            plasmaCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }
+    }
+
+    resizeCanvas();
+    if (typeof window !== 'undefined' && window.addEventListener) {
+        window.addEventListener('resize', resizeCanvas);
+    }
+
+    let lastTimestamp = 0;
+
+    function renderPlasma(timestamp) {
+        if (!lastTimestamp) lastTimestamp = timestamp;
+        const dt = Math.min((timestamp - lastTimestamp) / 1000, 0.1);
+        lastTimestamp = timestamp;
+
+        // State parameters:
+        // IDLE: calm drift
+        // LISTENING: reactive ripple
+        // THINKING/PROCESSING: faster swirl
+        // SPEAKING: rhythmic pulse
+        // HALTED: still
+        let speed = 0.55;
+        let rippleFreq = 3;
+        let rippleAmp = 1.0;
+        let pulseAmp = 0;
+        let swirlAngle = 0;
+        let coreGlow = 0.14;
+
+        if (plasmaState === 'HALTED') {
+            speed = 0;
+            coreGlow = 0.05;
+        } else if (plasmaState === 'LISTENING') {
+            speed = 1.35;
+            rippleFreq = 10;
+            rippleAmp = 2.4;
+            coreGlow = 0.22;
+        } else if (plasmaState === 'THINKING' || plasmaState === 'PROCESSING') {
+            speed = 2.4;
+            swirlAngle = plasmaTime * 1.8;
+            coreGlow = 0.28;
+        } else if (plasmaState === 'SPEAKING') {
+            speed = 1.1;
+            pulseAmp = Math.sin(plasmaTime * 5.0) * 8.0;
+            coreGlow = 0.25;
+        } else {
+            // IDLE: calm drift
+            speed = 0.65;
+            pulseAmp = Math.sin(plasmaTime * 1.4) * 2.5;
+        }
+
+        if (speed > 0) {
+            plasmaTime += dt * speed;
+        }
+
+        plasmaCtx.clearRect(0, 0, width, height);
+
+        const cx = width / 2;
+        const cy = height / 2;
+        const baseRadius = Math.min(width, height) * 0.32 + pulseAmp;
+
+        // Soft center core glow
+        const coreGradient = plasmaCtx.createRadialGradient(cx, cy, 2, cx, cy, baseRadius * 1.3);
+        coreGradient.addColorStop(0, `rgba(255, 255, 255, ${coreGlow})`);
+        coreGradient.addColorStop(0.5, `rgba(255, 255, 255, ${coreGlow * 0.35})`);
+        coreGradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        plasmaCtx.fillStyle = coreGradient;
+        plasmaCtx.beginPath();
+        plasmaCtx.arc(cx, cy, baseRadius * 1.3, 0, Math.PI * 2);
+        plasmaCtx.fill();
+
+        // Overlapping wave-ribbon layers
+        const layerCount = 5;
+        for (let i = 0; i < layerCount; i++) {
+            const layerProgress = i / layerCount;
+            const radius = baseRadius * (0.8 + layerProgress * 0.35);
+            const rot = swirlAngle + (i * Math.PI) / 3;
+
+            plasmaCtx.beginPath();
+            const segments = 72;
+            for (let s = 0; s <= segments; s++) {
+                const theta = (s / segments) * Math.PI * 2;
+                const angle = theta + rot;
+
+                // Harmonics for liquid smoke undulating ribbons
+                const harmonic1 = Math.sin(theta * 2 + plasmaTime * 1.8 + i * 1.1) * (7 + i * 2);
+                const harmonic2 = Math.cos(theta * 3 - plasmaTime * 1.2 + i * 0.7) * (5 + i);
+                const ripple = Math.sin(theta * rippleFreq + plasmaTime * 4.0) * rippleAmp;
+
+                const r = radius + harmonic1 + harmonic2 + ripple;
+                const x = cx + Math.cos(angle) * r;
+                const y = cy + Math.sin(angle) * r;
+
+                if (s === 0) {
+                    plasmaCtx.moveTo(x, y);
+                } else {
+                    plasmaCtx.lineTo(x, y);
+                }
+            }
+            plasmaCtx.closePath();
+
+            const strokeAlpha = plasmaState === 'HALTED' ? 0.2 : 0.35 + layerProgress * 0.35;
+            const fillAlpha = plasmaState === 'HALTED' ? 0.02 : 0.03 + layerProgress * 0.02;
+
+            plasmaCtx.strokeStyle = `rgba(255, 255, 255, ${strokeAlpha})`;
+            plasmaCtx.lineWidth = 1.3 + (i % 2) * 0.5;
+            plasmaCtx.fillStyle = `rgba(255, 255, 255, ${fillAlpha})`;
+            plasmaCtx.fill();
+            plasmaCtx.stroke();
+        }
+
+        if (typeof requestAnimationFrame === 'function') {
+            plasmaAnimId = requestAnimationFrame(renderPlasma);
+        }
+    }
+
+    if (typeof requestAnimationFrame === 'function') {
+        plasmaAnimId = requestAnimationFrame(renderPlasma);
+    }
+}
+
 function setStatus(state) {
     currentState = state;
-    statusSpan.textContent = state;
-    document.body.setAttribute('data-state', state);
-
-    if (state === 'SPEAKING') {
-        sendBtn.setAttribute('aria-label', 'Stop speaking');
-    } else {
-        sendBtn.setAttribute('aria-label', 'Send message');
+    if (statusSpan) {
+        statusSpan.textContent = state;
     }
+    if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+        const allStatuses = document.querySelectorAll('#agent-status, .agent-status');
+        allStatuses.forEach(el => {
+            el.textContent = state;
+        });
+    }
+    if (typeof document !== 'undefined' && document.body && typeof document.body.setAttribute === 'function') {
+        document.body.setAttribute('data-state', state);
+    }
+
+    if (sendBtn && typeof sendBtn.setAttribute === 'function') {
+        if (state === 'SPEAKING') {
+            sendBtn.setAttribute('aria-label', 'Stop speaking');
+        } else {
+            sendBtn.setAttribute('aria-label', 'Send message');
+        }
+    }
+
+    updatePlasmaOrbState(state);
 }
 
 const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -560,12 +728,14 @@ let recognition = null;
 let isRecording = false;
 
 if (!SpeechRecognition) {
-    micBtn.style.display = 'none'; // Hide mic if not supported
+    if (micBtn && micBtn.style) {
+        micBtn.style.display = 'none'; // Hide mic if not supported
+    }
     console.warn("Web Speech API not supported in this browser.");
 }
 
 function startListening() {
-    if (!SpeechRecognition) return;
+    if (!SpeechRecognition || isSystemHalted) return;
 
     // Force cleanup of any previous instance to release microphone in Safari
     if (recognition) {
@@ -621,6 +791,7 @@ function stopRecording() {
 }
 
 micBtn.addEventListener('click', () => {
+    if (isSystemHalted) return;
     // Interruption support: stop speech if currently speaking
     if (currentState === 'SPEAKING') {
         stopSpeaking('IDLE');
@@ -881,6 +1052,7 @@ function appendMessage(text, sender, options = {}) {
 
     msgDiv.appendChild(contentDiv);
 
+    collapseHeroStage();
     chatBox.appendChild(msgDiv);
     scrollChatToBottom();
     return msgDiv;
@@ -1322,6 +1494,7 @@ if (voiceToggleBtn) {
 }
 
 function applyKillSwitchState(halted) {
+    const wasHalted = isSystemHalted;
     isSystemHalted = Boolean(halted);
     if (killSwitchBtn) {
         killSwitchBtn.classList.toggle('halted', isSystemHalted);
@@ -1329,6 +1502,20 @@ function applyKillSwitchState(halted) {
     }
     if (killSwitchLabel) {
         killSwitchLabel.textContent = isSystemHalted ? 'HALTED' : 'ACTIVE';
+    }
+    if (isSystemHalted) {
+        if (isSpeechActive()) {
+            stopSpeaking('HALTED');
+        }
+        if (isRecording) {
+            if (recognition) {
+                try { recognition.abort(); } catch(e) {}
+            }
+            stopRecording();
+        }
+        setStatus('HALTED');
+    } else if (wasHalted && currentState === 'HALTED') {
+        setStatus('IDLE');
     }
 }
 
@@ -1619,6 +1806,37 @@ function removeGreetingNodes() {
     }
 }
 
+function showHeroStage(greetingText = null) {
+    userSentMessageInSession = false;
+    const text = greetingText || getGreeting();
+    const heroGreeting = document.getElementById('initial-greeting');
+    if (heroGreeting) {
+        heroGreeting.textContent = text;
+        const msgWrapper = (typeof heroGreeting.closest === 'function' && heroGreeting.closest('.message')) || heroGreeting.parentElement;
+        if (msgWrapper && msgWrapper.classList && typeof msgWrapper.classList.remove === 'function') {
+            msgWrapper.classList.remove('hidden');
+        }
+    }
+    const heroStage = document.getElementById('hero-stage');
+    if (heroStage && heroStage.classList && typeof heroStage.classList.remove === 'function') {
+        heroStage.classList.remove('hidden');
+    }
+    if (chatBox && chatBox.classList && typeof chatBox.classList.add === 'function') {
+        chatBox.classList.add('hidden');
+    }
+}
+
+function collapseHeroStage() {
+    userSentMessageInSession = true;
+    const heroStage = document.getElementById('hero-stage');
+    if (heroStage && heroStage.classList && typeof heroStage.classList.add === 'function') {
+        heroStage.classList.add('hidden');
+    }
+    if (chatBox && chatBox.classList && typeof chatBox.classList.remove === 'function') {
+        chatBox.classList.remove('hidden');
+    }
+}
+
 function renderSingleGreeting(greetingText) {
     if (!chatBox) return;
     const existingConversation = Array.from(chatBox.children || []).filter(
@@ -1631,9 +1849,12 @@ function renderSingleGreeting(greetingText) {
     );
     if (existingConversation.length > 0) {
         removeGreetingNodes();
+        collapseHeroStage();
         pendingGreetingText = null;
         return;
     }
+
+    showHeroStage(greetingText);
 
     const greetingChildren = Array.from(chatBox.children || []).filter(isGreetingNode);
     for (let i = 1; i < greetingChildren.length; i += 1) {
@@ -1709,6 +1930,7 @@ async function loadSessionHistory(sessionId) {
                 });
                 pendingNodes.forEach(node => chatBox.appendChild(node));
                 removeGreetingNodes();
+                collapseHeroStage();
                 scrollChatToBottom();
                 return;
             }
@@ -1720,6 +1942,7 @@ async function loadSessionHistory(sessionId) {
     pendingNodes.forEach(node => chatBox.appendChild(node));
     const greetingText = getGreeting();
     renderSingleGreeting(greetingText);
+    showHeroStage(greetingText);
     scrollChatToBottom();
 }
 
@@ -1736,6 +1959,7 @@ async function handleCreateNewSession() {
         const newSession = await createSession('New Chat');
         currentSessionId = newSession.id;
         setPersistedSessionId(currentSessionId);
+        showHeroStage(getGreeting());
         await loadSessionHistory(newSession.id);
         await refreshSessionSidebar();
     } catch (err) {
@@ -1879,8 +2103,12 @@ if (newChatBtn) {
 
 // Auto-initialize session on script load
 if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => { initializeSession(); });
+    document.addEventListener('DOMContentLoaded', () => {
+        initPlasmaOrb();
+        initializeSession();
+    });
 } else {
+    initPlasmaOrb();
     initializeSession();
 }
 
@@ -1981,6 +2209,7 @@ function appendStoragePasscodeCard(challengeData, targetSessionId = currentSessi
     contentDiv.appendChild(statusEl);
     msgDiv.appendChild(contentDiv);
 
+    collapseHeroStage();
     chatBox.appendChild(msgDiv);
     chatBox.scrollTop = chatBox.scrollHeight;
     setTimeout(() => input.focus(), 20);
@@ -2228,6 +2457,8 @@ function appendRetryableErrorMessage(originalText, isVoice, error) {
 }
 
 async function sendMessage(isVoice = false, retryOptions = null) {
+    if (isSystemHalted) return;
+    collapseHeroStage();
     const rawText =
         retryOptions && typeof retryOptions.textOverride === 'string'
             ? retryOptions.textOverride

@@ -133,7 +133,7 @@ _GENERIC_GREETING_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _SHORT_ASSIST_OFFER_PATTERN = re.compile(
-    r"\b(?:how can i assist you|how may i help|how can i help|how may i assist)\b",
+    r"\b(?:how\s+(?:can|may)\s+i\s+(?:assist|help)(?:\s+you)?)\b",
     re.IGNORECASE,
 )
 _GMAIL_READ_TOOL_NAMES = frozenset(
@@ -214,7 +214,7 @@ def _is_generic_greeting_reply(text: str | None) -> bool:
         )
     ):
         return False
-    if len(cleaned) < 140 and _SHORT_ASSIST_OFFER_PATTERN.search(cleaned):
+    if len(cleaned) < 160 and _SHORT_ASSIST_OFFER_PATTERN.search(cleaned):
         return True
     return bool(_GENERIC_GREETING_PATTERN.search(cleaned))
 
