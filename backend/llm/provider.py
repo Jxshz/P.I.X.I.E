@@ -323,6 +323,7 @@ class LLMProvider:
         *,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
         model: str | None = None,
         temperature: float = 0.7,
         max_tokens: int | None = None,
@@ -360,7 +361,7 @@ class LLMProvider:
         }
         if tools:
             kwargs["tools"] = tools
-            kwargs["tool_choice"] = "auto"
+            kwargs["tool_choice"] = tool_choice if tool_choice is not None else "auto"
 
         attempt = 0
         while True:

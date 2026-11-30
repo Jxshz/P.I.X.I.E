@@ -128,8 +128,12 @@ _EMAIL_INTENT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _GENERIC_GREETING_PATTERN = re.compile(
-    r"^\s*(?:hello|hi|hey|greetings|good\s+(?:morning|afternoon|evening)|i['’]?m\s+p\.?i\.?x\.?i\.?e\.?|personal intelligence executing ideas|ready whenever you are)\b"
-    r"|\b(i['’]?m\s+p\.?i\.?x\.?i\.?e\.?|personal intelligence executing ideas|ready whenever you are|how can i help|how may i assist|at your service)\b",
+    r"^\s*(?:hello|hi(?:\s+there)?|hey|greetings|good\s+(?:day|morning|afternoon|evening)|i['’]?m\s+p\.?i\.?x\.?i\.?e\.?|personal intelligence executing ideas|ready whenever you are)\b"
+    r"|\b(hi\s+there|i['’]?m\s+p\.?i\.?x\.?i\.?e\.?|personal intelligence executing ideas|ready whenever you are|how can i (?:help|assist)|how may i (?:help|assist)|at your service)\b",
+    re.IGNORECASE,
+)
+_SHORT_ASSIST_OFFER_PATTERN = re.compile(
+    r"\b(?:how can i assist you|how may i help|how can i help|how may i assist)\b",
     re.IGNORECASE,
 )
 _GMAIL_READ_TOOL_NAMES = frozenset(
@@ -210,6 +214,8 @@ def _is_generic_greeting_reply(text: str | None) -> bool:
         )
     ):
         return False
+    if len(cleaned) < 140 and _SHORT_ASSIST_OFFER_PATTERN.search(cleaned):
+        return True
     return bool(_GENERIC_GREETING_PATTERN.search(cleaned))
 
 
@@ -1205,11 +1211,39 @@ class AgentCore:
                 self.usage_store.record_rate_limit(self.model)
                 raise RateLimitException(error_msg)
 
+            is_initial_email_turn = (
+                iteration == 0
+                and not email_tool_attempted
+                and "gmail_read" in active_caps
+                and bool(_EMAIL_INTENT_PATTERN.search(last_user_msg))
+            )
+            if is_initial_email_turn and not _has_gmail_credentials_configured():
+                self.governor.record_usage(reservation, failed=True)
+                self.conversation_history.append(
+                    {"role": "assistant", "content": _GMAIL_NOT_CONFIGURED_USER_MESSAGE}
+                )
+                self._persist_message("assistant", _GMAIL_NOT_CONFIGURED_USER_MESSAGE)
+                return (
+                    format_display_response(_GMAIL_NOT_CONFIGURED_USER_MESSAGE),
+                    generate_spoken_response(_GMAIL_NOT_CONFIGURED_USER_MESSAGE),
+                    None,
+                )
+
+            forced_tool_choice = None
+            if is_initial_email_turn and any(
+                t.get("function", {}).get("name") == "search_emails" for t in tools
+            ):
+                forced_tool_choice = {
+                    "type": "function",
+                    "function": {"name": "search_emails"},
+                }
+
             try:
                 try:
                     chat_completion = await self.llm_provider.achat_completion(
                         messages=llm_messages,
                         tools=tools or None,
+                        tool_choice=forced_tool_choice,
                         model=self.model,
                         temperature=0.7,
                         max_tokens=self.governor.max_completion_tokens,
@@ -1243,6 +1277,7 @@ class AgentCore:
                         chat_completion = await self.llm_provider.achat_completion(
                             messages=retry_messages,
                             tools=tools or None,
+                            tool_choice=forced_tool_choice,
                             model=retry_model,
                             temperature=0.0,
                             max_tokens=self.governor.max_completion_tokens,
@@ -1284,6 +1319,7 @@ class AgentCore:
                         chat_completion = await self.llm_provider.achat_completion(
                             messages=retry_messages,
                             tools=tools or None,
+                            tool_choice=forced_tool_choice,
                             model=self.model,
                             temperature=0.0,
                             max_tokens=self.governor.max_completion_tokens,
