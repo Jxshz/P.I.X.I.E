@@ -408,11 +408,11 @@ async def test_context_trimming():
 
     core.client.chat.completions = MockCreate()
 
-    await core.process_intent("Hello")
+    await core.process_intent("Diagnostic check")
 
     assert core.conversation_history[0]["role"] == "system"
     assert core.conversation_history[-2]["role"] == "user"
-    assert core.conversation_history[-2]["content"] == "Hello"
+    assert core.conversation_history[-2]["content"] == "Diagnostic check"
     # Should have trimmed significantly
     assert len(core.conversation_history) < 41
 
@@ -436,7 +436,7 @@ async def test_governor_denial_does_not_call_groq():
     from backend.agent.core import RateLimitException
 
     with pytest.raises(RateLimitException) as excinfo:
-        await core.process_intent("Hello")
+        await core.process_intent("Diagnostic check")
     assert groq_called is False
     assert "quickly" in str(excinfo.value)
 
@@ -457,7 +457,7 @@ async def test_failed_groq_releases_reservation():
 
     core.client.chat.completions = MockCreateError()
 
-    resp, _spoken, _ = await core.process_intent("Hello")
+    resp, _spoken, _ = await core.process_intent("Diagnostic check")
     assert "Error connecting" in resp
 
     # Check that reservation is released (usage should be 0)
@@ -523,7 +523,7 @@ async def test_governor_failure_fails_closed():
 
     core.governor.preflight = failing_preflight
 
-    resp, _spoken, _ = await core.process_intent("Hello")
+    resp, _spoken, _ = await core.process_intent("Diagnostic check")
     assert "experiencing issues" in resp
 
 
@@ -594,7 +594,7 @@ async def test_status_updates_after_request():
     assert resp1.json()["tokens_minute"] == 0
 
     # Make a chat request via the real endpoint (which calls real process_intent, using mocked Groq)
-    chat_resp = client.post("/chat", json={"message": "Hello"})
+    chat_resp = client.post("/chat", json={"message": "System status check"})
     assert chat_resp.status_code == 200
 
     # Check status again
@@ -614,7 +614,7 @@ def test_chat_endpoint_429():
     old_limit = agent.governor.rpm_limit
     agent.governor.rpm_limit = 0
 
-    response = client.post("/chat", json={"message": "Hello"})
+    response = client.post("/chat", json={"message": "Diagnostic check"})
 
     agent.governor.rpm_limit = old_limit
 
@@ -853,7 +853,7 @@ def test_p12_provider_error_sanitizes_traces_headers_and_secrets():
     )
     target_agent.client.chat.completions.create = AsyncMock(side_effect=raw_leaky_error)
 
-    res = client.post("/chat", json={"message": "Hello", "session_id": sid})
+    res = client.post("/chat", json={"message": "Diagnostic check", "session_id": sid})
     assert res.status_code == 200
     body = res.json()
     for text in (

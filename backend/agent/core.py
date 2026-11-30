@@ -127,6 +127,11 @@ _EMAIL_INTENT_PATTERN = re.compile(
     r"\b(gmail|e?mails?|mailbox(?:es)?|inbox|unread|placement(?:s)?|jobs?|interview(?:s)?|offer(?:s)?|recruiter(?:s)?|application(?:s)?)\b",
     re.IGNORECASE,
 )
+_FAST_PATH_GREETING_PATTERN = re.compile(
+    r"^\s*(?:hi|hello|hey)(?:\s+pixie)?\s*[!.]*\s*$",
+    re.IGNORECASE,
+)
+_FAST_PATH_GREETING_RESPONSE = "At your service, Sir. What do you need?"
 _GENERIC_GREETING_PATTERN = re.compile(
     r"^\s*(?:hello|hi(?:\s+there)?|hey|greetings|good\s+(?:day|morning|afternoon|evening)|i['’]?m\s+p\.?i\.?x\.?i\.?e\.?|personal intelligence executing ideas|ready whenever you are)\b"
     r"|\b(hi\s+there|i['’]?m\s+p\.?i\.?x\.?i\.?e\.?|personal intelligence executing ideas|ready whenever you are|how can i (?:help|assist)|how may i (?:help|assist)|at your service)\b",
@@ -1115,6 +1120,15 @@ class AgentCore:
                     display_msg = format_display_response(asst_text)
                     spoken_msg = generate_spoken_response(asst_text)
                     return display_msg, spoken_msg, None
+
+            # Fast-path pure short greetings without burning an LLM round-trip
+            if _FAST_PATH_GREETING_PATTERN.match(user_input):
+                asst_text = _FAST_PATH_GREETING_RESPONSE
+                self.conversation_history.append({"role": "user", "content": user_input})
+                self._persist_message("user", user_input)
+                self.conversation_history.append({"role": "assistant", "content": asst_text})
+                self._persist_message("assistant", asst_text)
+                return asst_text, asst_text, None
 
             self.conversation_history.append({"role": "user", "content": user_input})
             pending_user_msg_id = self._persist_message("user", user_input)

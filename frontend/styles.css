@@ -388,6 +388,7 @@ body {
     align-items: center;
     margin: 0;
     padding: 0;
+    border-left: none !important;
     transition: opacity 0.42s cubic-bezier(0.16, 1, 0.3, 1), transform 0.42s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -410,12 +411,13 @@ body {
     justify-content: center;
     align-self: center;
     text-align: center;
+    border-left: none !important;
 }
 
 .hero-stage .hero-greeting-text {
     max-width: 100%;
     padding-left: 0;
-    border-left: none;
+    border-left: none !important;
     text-align: center;
     font-size: clamp(1.45rem, 3.8vw, 2rem);
     font-weight: 300;
@@ -431,7 +433,8 @@ body {
     background-color: #0b0b0b;
 }
 
-.plasma-orb-container {
+.plasma-orb-container,
+#plasma-orb-container {
     width: 220px;
     height: 220px;
     margin-top: 0.35rem;
@@ -439,6 +442,10 @@ body {
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
+    background: transparent !important;
+    border: none !important;
+    border-radius: 50% !important;
+    box-shadow: none !important;
     will-change: transform, width, height;
     transition: width 0.52s cubic-bezier(0.16, 1, 0.3, 1), height 0.52s cubic-bezier(0.16, 1, 0.3, 1), transform 0.52s cubic-bezier(0.16, 1, 0.3, 1), filter 0.35s ease;
 }
@@ -458,10 +465,15 @@ body {
     }
 }
 
-.plasma-orb-canvas {
+.plasma-orb-canvas,
+#plasma-orb-canvas {
     width: 100%;
     height: 100%;
     display: block;
+    background: transparent !important;
+    border: none !important;
+    border-radius: 50% !important;
+    box-shadow: none !important;
 }
 
 /* 5. Conversation */
@@ -513,31 +525,39 @@ body {
     text-align: left;
 }
 
-/* Assistant rows reserve a left column for the transferable live canvas. */
+/* Assistant rows: structured into top orb header and bottom message body. */
 .system-msg.assistant-turn {
-    display: grid;
-    grid-template-columns: 32px minmax(0, 1fr);
-    grid-template-rows: auto auto;
-    column-gap: 0.75rem;
-    row-gap: 0.35rem;
-    align-items: start;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.35rem;
     max-width: 100%;
+    width: 100%;
 }
 
+.assistant-orb-header {
+    order: 1;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 44px;
+    width: 100%;
+}
+
+.assistant-message-body,
 .system-msg.assistant-turn .message-content {
-    grid-column: 2;
-    grid-row: 2;
+    order: 2;
+    width: 100%;
     max-width: min(88%, 760px);
     padding-left: 0;
     border-left: none;
+    text-align: left;
 }
 
 .assistant-orb-emblem {
-    grid-column: 1;
-    grid-row: 1 / span 2;
     width: 32px;
     height: 32px;
-    margin-top: 0.15rem;
+    flex-shrink: 0;
     border: 1px solid #737373;
     border-radius: 50%;
     background:
@@ -547,20 +567,16 @@ body {
 }
 
 .assistant-orb-column {
-    grid-column: 1;
-    grid-row: 1 / span 2;
     width: 44px;
     height: 44px;
     display: flex;
     align-items: center;
     justify-content: center;
-    margin-top: 0.1rem;
+    flex-shrink: 0;
     z-index: 1;
 }
 
 .assistant-turn.active-assistant-turn {
-    grid-template-columns: 44px minmax(0, 1fr);
-    column-gap: 0.85rem;
     min-height: 52px;
 }
 
@@ -572,11 +588,9 @@ body {
 }
 
 .assistant-response-slot {
-    grid-column: 2;
-    grid-row: 1;
-    min-height: 20px;
     display: flex;
     align-items: center;
+    min-height: 20px;
 }
 
 .assistant-response-slot .status-pill {

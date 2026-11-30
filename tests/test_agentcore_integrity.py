@@ -58,7 +58,7 @@ async def test_max_iterations_exhaustion(agent, monkeypatch):
     agent.governor.record_usage = lambda res, usage=None, failed=False: None
 
     # Run the loop
-    res_text, _res_spoken, _ = await agent.process_intent("Hello")
+    res_text, _res_spoken, _ = await agent.process_intent("What is the status?")
 
     # Expected error message from max exhaustion
     expected_error = (
@@ -108,7 +108,7 @@ async def test_api_exception(agent, monkeypatch):
 
     agent.client = MockClient()
 
-    res_text, _res_spoken, _ = await agent.process_intent("Hello")
+    res_text, _res_spoken, _ = await agent.process_intent("Diagnostic check")
 
     expected_error = "Error connecting to Groq API: Simulated API failure"
     assert res_text == expected_error
@@ -158,7 +158,7 @@ async def test_normal_completion(agent, monkeypatch):
 
     agent.client = MockClient()
 
-    res_text, _res_spoken, _ = await agent.process_intent("Hello")
+    res_text, _res_spoken, _ = await agent.process_intent("Diagnostic check")
     assert res_text == "Normal response"
 
     last_message = agent.conversation_history[-1]
@@ -235,7 +235,7 @@ async def test_normal_tool_completion(agent, monkeypatch):
 
     agent.client = MockClient()
 
-    res_text, _res_spoken, _ = await agent.process_intent("Hello")
+    res_text, _res_spoken, _ = await agent.process_intent("Diagnostic check")
     assert res_text == "Final response"
 
     # System -> User -> Assistant(TC) -> Tool -> Assistant(Final)

@@ -385,6 +385,7 @@ function clampNeuralRate(rate, fallback = '+12%') {
 
 let selectedVoice = null;
 let cachedSpeechVoiceKey = null;
+let sessionTtsMode = null; // 'neural' | 'webspeech'
 let audioUnlocked = false;
 let unlockedAudioContext = null;
 let pendingGreetingText = null;
@@ -824,6 +825,20 @@ function initPlasmaOrb() {
         plasmaCtx.arc(cx, cy, haloRadius, 0, Math.PI * 2);
         plasmaCtx.fill();
 
+        // 6. Smooth radial alpha falloff to eliminate any square box clipping on #000000
+        const maxRadius = Math.max(haloRadius, baseRadius * 1.05);
+        plasmaCtx.globalCompositeOperation = 'destination-in';
+        const maskGrad = plasmaCtx.createRadialGradient(cx, cy, 0, cx, cy, maxRadius);
+        maskGrad.addColorStop(0, 'rgba(0, 0, 0, 1)');
+        maskGrad.addColorStop(0.78, 'rgba(0, 0, 0, 1)');
+        maskGrad.addColorStop(0.96, 'rgba(0, 0, 0, 0)');
+        maskGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        plasmaCtx.fillStyle = maskGrad;
+        plasmaCtx.beginPath();
+        plasmaCtx.arc(cx, cy, maxRadius, 0, Math.PI * 2);
+        plasmaCtx.fill();
+        plasmaCtx.globalCompositeOperation = 'source-over';
+
         if (typeof requestAnimationFrame === 'function') {
             plasmaAnimId = requestAnimationFrame(renderPlasma);
         }
@@ -1189,10 +1204,21 @@ function reparentWithFlip(element, target) {
 
 function addAssistantEmblem(turn) {
     if (!turn || turn._assistantOrbEmblem) return;
+    const header = turn._assistantHeader || turn.querySelector?.('.assistant-orb-header');
     const emblem = document.createElement('div');
     emblem.classList.add('assistant-orb-emblem');
     emblem.setAttribute('aria-hidden', 'true');
-    turn.appendChild(emblem);
+    if (header) {
+        if (typeof header.prepend === 'function') {
+            header.prepend(emblem);
+        } else if (header.firstChild) {
+            header.insertBefore(emblem, header.firstChild);
+        } else {
+            header.appendChild(emblem);
+        }
+    } else {
+        turn.appendChild(emblem);
+    }
     turn._assistantOrbEmblem = emblem;
 }
 
@@ -1201,9 +1227,9 @@ function createAssistantTurn(text = '', options = {}) {
     const turn = document.createElement('div');
     turn.classList.add('message', 'system-msg', 'assistant-turn');
 
-    // Keep message-content first in DOM for compatibility with existing history readers.
+    // Keep message-content first in DOM for compatibility with existing history and attachment readers.
     const contentDiv = document.createElement('div');
-    contentDiv.classList.add('message-content');
+    contentDiv.classList.add('message-content', 'assistant-message-body');
     contentDiv.textContent = text || (attachments.length ? 'File ready for download.' : '');
     turn.appendChild(contentDiv);
     turn._assistantContent = contentDiv;
@@ -1213,20 +1239,26 @@ function createAssistantTurn(text = '', options = {}) {
         if (attachmentEl) contentDiv.appendChild(attachmentEl);
     }
 
+    // Top row container: .assistant-orb-header (contains orb column and status pill)
+    const headerRow = document.createElement('div');
+    headerRow.classList.add('assistant-orb-header');
+    turn.appendChild(headerRow);
+    turn._assistantHeader = headerRow;
+
     if (options.active) {
         turn.classList.add('active-assistant-turn');
         turn.setAttribute('data-live-orb', 'true');
 
-        const responseSlot = document.createElement('div');
-        responseSlot.classList.add('assistant-response-slot');
-        turn.appendChild(responseSlot);
-        turn._assistantStatusSlot = responseSlot;
-
         const orbColumn = document.createElement('div');
         orbColumn.classList.add('assistant-orb-column');
         orbColumn.setAttribute('aria-hidden', 'true');
-        turn.appendChild(orbColumn);
+        headerRow.appendChild(orbColumn);
         turn._assistantOrbColumn = orbColumn;
+
+        const responseSlot = document.createElement('div');
+        responseSlot.classList.add('assistant-response-slot');
+        headerRow.appendChild(responseSlot);
+        turn._assistantStatusSlot = responseSlot;
     } else {
         addAssistantEmblem(turn);
     }
@@ -1554,6 +1586,27 @@ async function fetchNeuralTtsBlobWithRetry(text, requestId) {
     return { aborted: false, blob: null, error: lastError };
 }
 
+async function prewarmNeuralTts() {
+    try {
+        await apiFetch(
+            `${API_BASE}/api/tts`,
+            {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    text: ' ',
+                    voice: VOICE_CONFIG.neuralVoice,
+                    rate: clampNeuralRate(VOICE_CONFIG.neuralRate, '+12%')
+                }),
+                timeoutMs: 3000
+            },
+            false
+        );
+    } catch (_) {
+        // Pre-warm is best-effort
+    }
+}
+
 async function speakText(text) {
     if (VOICE_CONFIG.enabled === false || !text || !text.trim()) {
         setStatus('IDLE');
@@ -1567,6 +1620,12 @@ async function speakText(text) {
     stopSpeaking(null);
     const requestId = activeTtsRequestId;
     setStatus('SPEAKING');
+
+    // If session has already locked into webspeech, bypass neural endpoint directly
+    if (sessionTtsMode === 'webspeech') {
+        await speakWithWebSpeech(text, requestId);
+        return;
+    }
 
     try {
         const ttsResult = await fetchNeuralTtsBlobWithRetry(text, requestId);
@@ -1585,6 +1644,9 @@ async function speakText(text) {
         const lockedPlaybackRate = clampSpeechRate(VOICE_CONFIG.audioPlaybackRate, 1.0);
         audio.defaultPlaybackRate = lockedPlaybackRate;
         audio.playbackRate = lockedPlaybackRate;
+
+        // Lock active TTS engine to neural on first successful synthesis
+        sessionTtsMode = 'neural';
 
         let lastAudioVolume = 1.0;
         try {
@@ -1660,6 +1722,7 @@ async function speakText(text) {
             return;
         }
         console.warn('Edge-TTS playback failed, falling back to browser speech:', err);
+        sessionTtsMode = 'webspeech';
         await speakWithWebSpeech(text, requestId);
     }
 }
@@ -2298,6 +2361,25 @@ async function handleSelectSession(sessionId) {
 
 async function handleCreateNewSession() {
     try {
+        // If current session is already empty and active, avoid creating duplicate empty sessions
+        if (currentSessionId && isChatConversationEmpty() && !userSentMessageInSession) {
+            try {
+                const res = await apiFetch(`${API_BASE}/sessions/${encodeURIComponent(currentSessionId)}/messages`);
+                if (res.ok) {
+                    const msgs = await res.json();
+                    if (!Array.isArray(msgs) || msgs.length === 0) {
+                        showHeroStage(getGreeting());
+                        startupSequenceFired = false;
+                        playStartupGreetingSequence();
+                        await refreshSessionSidebar();
+                        return;
+                    }
+                }
+            } catch (_) {
+                // If checking messages fails, continue with normal session creation
+            }
+        }
+
         const newSession = await createSession('New Chat');
         currentSessionId = newSession.id;
         setPersistedSessionId(currentSessionId);
@@ -2450,10 +2532,12 @@ if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
         initPlasmaOrb();
         initializeSession();
+        prewarmNeuralTts();
     });
 } else {
     initPlasmaOrb();
     initializeSession();
+    prewarmNeuralTts();
 }
 
 function handleAssistantResponsePayload(data, sessionId = currentSessionId) {

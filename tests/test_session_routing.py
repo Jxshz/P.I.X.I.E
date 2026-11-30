@@ -403,7 +403,7 @@ def test_phase45_spoken_response_contract_unchanged(client, mock_groq):
     sid = client.post("/sessions", json={"title": "Spoken Contract"}).json()["id"]
 
     set_mock_response(mock_groq, "Hello there! How can I help?")
-    res = client.post("/chat", json={"message": "Hi", "session_id": sid})
+    res = client.post("/chat", json={"message": "Tell me a joke", "session_id": sid})
     assert res.status_code == 200
 
     data = res.json()
