@@ -565,8 +565,8 @@ function resizePlasmaCanvas() {
     if (!plasmaCanvas) return;
     const rect = plasmaCanvas.getBoundingClientRect ? plasmaCanvas.getBoundingClientRect() : null;
     const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
-    const w = (rect && rect.width) || plasmaCanvas.width || 260;
-    const h = (rect && rect.height) || plasmaCanvas.height || 260;
+    const w = (rect && rect.width) || plasmaCanvas.width || 220;
+    const h = (rect && rect.height) || plasmaCanvas.height || 220;
     plasmaCanvas.width = Math.round(w * dpr);
     plasmaCanvas.height = Math.round(h * dpr);
     if (plasmaCtx && plasmaCtx.setTransform) {
@@ -596,8 +596,8 @@ function initPlasmaOrb() {
         lastTimestamp = timestamp;
 
         const rect = plasmaCanvas.getBoundingClientRect ? plasmaCanvas.getBoundingClientRect() : null;
-        const width = (rect && rect.width) || plasmaCanvas.width || 260;
-        const height = (rect && rect.height) || plasmaCanvas.height || 260;
+        const width = (rect && rect.width) || plasmaCanvas.width || 220;
+        const height = (rect && rect.height) || plasmaCanvas.height || 220;
 
         // Target dynamics by state
         let targetSpeed = 0.45;
@@ -619,10 +619,11 @@ function initPlasmaOrb() {
             targetFoldAmp = 0.40;
             targetRipple = 3.2;
         } else if (plasmaState === 'THINKING' || plasmaState === 'PROCESSING') {
-            targetSpeed = 2.2;
-            targetSwirl = 2.6;
-            targetLuminance = 1.45;
-            targetFoldAmp = 0.48;
+            // High-energy vortex while the response is being composed.
+            targetSpeed = 2.8;
+            targetSwirl = 3.4;
+            targetLuminance = 1.55;
+            targetFoldAmp = 0.54;
         } else if (plasmaState === 'SPEAKING') {
             targetSpeed = 0.95;
             targetSwirl = 0.42;
@@ -939,6 +940,7 @@ micBtn.addEventListener('click', () => {
             try { recognition.stop(); } catch(e) {}
         }
     } else {
+        prepareAssistantTurn('LISTENING');
         startListening();
     }
 });
@@ -1146,6 +1148,172 @@ function buildAttachmentsContainer(attachments) {
     return listEl.children.length > 0 ? listEl : null;
 }
 
+let activeAssistantTurn = null;
+let heroHideTimer = null;
+
+function removeFromParent(element) {
+    if (!element || !element.parentNode) return;
+    if (typeof element.parentNode.removeChild === 'function') {
+        element.parentNode.removeChild(element);
+    } else if (typeof element.remove === 'function') {
+        element.remove();
+    }
+}
+
+function reparentWithFlip(element, target) {
+    if (!element || !target || typeof target.appendChild !== 'function') return;
+    const firstRect =
+        typeof element.getBoundingClientRect === 'function' ? element.getBoundingClientRect() : null;
+    removeFromParent(element);
+    target.appendChild(element);
+    const lastRect =
+        typeof element.getBoundingClientRect === 'function' ? element.getBoundingClientRect() : null;
+
+    if (!element.style || !firstRect || !lastRect || !lastRect.width || !lastRect.height) return;
+    const dx = firstRect.left - lastRect.left;
+    const dy = firstRect.top - lastRect.top;
+    const sx = firstRect.width / lastRect.width;
+    const sy = firstRect.height / lastRect.height;
+    if (![dx, dy, sx, sy].every(Number.isFinite)) return;
+
+    element.style.transform = `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`;
+    const settle = () => {
+        if (element.style) element.style.transform = '';
+    };
+    if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(settle);
+    } else {
+        setTimeout(settle, 0);
+    }
+}
+
+function addAssistantEmblem(turn) {
+    if (!turn || turn._assistantOrbEmblem) return;
+    const emblem = document.createElement('div');
+    emblem.classList.add('assistant-orb-emblem');
+    emblem.setAttribute('aria-hidden', 'true');
+    turn.appendChild(emblem);
+    turn._assistantOrbEmblem = emblem;
+}
+
+function createAssistantTurn(text = '', options = {}) {
+    const attachments = Array.isArray(options.attachments) ? options.attachments : [];
+    const turn = document.createElement('div');
+    turn.classList.add('message', 'system-msg', 'assistant-turn');
+
+    // Keep message-content first in DOM for compatibility with existing history readers.
+    const contentDiv = document.createElement('div');
+    contentDiv.classList.add('message-content');
+    contentDiv.textContent = text || (attachments.length ? 'File ready for download.' : '');
+    turn.appendChild(contentDiv);
+    turn._assistantContent = contentDiv;
+
+    if (attachments.length) {
+        const attachmentEl = buildAttachmentsContainer(attachments);
+        if (attachmentEl) contentDiv.appendChild(attachmentEl);
+    }
+
+    if (options.active) {
+        turn.classList.add('active-assistant-turn');
+        turn.setAttribute('data-live-orb', 'true');
+
+        const responseSlot = document.createElement('div');
+        responseSlot.classList.add('assistant-response-slot');
+        turn.appendChild(responseSlot);
+        turn._assistantStatusSlot = responseSlot;
+
+        const orbColumn = document.createElement('div');
+        orbColumn.classList.add('assistant-orb-column');
+        orbColumn.setAttribute('aria-hidden', 'true');
+        turn.appendChild(orbColumn);
+        turn._assistantOrbColumn = orbColumn;
+    } else {
+        addAssistantEmblem(turn);
+    }
+
+    return turn;
+}
+
+function getAssistantContent(turn) {
+    if (!turn) return null;
+    if (turn._assistantContent) return turn._assistantContent;
+    if (typeof turn.querySelector === 'function') return turn.querySelector('.message-content');
+    return turn.firstElementChild || null;
+}
+
+function demoteAssistantTurn(turn) {
+    if (!turn) return;
+    turn.classList.remove('active-assistant-turn');
+    turn.removeAttribute && turn.removeAttribute('data-live-orb');
+    removeFromParent(turn._assistantOrbColumn);
+    removeFromParent(turn._assistantStatusSlot);
+    turn._assistantOrbColumn = null;
+    turn._assistantStatusSlot = null;
+    addAssistantEmblem(turn);
+}
+
+function moveLiveOrbToAssistantTurn(turn) {
+    if (!turn) return;
+    const orb = document.getElementById('plasma-orb-container');
+    const statusPill = document.getElementById('agent-status-pill');
+    const priorTurn = activeAssistantTurn;
+
+    if (orb && turn._assistantOrbColumn) {
+        reparentWithFlip(orb, turn._assistantOrbColumn);
+    }
+    if (statusPill && turn._assistantStatusSlot) {
+        reparentWithFlip(statusPill, turn._assistantStatusSlot);
+    }
+    if (priorTurn && priorTurn !== turn) demoteAssistantTurn(priorTurn);
+    activeAssistantTurn = turn;
+    if (typeof resizePlasmaCanvas === 'function') {
+        resizePlasmaCanvas();
+        setTimeout(resizePlasmaCanvas, 550);
+    }
+}
+
+function stageOutHero() {
+    const heroStage = document.getElementById('hero-stage');
+    if (chatBox && chatBox.classList) chatBox.classList.remove('hidden');
+    if (!heroStage || !heroStage.classList) return;
+    heroStage.classList.remove('hidden');
+    heroStage.classList.add('leaving');
+    if (heroHideTimer !== null) clearTimeout(heroHideTimer);
+    heroHideTimer = setTimeout(() => {
+        if (heroStage.classList.contains('leaving')) {
+            heroStage.classList.add('hidden');
+        }
+        heroHideTimer = null;
+    }, 280);
+}
+
+function hideHeroGreeting() {
+    const heroGreeting = document.getElementById('hero-greeting');
+    if (!heroGreeting || !heroGreeting.classList) return;
+    heroGreeting.classList.remove('fade-in');
+    heroGreeting.classList.add('intro-pending');
+}
+
+function prepareAssistantTurn(nextState = 'LISTENING') {
+    if (!chatBox || isSystemHalted) return null;
+    let turn = activeAssistantTurn;
+    const activeContent = getAssistantContent(turn);
+    if (
+        !turn ||
+        !turn.parentNode ||
+        (activeContent && String(activeContent.textContent || '').trim())
+    ) {
+        turn = createAssistantTurn('', { active: true });
+        chatBox.appendChild(turn);
+    }
+    moveLiveOrbToAssistantTurn(turn);
+    hideHeroGreeting();
+    stageOutHero();
+    setStatus(nextState);
+    scrollChatToBottom();
+    return turn;
+}
+
 function appendMessage(text, sender, options = {}) {
     if (!chatBox) return null;
     const attachments = Array.isArray(options.attachments) ? options.attachments : [];
@@ -1155,40 +1323,29 @@ function appendMessage(text, sender, options = {}) {
         return null;
     }
 
-    const msgDiv = document.createElement('div');
-    msgDiv.classList.add('message');
-    msgDiv.classList.add(sender === 'user' ? 'user-msg' : 'system-msg');
+    let msgDiv;
+    let contentDiv;
+    if (sender === 'user') {
+        msgDiv = document.createElement('div');
+        msgDiv.classList.add('message', 'user-msg');
+        contentDiv = document.createElement('div');
+        contentDiv.classList.add('message-content');
+        contentDiv.textContent = displayText || '';
+        msgDiv.appendChild(contentDiv);
+    } else {
+        msgDiv = createAssistantTurn(displayText, { attachments });
+        contentDiv = getAssistantContent(msgDiv);
+    }
+
     if (options.localPending) {
-        if (typeof msgDiv.setAttribute === 'function') {
-            msgDiv.setAttribute('data-local-pending', 'true');
-        }
-        if (msgDiv.dataset) {
-            msgDiv.dataset.localPending = 'true';
-        }
+        if (typeof msgDiv.setAttribute === 'function') msgDiv.setAttribute('data-local-pending', 'true');
+        if (msgDiv.dataset) msgDiv.dataset.localPending = 'true';
     }
     if (options.isGreeting) {
-        if (typeof msgDiv.setAttribute === 'function') {
-            msgDiv.setAttribute('data-greeting', 'true');
-        }
-        if (msgDiv.dataset) {
-            msgDiv.dataset.greeting = 'true';
-        }
+        if (typeof msgDiv.setAttribute === 'function') msgDiv.setAttribute('data-greeting', 'true');
+        if (msgDiv.dataset) msgDiv.dataset.greeting = 'true';
     }
 
-    const contentDiv = document.createElement('div');
-    contentDiv.classList.add('message-content');
-    contentDiv.textContent = displayText || (hasAttachments ? 'File ready for download.' : '');
-
-    if (hasAttachments && sender !== 'user') {
-        const attachmentEl = buildAttachmentsContainer(attachments);
-        if (attachmentEl) {
-            contentDiv.appendChild(attachmentEl);
-        }
-    }
-
-    msgDiv.appendChild(contentDiv);
-
-    collapseHeroStage();
     chatBox.appendChild(msgDiv);
     scrollChatToBottom();
     return msgDiv;
@@ -1960,9 +2117,10 @@ function playStartupGreetingSequence() {
     if (heroGreeting && heroGreeting.classList) {
         heroGreeting.classList.add('intro-pending');
         heroGreeting.classList.remove('hidden');
+        heroGreeting.classList.remove('fade-in');
     }
 
-    // 0ms–650ms: Orb renders alone while in IDLE
+    // 0ms–1000ms: the center orb wakes before any copy or speech appears.
     if (!userSentMessageInSession && !isSpeechActive() && currentState !== 'SPEAKING' && !isSystemHalted) {
         setStatus('IDLE');
     }
@@ -1970,7 +2128,11 @@ function playStartupGreetingSequence() {
     const isNode = typeof process !== 'undefined' && process.versions && process.versions.node;
 
     setTimeout(() => {
-        if (userSentMessageInSession || (heroStage && heroStage.classList && heroStage.classList.contains('docked'))) {
+        if (
+            userSentMessageInSession ||
+            !isChatConversationEmpty() ||
+            (heroStage && heroStage.classList && heroStage.classList.contains('leaving'))
+        ) {
             return;
         }
 
@@ -1988,15 +2150,31 @@ function playStartupGreetingSequence() {
         ) {
             speakText(greetingText);
         }
-    }, 650);
+    }, 1000);
 }
 
-function showHeroStage(greetingText = null) {
+function isChatConversationEmpty() {
+    if (!chatBox) return true;
+    return !Array.from(chatBox.children || []).some(node => {
+        if (!node || isGreetingNode(node)) return false;
+        if (node === activeAssistantTurn) {
+            const content = getAssistantContent(node);
+            return Boolean(content && String(content.textContent || '').trim());
+        }
+        return true;
+    });
+}
+
+function showHeroStage(greetingText = null, options = {}) {
     userSentMessageInSession = false;
     const heroStage = document.getElementById('hero-stage');
+    if (heroHideTimer !== null) {
+        clearTimeout(heroHideTimer);
+        heroHideTimer = null;
+    }
     if (heroStage && heroStage.classList) {
         heroStage.classList.remove('hidden');
-        heroStage.classList.remove('docked');
+        heroStage.classList.remove('leaving');
     }
     const text = greetingText || getGreeting();
     const heroGreeting = document.getElementById('hero-greeting') || document.getElementById('initial-greeting');
@@ -2005,8 +2183,13 @@ function showHeroStage(greetingText = null) {
         greetingTextEl.textContent = text;
     }
     if (heroGreeting && heroGreeting.classList) {
-        heroGreeting.classList.remove('hidden', 'intro-pending');
-        heroGreeting.classList.add('fade-in');
+        heroGreeting.classList.remove('hidden', 'fade-in');
+        if (options.revealGreeting) {
+            heroGreeting.classList.remove('intro-pending');
+            heroGreeting.classList.add('fade-in');
+        } else {
+            heroGreeting.classList.add('intro-pending');
+        }
     }
     if (chatBox && chatBox.classList && typeof chatBox.classList.add === 'function') {
         chatBox.classList.add('hidden');
@@ -2017,103 +2200,51 @@ function showHeroStage(greetingText = null) {
     }
 }
 
-function collapseHeroStage() {
-    userSentMessageInSession = true;
+function returnLiveOrbToCenter() {
+    if (!isChatConversationEmpty() || isRecording) return;
     const heroStage = document.getElementById('hero-stage');
-    if (heroStage && heroStage.classList) {
-        heroStage.classList.remove('hidden');
-        heroStage.classList.add('docked');
+    const orb = document.getElementById('plasma-orb-container');
+    const statusPill = document.getElementById('agent-status-pill');
+    const greetingTextEl = document.getElementById('initial-greeting');
+
+    if (heroStage) {
+        if (statusPill) reparentWithFlip(statusPill, heroStage);
+        if (orb) reparentWithFlip(orb, heroStage);
     }
-    const heroGreeting = document.getElementById('hero-greeting') || document.getElementById('initial-greeting');
-    if (heroGreeting) {
-        const wrapper = (typeof heroGreeting.closest === 'function' && heroGreeting.closest('.message')) || heroGreeting;
-        if (wrapper && wrapper.classList && typeof wrapper.classList.add === 'function') {
-            wrapper.classList.add('hidden');
-        }
+    if (activeAssistantTurn) {
+        removeFromParent(activeAssistantTurn);
+        activeAssistantTurn = null;
     }
-    if (chatBox && chatBox.classList && typeof chatBox.classList.remove === 'function') {
-        chatBox.classList.remove('hidden');
-    }
-    if (typeof resizePlasmaCanvas === 'function') {
-        resizePlasmaCanvas();
-        setTimeout(resizePlasmaCanvas, 150);
-    }
+    showHeroStage((greetingTextEl && greetingTextEl.textContent) || getGreeting(), {
+        revealGreeting: true
+    });
+    setStatus('IDLE');
+}
+
+function parkLiveOrbAtHeroStage() {
+    const heroStage = document.getElementById('hero-stage');
+    if (!heroStage) return;
+    const orb = document.getElementById('plasma-orb-container');
+    const statusPill = document.getElementById('agent-status-pill');
+    if (statusPill) reparentWithFlip(statusPill, heroStage);
+    if (orb) reparentWithFlip(orb, heroStage);
+    activeAssistantTurn = null;
+}
+
+function collapseHeroStage() {
+    return prepareAssistantTurn('LISTENING');
 }
 
 function renderSingleGreeting(greetingText) {
-    if (!chatBox) return;
-    const existingConversation = Array.from(chatBox.children || []).filter(
-        el =>
-            !isGreetingNode(el) &&
-            !(
-                typeof el.getAttribute === 'function' &&
-                el.getAttribute('data-local-pending') === 'true'
-            )
-    );
-    if (existingConversation.length > 0) {
-        removeGreetingNodes();
-        collapseHeroStage();
-        pendingGreetingText = null;
-        return;
-    }
-
+    if (!isChatConversationEmpty()) return;
     showHeroStage(greetingText);
-
-    const greetingChildren = Array.from(chatBox.children || []).filter(isGreetingNode);
-    for (let i = 1; i < greetingChildren.length; i += 1) {
-        if (typeof greetingChildren[i].remove === 'function') {
-            greetingChildren[i].remove();
-        }
-    }
-
-    let greetingRow = greetingChildren[0] || null;
-    if (!greetingRow) {
-        greetingRow = document.createElement('div');
-        greetingRow.classList.add('message', 'system-msg');
-        if (typeof greetingRow.setAttribute === 'function') {
-            greetingRow.setAttribute('data-greeting', 'true');
-        }
-        const contentDiv = document.createElement('div');
-        contentDiv.classList.add('message-content');
-        contentDiv.id = 'initial-greeting';
-        contentDiv.textContent = greetingText;
-        greetingRow.appendChild(contentDiv);
-
-        if (typeof chatBox.prepend === 'function') {
-            chatBox.prepend(greetingRow);
-        } else if (typeof chatBox.insertBefore === 'function' && chatBox.firstChild) {
-            chatBox.insertBefore(greetingRow, chatBox.firstChild);
-        } else {
-            chatBox.appendChild(greetingRow);
-        }
-    } else {
-        greetingRow.classList.remove('hidden');
-        if (typeof greetingRow.setAttribute === 'function') {
-            greetingRow.setAttribute('data-greeting', 'true');
-        }
-        const contentDiv =
-            (typeof greetingRow.querySelector === 'function' &&
-                greetingRow.querySelector('.message-content')) ||
-            greetingRow.firstElementChild;
-        if (contentDiv) {
-            contentDiv.id = 'initial-greeting';
-            contentDiv.textContent = greetingText;
-        }
-        const firstChild = chatBox.firstElementChild || (chatBox.children && chatBox.children[0]);
-        if (firstChild && firstChild !== greetingRow) {
-            if (typeof chatBox.prepend === 'function') {
-                chatBox.prepend(greetingRow);
-            } else if (typeof chatBox.insertBefore === 'function') {
-                chatBox.insertBefore(greetingRow, firstChild);
-            }
-        }
-    }
     pendingGreetingText = null;
 }
 
 async function loadSessionHistory(sessionId) {
     if (!chatBox) return;
     const pendingNodes = getPendingUserNodes();
+    parkLiveOrbAtHeroStage();
     try {
         const res = await apiFetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}/messages`);
         if (res.ok) {
@@ -2133,7 +2264,9 @@ async function loadSessionHistory(sessionId) {
                 });
                 pendingNodes.forEach(node => chatBox.appendChild(node));
                 removeGreetingNodes();
-                collapseHeroStage();
+                userSentMessageInSession = true;
+                hideHeroGreeting();
+                stageOutHero();
                 scrollChatToBottom();
                 return;
             }
@@ -2143,6 +2276,11 @@ async function loadSessionHistory(sessionId) {
     }
     chatBox.innerHTML = '';
     pendingNodes.forEach(node => chatBox.appendChild(node));
+    if (pendingNodes.length > 0) {
+        userSentMessageInSession = true;
+        prepareAssistantTurn('THINKING');
+        return;
+    }
     const greetingText = getGreeting();
     renderSingleGreeting(greetingText);
     showHeroStage(greetingText);
@@ -2333,8 +2471,26 @@ function handleAssistantResponsePayload(data, sessionId = currentSessionId) {
 
     const attachments = Array.isArray(data.attachments) ? data.attachments : [];
     const safeResponse = data.response ? sanitizeAssistantText(data.response) : '';
+    let responseTurn = null;
     if (safeResponse || attachments.length > 0) {
-        appendMessage(safeResponse, 'system', { attachments });
+        responseTurn = activeAssistantTurn || prepareAssistantTurn('THINKING');
+        if (responseTurn) {
+            const contentDiv = getAssistantContent(responseTurn);
+            if (contentDiv) {
+                contentDiv.textContent = safeResponse || 'File ready for download.';
+                if (attachments.length) {
+                    const attachmentEl = buildAttachmentsContainer(attachments);
+                    if (attachmentEl) contentDiv.appendChild(attachmentEl);
+                }
+                contentDiv.classList.remove('assistant-response-reveal');
+                // Restart the reveal when an existing response slot is re-used.
+                void contentDiv.offsetWidth;
+                contentDiv.classList.add('assistant-response-reveal');
+            }
+        } else {
+            responseTurn = appendMessage(safeResponse, 'system', { attachments });
+        }
+        scrollChatToBottom();
     }
 
     if (data.action_required === 'PASSCODE_REQUIRED') {
@@ -2346,6 +2502,7 @@ function handleAssistantResponsePayload(data, sessionId = currentSessionId) {
     const rawSpoken = data.spoken_response ? data.spoken_response : safeResponse;
     const textToSpeak = rawSpoken ? sanitizeAssistantText(rawSpoken) : '';
     if (textToSpeak && VOICE_CONFIG.enabled !== false) {
+        setStatus('SPEAKING');
         speakText(textToSpeak);
     } else {
         setStatus('IDLE');
@@ -2415,7 +2572,7 @@ function appendStoragePasscodeCard(challengeData, targetSessionId = currentSessi
     contentDiv.appendChild(statusEl);
     msgDiv.appendChild(contentDiv);
 
-    collapseHeroStage();
+    stageOutHero();
     chatBox.appendChild(msgDiv);
     chatBox.scrollTop = chatBox.scrollHeight;
     setTimeout(() => input.focus(), 20);
@@ -2664,7 +2821,6 @@ function appendRetryableErrorMessage(originalText, isVoice, error) {
 
 async function sendMessage(isVoice = false, retryOptions = null) {
     if (isSystemHalted) return;
-    collapseHeroStage();
     const rawText =
         retryOptions && typeof retryOptions.textOverride === 'string'
             ? retryOptions.textOverride
@@ -2679,6 +2835,7 @@ async function sendMessage(isVoice = false, retryOptions = null) {
 
     userSentMessageInSession = true;
     pendingGreetingText = null;
+    const responseTurn = prepareAssistantTurn('THINKING');
     const shouldAppendUser = !(retryOptions && retryOptions.skipUserAppend);
     const userMsgDiv = shouldAppendUser
         ? appendMessage(text, 'user', { localPending: true })
@@ -2687,11 +2844,16 @@ async function sendMessage(isVoice = false, retryOptions = null) {
         userInput.value = '';
     }
 
+    // The response slot always follows the newly sent user bubble.
+    if (responseTurn && responseTurn.parentNode === chatBox) {
+        reparentWithFlip(responseTurn, chatBox);
+    }
+
     // Disable input while waiting
     userInput.disabled = true;
     sendBtn.disabled = true;
 
-    setStatus('PROCESSING');
+    setStatus('THINKING');
 
     const endpoint = isVoice ? '/voice' : '/chat';
 
@@ -2753,6 +2915,15 @@ sendBtn.addEventListener('click', () => {
         return;
     }
     sendMessage(false);
+});
+userInput.addEventListener('input', () => {
+    if (isSystemHalted) return;
+    if (String(userInput.value || '').trim()) {
+        if (currentState === 'SPEAKING') stopSpeaking(null);
+        prepareAssistantTurn('LISTENING');
+    } else if (isChatConversationEmpty() && !isRecording) {
+        returnLiveOrbToCenter();
+    }
 });
 userInput.addEventListener('keypress', (e) => {
     if (e.key === 'Enter') {

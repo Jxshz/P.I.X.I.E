@@ -16,7 +16,7 @@ def test_monochrome_css_tokens_and_hero_styles():
     assert "--surface: #0a0a0a;" in css
     assert "--surface-soft: #141414;" in css
     assert "--text: #ffffff;" in css
-    assert "--text-muted: #9ca3af;" in css
+    assert "--text-muted: #a3a3a3;" in css
     assert "--border: #262626;" in css
 
     # Hero stage elements in index.html
@@ -33,6 +33,11 @@ def test_monochrome_css_tokens_and_hero_styles():
     assert ".hero-greeting-text" in css
     assert ".plasma-orb-container" in css
     assert ".plasma-orb-canvas" in css
+    assert ".assistant-turn.active-assistant-turn" in css
+    assert ".assistant-orb-emblem" in css
+    assert "44px" in css
+    assert "32px" in css
+    assert ".hero-stage.docked" not in css
 
     # No red accent colors for halted / danger buttons
     assert "var(--danger)" not in css
@@ -42,7 +47,9 @@ def test_monochrome_css_tokens_and_hero_styles():
     assert "initPlasmaOrb" in app_js
     assert "updatePlasmaOrbState" in app_js
     assert "showHeroStage" in app_js
-    assert "collapseHeroStage" in app_js
+    assert "prepareAssistantTurn" in app_js
+    assert "returnLiveOrbToCenter" in app_js
+    assert "1000" in app_js
 
 
 def test_assist_phrase_greeting_guard_matching():
@@ -131,9 +138,11 @@ def test_node_plasma_orb_and_hero_lifecycle():
     reg('hero-stage', 'section');
     reg('initial-greeting', 'div');
     reg('agent-status', 'span');
+    reg('agent-status-pill', 'div');
     reg('kill-switch-btn', 'button');
     reg('kill-switch-label', 'span');
     reg('plasma-orb-canvas', 'canvas');
+    reg('plasma-orb-container', 'div');
     reg('user-input', 'input');
     reg('send-btn', 'button');
     reg('mic-btn', 'button');
@@ -174,10 +183,24 @@ def test_node_plasma_orb_and_hero_lifecycle():
     context.setStatus('LISTENING');
     assert.equal(els['agent-status'].textContent, 'LISTENING');
 
-    // Message sent collapses hero stage into docked persistent orb
+    // Typing stages the live canvas inside the upcoming assistant row,
+    // without reintroducing a docked hero banner.
     context.collapseHeroStage();
-    assert.ok(els['hero-stage'].classList.contains('docked'));
+    assert.ok(!els['hero-stage'].classList.contains('docked'));
     assert.ok(!els['chat-box'].classList.contains('hidden'));
+    const activeTurn = vm.runInContext('activeAssistantTurn', context);
+    assert.ok(activeTurn.classList.contains('active-assistant-turn'));
+    assert.ok(activeTurn._assistantOrbColumn.children.includes(els['plasma-orb-container']));
+    assert.ok(activeTurn._assistantStatusSlot.children.includes(els['agent-status-pill']));
+
+    // A later turn transfers the single live canvas and leaves the completed
+    // assistant row with a small monochrome emblem.
+    activeTurn._assistantContent.textContent = 'First response.';
+    const nextTurn = context.prepareAssistantTurn('LISTENING');
+    assert.notEqual(nextTurn, activeTurn);
+    assert.ok(!activeTurn.classList.contains('active-assistant-turn'));
+    assert.ok(activeTurn._assistantOrbEmblem);
+    assert.ok(nextTurn._assistantOrbColumn.children.includes(els['plasma-orb-container']));
 
     // Kill switch halting
     context.applyKillSwitchState(true);
