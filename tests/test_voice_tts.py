@@ -541,8 +541,8 @@ vm.runInContext(src, context);
     const voiceCfg = vm.runInContext('VOICE_CONFIG', context);
     assert.equal(voiceCfg.neuralVoice, 'en-GB-RyanNeural');
     assert.equal(voiceCfg.neuralRate, '+12%');
-    assert.equal(voiceCfg.ttsTimeoutMs, 4000);
-    assert.equal(voiceCfg.ttsRetryCount, 1);
+    assert.equal(voiceCfg.ttsTimeoutMs, 1500);
+    assert.equal(voiceCfg.ttsRetryCount, 0);
     assert.equal(voiceCfg.rate, 1.12);
     assert.equal(context.clampSpeechRate(0.5), 1.0);
     assert.equal(context.clampSpeechRate(1.12), 1.12);
@@ -605,7 +605,8 @@ vm.runInContext(src, context);
     });
     assert.equal(idlePrevented, false);
 
-    // 4b. Single transient /api/tts failure retries once without dropping to Web Speech
+    // 4b. When ttsRetryCount is configured, transient /api/tts failure retries without dropping to Web Speech
+    voiceCfg.ttsRetryCount = 1;
     const audiosBeforeRetry = createdAudios.length;
     const attemptsBeforeRetry = ttsAttemptCount;
     failTtsCount = 1;
@@ -613,8 +614,9 @@ vm.runInContext(src, context);
     assert.equal(ttsAttemptCount - attemptsBeforeRetry, 2);
     assert.equal(createdAudios.length, audiosBeforeRetry + 1);
     assert.equal(spokenUtterances.length, 0);
+    voiceCfg.ttsRetryCount = 0;
 
-    // 5. Persistent fallback from /api/tts retries once, then locks cached voice across turns
+    // 5. Persistent fallback from /api/tts fails fast (0 retries), then locks cached voice across turns
     failTtsEndpoint = true;
     synthVoices = [
         { name: 'Albert', lang: 'en-US', voiceURI: 'albert-uri' },
@@ -623,7 +625,7 @@ vm.runInContext(src, context);
     context.loadVoices(true);
     const attemptsBeforeFallback = ttsAttemptCount;
     await context.speakText('Testing fallback voice and rate.');
-    assert.equal(ttsAttemptCount - attemptsBeforeFallback, 2);
+    assert.equal(ttsAttemptCount - attemptsBeforeFallback, 1);
     assert.equal(spokenUtterances.length, 1);
     assert.equal(spokenUtterances[0].rate, 1.12);
     assert.equal(spokenUtterances[0].voice.name, 'Google UK English Male');

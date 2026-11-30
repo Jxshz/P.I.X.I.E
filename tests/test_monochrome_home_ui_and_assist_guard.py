@@ -174,9 +174,9 @@ def test_node_plasma_orb_and_hero_lifecycle():
     context.setStatus('LISTENING');
     assert.equal(els['agent-status'].textContent, 'LISTENING');
 
-    // Message sent collapses hero stage
+    // Message sent collapses hero stage into docked persistent orb
     context.collapseHeroStage();
-    assert.ok(els['hero-stage'].classList.contains('hidden'));
+    assert.ok(els['hero-stage'].classList.contains('docked'));
     assert.ok(!els['chat-box'].classList.contains('hidden'));
 
     // Kill switch halting

@@ -351,8 +351,8 @@ const VOICE_CONFIG = {
     neuralVoice: 'en-GB-RyanNeural',
     neuralRate: '+12%',
     audioPlaybackRate: 1.0,
-    ttsTimeoutMs: 4000,
-    ttsRetryCount: 1,
+    ttsTimeoutMs: 1500,
+    ttsRetryCount: 0,
     voiceWaitTimeoutMs: 300,
     preferredVoices: [
         'Google UK English Male',
@@ -549,8 +549,29 @@ let plasmaAnimId = null;
 let plasmaTime = 0;
 let plasmaState = 'IDLE';
 
+// Smooth dynamics state tracking
+let currentOrbSpeed = 0.45;
+let currentSwirlSpeed = 0.25;
+let currentLuminance = 1.0;
+let currentFoldAmp = 0.35;
+let currentRippleAmp = 0.0;
+let currentPulseAmp = 0.0;
+
 function updatePlasmaOrbState(state) {
     plasmaState = state;
+}
+
+function resizePlasmaCanvas() {
+    if (!plasmaCanvas) return;
+    const rect = plasmaCanvas.getBoundingClientRect ? plasmaCanvas.getBoundingClientRect() : null;
+    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+    const w = (rect && rect.width) || plasmaCanvas.width || 260;
+    const h = (rect && rect.height) || plasmaCanvas.height || 260;
+    plasmaCanvas.width = Math.round(w * dpr);
+    plasmaCanvas.height = Math.round(h * dpr);
+    if (plasmaCtx && plasmaCtx.setTransform) {
+        plasmaCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
 }
 
 function initPlasmaOrb() {
@@ -562,27 +583,9 @@ function initPlasmaOrb() {
     plasmaCtx = plasmaCanvas.getContext('2d');
     if (!plasmaCtx) return;
 
-    let width = 260;
-    let height = 260;
-
-    function resizeCanvas() {
-        if (!plasmaCanvas) return;
-        const rect = plasmaCanvas.getBoundingClientRect ? plasmaCanvas.getBoundingClientRect() : null;
-        const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
-        const w = (rect && rect.width) || plasmaCanvas.width || 260;
-        const h = (rect && rect.height) || plasmaCanvas.height || 260;
-        width = w;
-        height = h;
-        plasmaCanvas.width = Math.round(w * dpr);
-        plasmaCanvas.height = Math.round(h * dpr);
-        if (plasmaCtx.setTransform) {
-            plasmaCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        }
-    }
-
-    resizeCanvas();
+    resizePlasmaCanvas();
     if (typeof window !== 'undefined' && window.addEventListener) {
-        window.addEventListener('resize', resizeCanvas);
+        window.addEventListener('resize', resizePlasmaCanvas);
     }
 
     let lastTimestamp = 0;
@@ -592,100 +595,233 @@ function initPlasmaOrb() {
         const dt = Math.min((timestamp - lastTimestamp) / 1000, 0.1);
         lastTimestamp = timestamp;
 
-        // State parameters:
-        // IDLE: calm drift
-        // LISTENING: reactive ripple
-        // THINKING/PROCESSING: faster swirl
-        // SPEAKING: rhythmic pulse
-        // HALTED: still
-        let speed = 0.55;
-        let rippleFreq = 3;
-        let rippleAmp = 1.0;
-        let pulseAmp = 0;
-        let swirlAngle = 0;
-        let coreGlow = 0.14;
+        const rect = plasmaCanvas.getBoundingClientRect ? plasmaCanvas.getBoundingClientRect() : null;
+        const width = (rect && rect.width) || plasmaCanvas.width || 260;
+        const height = (rect && rect.height) || plasmaCanvas.height || 260;
+
+        // Target dynamics by state
+        let targetSpeed = 0.45;
+        let targetSwirl = 0.25;
+        let targetLuminance = 1.0;
+        let targetFoldAmp = 0.32;
+        let targetRipple = 0.0;
+        let targetPulse = 0.0;
 
         if (plasmaState === 'HALTED') {
-            speed = 0;
-            coreGlow = 0.05;
+            targetSpeed = 0.0;
+            targetSwirl = 0.0;
+            targetLuminance = 0.25;
+            targetFoldAmp = 0.20;
         } else if (plasmaState === 'LISTENING') {
-            speed = 1.35;
-            rippleFreq = 10;
-            rippleAmp = 2.4;
-            coreGlow = 0.22;
+            targetSpeed = 0.95;
+            targetSwirl = 0.45;
+            targetLuminance = 1.35;
+            targetFoldAmp = 0.40;
+            targetRipple = 3.2;
         } else if (plasmaState === 'THINKING' || plasmaState === 'PROCESSING') {
-            speed = 2.4;
-            swirlAngle = plasmaTime * 1.8;
-            coreGlow = 0.28;
+            targetSpeed = 2.2;
+            targetSwirl = 2.6;
+            targetLuminance = 1.45;
+            targetFoldAmp = 0.48;
         } else if (plasmaState === 'SPEAKING') {
-            speed = 1.1;
-            pulseAmp = Math.sin(plasmaTime * 5.0) * 8.0;
-            coreGlow = 0.25;
+            targetSpeed = 0.95;
+            targetSwirl = 0.42;
+            targetLuminance = 1.35;
+            targetFoldAmp = 0.38;
+            targetPulse = Math.sin(plasmaTime * 6.0) * 0.15;
         } else {
-            // IDLE: calm drift
-            speed = 0.65;
-            pulseAmp = Math.sin(plasmaTime * 1.4) * 2.5;
+            // IDLE: slow liquid drift
+            targetSpeed = 0.45;
+            targetSwirl = 0.25;
+            targetLuminance = 1.0;
+            targetFoldAmp = 0.32;
+            targetPulse = Math.sin(plasmaTime * 1.5) * 0.04;
         }
 
-        if (speed > 0) {
-            plasmaTime += dt * speed;
+        // Smooth parameter interpolation (lerp)
+        const lerpFactor = Math.min(1.0, dt * 5.0);
+        currentOrbSpeed += (targetSpeed - currentOrbSpeed) * lerpFactor;
+        currentSwirlSpeed += (targetSwirl - currentSwirlSpeed) * lerpFactor;
+        currentLuminance += (targetLuminance - currentLuminance) * lerpFactor;
+        currentFoldAmp += (targetFoldAmp - currentFoldAmp) * lerpFactor;
+        currentRippleAmp += (targetRipple - currentRippleAmp) * lerpFactor;
+        currentPulseAmp += (targetPulse - currentPulseAmp) * lerpFactor;
+
+        if (currentOrbSpeed > 0.001) {
+            plasmaTime += dt * currentOrbSpeed;
         }
 
         plasmaCtx.clearRect(0, 0, width, height);
 
         const cx = width / 2;
         const cy = height / 2;
-        const baseRadius = Math.min(width, height) * 0.32 + pulseAmp;
+        const baseRadius = Math.min(width, height) * (0.42 + currentPulseAmp);
+        if (baseRadius <= 3) {
+            if (typeof requestAnimationFrame === 'function') {
+                plasmaAnimId = requestAnimationFrame(renderPlasma);
+            }
+            return;
+        }
 
-        // Soft center core glow
-        const coreGradient = plasmaCtx.createRadialGradient(cx, cy, 2, cx, cy, baseRadius * 1.3);
-        coreGradient.addColorStop(0, `rgba(255, 255, 255, ${coreGlow})`);
-        coreGradient.addColorStop(0.5, `rgba(255, 255, 255, ${coreGlow * 0.35})`);
-        coreGradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
-        plasmaCtx.fillStyle = coreGradient;
+        // 1. Clean spherical clipping edge
+        plasmaCtx.save();
         plasmaCtx.beginPath();
-        plasmaCtx.arc(cx, cy, baseRadius * 1.3, 0, Math.PI * 2);
+        plasmaCtx.arc(cx, cy, baseRadius, 0, Math.PI * 2);
+        plasmaCtx.clip();
+
+        // 2. Translucent deep sphere backdrop (strict monochrome #000000)
+        plasmaCtx.fillStyle = '#000000';
+        plasmaCtx.fillRect(0, 0, width, height);
+
+        const sphereBackdrop = plasmaCtx.createRadialGradient(cx, cy, 0, cx, cy, baseRadius);
+        sphereBackdrop.addColorStop(0, '#000000');
+        sphereBackdrop.addColorStop(0.72, 'rgba(6, 6, 6, 0.96)');
+        sphereBackdrop.addColorStop(1, 'rgba(28, 28, 28, 0.90)');
+        plasmaCtx.fillStyle = sphereBackdrop;
+        plasmaCtx.beginPath();
+        plasmaCtx.arc(cx, cy, baseRadius, 0, Math.PI * 2);
         plasmaCtx.fill();
 
-        // Overlapping wave-ribbon layers
-        const layerCount = 5;
-        for (let i = 0; i < layerCount; i++) {
-            const layerProgress = i / layerCount;
-            const radius = baseRadius * (0.8 + layerProgress * 0.35);
-            const rot = swirlAngle + (i * Math.PI) / 3;
+        // 3. Volumetric folded liquid-silk wave ribbons (globalCompositeOperation = 'lighter')
+        plasmaCtx.globalCompositeOperation = 'lighter';
 
+        const ribbonCount = 7;
+        for (let b = 0; b < ribbonCount; b++) {
+            const ribbonProg = b / ribbonCount;
+            const rotBase = ribbonProg * Math.PI * 2 + (plasmaTime * currentSwirlSpeed * 0.4);
+
+            // Compute parametric 3D spine and folded ribbon vertices
+            const spinePoints = [];
+            const sampleSteps = 32;
+            for (let s = 0; s <= sampleSteps; s++) {
+                const u = (s / sampleSteps) * 2 - 1; // -1 to +1
+                const ang = u * Math.PI * 0.88 + rotBase;
+
+                // Harmonics simulating folded silk folds
+                const harm1 = Math.sin(u * 2.5 + plasmaTime * 1.6 + b * 1.2) * (currentFoldAmp * baseRadius * 0.55);
+                const harm2 = Math.cos(u * 3.4 - plasmaTime * 1.1 + b * 0.8) * (baseRadius * 0.15);
+                const rip = currentRippleAmp > 0.05 ? Math.sin(u * 14.0 + plasmaTime * 8.0) * currentRippleAmp : 0;
+
+                const r = (0.32 + 0.54 * Math.cos(u * Math.PI * 0.48)) * baseRadius + harm1 + harm2 + rip;
+                const px = cx + Math.cos(ang) * r;
+                const py = cy + Math.sin(ang) * r;
+
+                // Envelope width: tapered at ends, swollen in belly
+                const env = (1 - u * u);
+                const widthAtStep = Math.max(2, env * baseRadius * 0.20 * (0.75 + 0.25 * Math.sin(u * 3.0 + plasmaTime + b)));
+                spinePoints.push({ x: px, y: py, w: widthAtStep, u });
+            }
+
+            // Generate upper and lower boundaries via normals
+            const upperEdge = [];
+            const lowerEdge = [];
+            for (let i = 0; i < spinePoints.length; i++) {
+                const pt = spinePoints[i];
+                const prev = spinePoints[Math.max(0, i - 1)];
+                const next = spinePoints[Math.min(spinePoints.length - 1, i + 1)];
+                let dx = next.x - prev.x;
+                let dy = next.y - prev.y;
+                const len = Math.hypot(dx, dy) || 1;
+                const nx = -dy / len;
+                const ny = dx / len;
+                const halfW = pt.w * 0.5;
+
+                upperEdge.push({ x: pt.x + nx * halfW, y: pt.y + ny * halfW });
+                lowerEdge.push({ x: pt.x - nx * halfW, y: pt.y - ny * halfW });
+            }
+
+            // Draw filled sweeping ribbon volume
             plasmaCtx.beginPath();
-            const segments = 72;
-            for (let s = 0; s <= segments; s++) {
-                const theta = (s / segments) * Math.PI * 2;
-                const angle = theta + rot;
-
-                // Harmonics for liquid smoke undulating ribbons
-                const harmonic1 = Math.sin(theta * 2 + plasmaTime * 1.8 + i * 1.1) * (7 + i * 2);
-                const harmonic2 = Math.cos(theta * 3 - plasmaTime * 1.2 + i * 0.7) * (5 + i);
-                const ripple = Math.sin(theta * rippleFreq + plasmaTime * 4.0) * rippleAmp;
-
-                const r = radius + harmonic1 + harmonic2 + ripple;
-                const x = cx + Math.cos(angle) * r;
-                const y = cy + Math.sin(angle) * r;
-
-                if (s === 0) {
-                    plasmaCtx.moveTo(x, y);
-                } else {
-                    plasmaCtx.lineTo(x, y);
+            if (upperEdge.length > 0) {
+                plasmaCtx.moveTo(upperEdge[0].x, upperEdge[0].y);
+                for (let i = 1; i < upperEdge.length; i++) {
+                    plasmaCtx.lineTo(upperEdge[i].x, upperEdge[i].y);
+                }
+                for (let i = lowerEdge.length - 1; i >= 0; i--) {
+                    plasmaCtx.lineTo(lowerEdge[i].x, lowerEdge[i].y);
                 }
             }
             plasmaCtx.closePath();
 
-            const strokeAlpha = plasmaState === 'HALTED' ? 0.2 : 0.35 + layerProgress * 0.35;
-            const fillAlpha = plasmaState === 'HALTED' ? 0.02 : 0.03 + layerProgress * 0.02;
-
-            plasmaCtx.strokeStyle = `rgba(255, 255, 255, ${strokeAlpha})`;
-            plasmaCtx.lineWidth = 1.3 + (i % 2) * 0.5;
+            const fillAlpha = Math.min(0.14, 0.045 * currentLuminance);
             plasmaCtx.fillStyle = `rgba(255, 255, 255, ${fillAlpha})`;
             plasmaCtx.fill();
+
+            // Fine mesh-ribbon striations (longitudinal silk threads)
+            const striationOffsets = [-0.35, 0.0, 0.35];
+            for (const off of striationOffsets) {
+                plasmaCtx.beginPath();
+                for (let i = 0; i < spinePoints.length; i++) {
+                    const pt = spinePoints[i];
+                    const prev = spinePoints[Math.max(0, i - 1)];
+                    const next = spinePoints[Math.min(spinePoints.length - 1, i + 1)];
+                    const dx = next.x - prev.x;
+                    const dy = next.y - prev.y;
+                    const len = Math.hypot(dx, dy) || 1;
+                    const nx = -dy / len;
+                    const ny = dx / len;
+                    const sx = pt.x + nx * pt.w * off;
+                    const sy = pt.y + ny * pt.w * off;
+
+                    if (i === 0) plasmaCtx.moveTo(sx, sy);
+                    else plasmaCtx.lineTo(sx, sy);
+                }
+                plasmaCtx.strokeStyle = `rgba(255, 255, 255, ${0.11 * currentLuminance})`;
+                plasmaCtx.lineWidth = 0.85;
+                plasmaCtx.stroke();
+            }
+
+            // Bright specular fold crest highlights
+            plasmaCtx.beginPath();
+            for (let i = 0; i < upperEdge.length; i++) {
+                if (i === 0) plasmaCtx.moveTo(upperEdge[i].x, upperEdge[i].y);
+                else plasmaCtx.lineTo(upperEdge[i].x, upperEdge[i].y);
+            }
+            const crestAlpha = Math.min(0.75, 0.65 * currentLuminance);
+            plasmaCtx.strokeStyle = `rgba(255, 255, 255, ${crestAlpha})`;
+            plasmaCtx.lineWidth = 1.25;
             plasmaCtx.stroke();
         }
+
+        // 4. Deep hollow black core (#000000)
+        plasmaCtx.globalCompositeOperation = 'source-over';
+        const coreRadius = baseRadius * 0.44;
+        const coreGrad = plasmaCtx.createRadialGradient(cx, cy, 0, cx, cy, coreRadius);
+        coreGrad.addColorStop(0, '#000000');
+        coreGrad.addColorStop(0.40, '#000000');
+        coreGrad.addColorStop(0.75, 'rgba(0, 0, 0, 0.85)');
+        coreGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        plasmaCtx.fillStyle = coreGrad;
+        plasmaCtx.beginPath();
+        plasmaCtx.arc(cx, cy, coreRadius, 0, Math.PI * 2);
+        plasmaCtx.fill();
+
+        // 5. Restore clipping & Draw subtle outer spherical edge + specular rim highlight
+        plasmaCtx.restore();
+
+        // Spherical edge rim
+        plasmaCtx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
+        plasmaCtx.lineWidth = 1.0;
+        plasmaCtx.beginPath();
+        plasmaCtx.arc(cx, cy, baseRadius, 0, Math.PI * 2);
+        plasmaCtx.stroke();
+
+        // Bright specular rim highlight on top-left quadrant
+        plasmaCtx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
+        plasmaCtx.lineWidth = 1.5;
+        plasmaCtx.beginPath();
+        plasmaCtx.arc(cx, cy, baseRadius, -Math.PI * 0.88, -Math.PI * 0.32);
+        plasmaCtx.stroke();
+
+        // Delicate outer luminous halo
+        const haloRadius = baseRadius * 1.15;
+        const haloGrad = plasmaCtx.createRadialGradient(cx, cy, baseRadius * 0.94, cx, cy, haloRadius);
+        haloGrad.addColorStop(0, `rgba(255, 255, 255, ${0.07 * currentLuminance})`);
+        haloGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        plasmaCtx.fillStyle = haloGrad;
+        plasmaCtx.beginPath();
+        plasmaCtx.arc(cx, cy, haloRadius, 0, Math.PI * 2);
+        plasmaCtx.fill();
 
         if (typeof requestAnimationFrame === 'function') {
             plasmaAnimId = requestAnimationFrame(renderPlasma);
@@ -1241,10 +1377,10 @@ async function requestNeuralTtsOnce(text, requestId, timeoutMs) {
 }
 
 async function fetchNeuralTtsBlobWithRetry(text, requestId) {
-    const timeoutMs = VOICE_CONFIG.ttsTimeoutMs || 4000;
+    const timeoutMs = VOICE_CONFIG.ttsTimeoutMs || 1500;
     const retryCount =
-        VOICE_CONFIG.ttsRetryCount !== undefined ? Number(VOICE_CONFIG.ttsRetryCount) : 1;
-    const maxAttempts = 1 + Math.max(0, Number.isFinite(retryCount) ? retryCount : 1);
+        VOICE_CONFIG.ttsRetryCount !== undefined ? Number(VOICE_CONFIG.ttsRetryCount) : 0;
+    const maxAttempts = 1 + Math.max(0, Number.isFinite(retryCount) ? retryCount : 0);
     let lastError = null;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -1806,34 +1942,101 @@ function removeGreetingNodes() {
     }
 }
 
+let startupSequenceFired = false;
+
+function playStartupGreetingSequence() {
+    if (startupSequenceFired) return;
+    startupSequenceFired = true;
+
+    const heroStage = document.getElementById('hero-stage');
+    const heroGreeting = document.getElementById('hero-greeting') || document.getElementById('initial-greeting');
+    const greetingTextEl = document.getElementById('initial-greeting');
+    const greetingText = getGreeting();
+
+    if (greetingTextEl) {
+        greetingTextEl.textContent = greetingText;
+    }
+
+    if (heroGreeting && heroGreeting.classList) {
+        heroGreeting.classList.add('intro-pending');
+        heroGreeting.classList.remove('hidden');
+    }
+
+    // 0ms–650ms: Orb renders alone while in IDLE
+    if (!userSentMessageInSession && !isSpeechActive() && currentState !== 'SPEAKING' && !isSystemHalted) {
+        setStatus('IDLE');
+    }
+
+    const isNode = typeof process !== 'undefined' && process.versions && process.versions.node;
+
+    setTimeout(() => {
+        if (userSentMessageInSession || (heroStage && heroStage.classList && heroStage.classList.contains('docked'))) {
+            return;
+        }
+
+        if (heroGreeting && heroGreeting.classList) {
+            heroGreeting.classList.remove('intro-pending');
+            heroGreeting.classList.add('fade-in');
+        }
+
+        if (
+            !isNode &&
+            VOICE_CONFIG.enabled !== false &&
+            !isSystemHalted &&
+            !userSentMessageInSession &&
+            !isSpeechActive()
+        ) {
+            speakText(greetingText);
+        }
+    }, 650);
+}
+
 function showHeroStage(greetingText = null) {
     userSentMessageInSession = false;
-    const text = greetingText || getGreeting();
-    const heroGreeting = document.getElementById('initial-greeting');
-    if (heroGreeting) {
-        heroGreeting.textContent = text;
-        const msgWrapper = (typeof heroGreeting.closest === 'function' && heroGreeting.closest('.message')) || heroGreeting.parentElement;
-        if (msgWrapper && msgWrapper.classList && typeof msgWrapper.classList.remove === 'function') {
-            msgWrapper.classList.remove('hidden');
-        }
-    }
     const heroStage = document.getElementById('hero-stage');
-    if (heroStage && heroStage.classList && typeof heroStage.classList.remove === 'function') {
+    if (heroStage && heroStage.classList) {
         heroStage.classList.remove('hidden');
+        heroStage.classList.remove('docked');
+    }
+    const text = greetingText || getGreeting();
+    const heroGreeting = document.getElementById('hero-greeting') || document.getElementById('initial-greeting');
+    const greetingTextEl = document.getElementById('initial-greeting');
+    if (greetingTextEl) {
+        greetingTextEl.textContent = text;
+    }
+    if (heroGreeting && heroGreeting.classList) {
+        heroGreeting.classList.remove('hidden', 'intro-pending');
+        heroGreeting.classList.add('fade-in');
     }
     if (chatBox && chatBox.classList && typeof chatBox.classList.add === 'function') {
         chatBox.classList.add('hidden');
+    }
+    if (typeof resizePlasmaCanvas === 'function') {
+        resizePlasmaCanvas();
+        setTimeout(resizePlasmaCanvas, 150);
     }
 }
 
 function collapseHeroStage() {
     userSentMessageInSession = true;
     const heroStage = document.getElementById('hero-stage');
-    if (heroStage && heroStage.classList && typeof heroStage.classList.add === 'function') {
-        heroStage.classList.add('hidden');
+    if (heroStage && heroStage.classList) {
+        heroStage.classList.remove('hidden');
+        heroStage.classList.add('docked');
+    }
+    const heroGreeting = document.getElementById('hero-greeting') || document.getElementById('initial-greeting');
+    if (heroGreeting) {
+        const wrapper = (typeof heroGreeting.closest === 'function' && heroGreeting.closest('.message')) || heroGreeting;
+        if (wrapper && wrapper.classList && typeof wrapper.classList.add === 'function') {
+            wrapper.classList.add('hidden');
+        }
     }
     if (chatBox && chatBox.classList && typeof chatBox.classList.remove === 'function') {
         chatBox.classList.remove('hidden');
+    }
+    if (typeof resizePlasmaCanvas === 'function') {
+        resizePlasmaCanvas();
+        setTimeout(resizePlasmaCanvas, 150);
     }
 }
 
@@ -1943,6 +2146,7 @@ async function loadSessionHistory(sessionId) {
     const greetingText = getGreeting();
     renderSingleGreeting(greetingText);
     showHeroStage(greetingText);
+    playStartupGreetingSequence();
     scrollChatToBottom();
 }
 
@@ -1960,6 +2164,8 @@ async function handleCreateNewSession() {
         currentSessionId = newSession.id;
         setPersistedSessionId(currentSessionId);
         showHeroStage(getGreeting());
+        startupSequenceFired = false;
+        playStartupGreetingSequence();
         await loadSessionHistory(newSession.id);
         await refreshSessionSidebar();
     } catch (err) {

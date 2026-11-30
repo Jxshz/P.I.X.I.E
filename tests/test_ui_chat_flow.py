@@ -430,7 +430,7 @@ vm.runInContext(fs.readFileSync('frontend/app.js', 'utf8'), context);
 
 (async () => {
     const voiceCfg = vm.runInContext('VOICE_CONFIG', context);
-    assert.equal(voiceCfg.ttsTimeoutMs, 4000);
+    assert.equal(voiceCfg.ttsTimeoutMs, 1500);
     assert.equal(voiceCfg.voiceWaitTimeoutMs, 300);
 
     // Verify waitForVoices caps at 300ms when voiceschanged never fires
@@ -548,14 +548,14 @@ vm.runInContext(fs.readFileSync('frontend/app.js', 'utf8'), context);
     for (const cb of vvListeners.resize || []) cb();
     assert.equal(docEl.style['--app-height'], '540px');
 
-    // 5. /api/tts AbortController timeout retries once and triggers fallback instead of hanging/silent exit
+    // 5. /api/tts AbortController timeout fails fast and triggers fallback instead of hanging/silent exit
     rejectPlayWithNotAllowed = false;
     stallTtsRequest = true;
     ttsStallAttempts = 0;
     voiceCfg.ttsTimeoutMs = 40;
     await context.speakText('Fallback after timeout.');
     await new Promise((r) => setTimeout(r, 350));
-    assert.equal(ttsStallAttempts, 2);
+    assert.equal(ttsStallAttempts, 1);
     assert.ok(spokenUtterances.includes('Fallback after timeout.'));
 })().catch((err) => {
     console.error(err);

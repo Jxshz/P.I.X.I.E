@@ -365,16 +365,78 @@ body {
     text-align: center;
     overflow-y: auto;
     background-color: var(--bg);
+    transition: all 0.35s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .hero-stage.hidden {
     display: none !important;
 }
 
+/* Docked live orb presence during active chat */
+.hero-stage.docked {
+    flex: 0 0 auto;
+    min-height: auto;
+    height: 60px;
+    padding: 0.35rem 1rem;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    gap: 0.85rem;
+    overflow: hidden;
+    background-color: var(--bg);
+    border-bottom: 1px solid var(--border);
+    z-index: 10;
+}
+
+.hero-stage.docked #hero-greeting,
+.hero-stage.docked .hero-greeting-container,
+.hero-stage.docked [data-greeting="true"] {
+    display: none !important;
+}
+
+.hero-stage.docked .plasma-orb-container {
+    width: 52px;
+    height: 52px;
+    margin-top: 0;
+    flex-shrink: 0;
+}
+
+.hero-stage.docked .hero-status-pill {
+    padding: 0.2rem 0.65rem;
+    font-size: 0.65rem;
+}
+
+.hero-stage #hero-greeting {
+    text-align: center;
+    width: 100%;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    margin: 0;
+    padding: 0;
+    transition: opacity 0.6s cubic-bezier(0.16, 1, 0.3, 1), transform 0.6s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.hero-stage #hero-greeting.hidden {
+    display: none !important;
+}
+
+.hero-stage #hero-greeting.intro-pending {
+    opacity: 0;
+    transform: translateY(6px);
+}
+
+.hero-stage #hero-greeting.fade-in {
+    opacity: 1;
+    transform: translateY(0);
+}
+
 .hero-stage .message {
-    width: auto;
+    width: 100%;
     justify-content: center;
     align-self: center;
+    text-align: center;
 }
 
 .hero-stage .hero-greeting-text {
@@ -397,13 +459,29 @@ body {
 }
 
 .plasma-orb-container {
-    width: clamp(180px, 44vw, 240px);
-    height: clamp(180px, 44vw, 240px);
+    width: clamp(180px, 44vw, 220px);
+    height: clamp(180px, 44vw, 220px);
     margin-top: 0.35rem;
     display: flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
+    transition: width 0.35s cubic-bezier(0.16, 1, 0.3, 1), height 0.35s cubic-bezier(0.16, 1, 0.3, 1), transform 0.35s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.plasma-orb-container.intro-anim {
+    animation: orbIntroScale 0.65s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes orbIntroScale {
+    0% {
+        opacity: 0;
+        transform: scale(0.88);
+    }
+    100% {
+        opacity: 1;
+        transform: scale(1);
+    }
 }
 
 .plasma-orb-canvas {
