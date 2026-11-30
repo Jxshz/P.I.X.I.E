@@ -35,7 +35,11 @@ def test_css_scrollback_and_mobile_chronological_layout():
     assert "viewport-fit=cover" in html
     assert "interactive-widget=resizes-content" in html
     assert "maximum-scale=1.0" in html
+    assert 'id="voice-toggle-btn"' in html
+    assert "status-pill" in html
+    assert "top-bar" in html
     assert "column-reverse" not in css
+    assert "overflow-wrap: anywhere;" not in css
 
     for required in (
         "flex: 1 1 auto;",
@@ -52,6 +56,9 @@ def test_css_scrollback_and_mobile_chronological_layout():
         "max-width: 88%;",
         "font-size: 15px;",
         "line-height: 1.55;",
+        "overflow-wrap: break-word;",
+        "word-break: normal;",
+        "hyphens: none;",
         "min-width: 44px;",
         "min-height: 44px;",
         "calc(12px + env(safe-area-inset-bottom))",
@@ -66,6 +73,12 @@ def test_css_scrollback_and_mobile_chronological_layout():
     assert "align-self: flex-start;" in mobile_section
     assert "align-self: flex-end;" in mobile_section
     assert "calc(12px + env(safe-area-inset-bottom))" in mobile_section
+    assert "flex-wrap: nowrap;" in mobile_section
+    assert "gap: 8px;" in mobile_section
+    assert "padding: 4px 8px;" in mobile_section
+    assert "font-size: 11px;" in mobile_section
+    assert "width: 34px;" in mobile_section
+    assert "height: 34px;" in mobile_section
     assert "visualViewport" in app_js
 
 
@@ -224,6 +237,7 @@ class FakeUtterance {
 
 let rejectPlayWithNotAllowed = false;
 let stallTtsRequest = false;
+let ttsStallAttempts = 0;
 let failNextChatRequest = false;
 class FakeAudio {
     constructor(src) {
@@ -271,6 +285,7 @@ const fakeFetch = (url, options = {}) => {
     const u = String(url);
     if (u.endsWith('/tts')) {
         if (stallTtsRequest) {
+            ttsStallAttempts += 1;
             return new Promise((resolve, reject) => {
                 if (options.signal) {
                     options.signal.addEventListener('abort', () => {
@@ -533,12 +548,14 @@ vm.runInContext(fs.readFileSync('frontend/app.js', 'utf8'), context);
     for (const cb of vvListeners.resize || []) cb();
     assert.equal(docEl.style['--app-height'], '540px');
 
-    // 5. /api/tts AbortController timeout triggers fallback instead of hanging/silent exit
+    // 5. /api/tts AbortController timeout retries once and triggers fallback instead of hanging/silent exit
     rejectPlayWithNotAllowed = false;
     stallTtsRequest = true;
+    ttsStallAttempts = 0;
     voiceCfg.ttsTimeoutMs = 40;
     await context.speakText('Fallback after timeout.');
     await new Promise((r) => setTimeout(r, 350));
+    assert.equal(ttsStallAttempts, 2);
     assert.ok(spokenUtterances.includes('Fallback after timeout.'));
 })().catch((err) => {
     console.error(err);

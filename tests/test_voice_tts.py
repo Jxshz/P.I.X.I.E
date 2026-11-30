@@ -20,6 +20,7 @@ def _make_fake_edge_tts(
     captured: dict | None = None,
     chunks: list[dict] | None = None,
     error: Exception | None = None,
+    attempt_outcomes: list[dict] | None = None,
 ):
     payload_chunks = (
         chunks
@@ -30,15 +31,27 @@ def _make_fake_edge_tts(
             {"type": "audio", "data": b"\xff\xfb\x90\x00"},
         ]
     )
+    state = {"calls": 0}
 
     class _FakeCommunicate:
         def __init__(self, text: str, voice: str, rate: str):
+            self.call_index = state["calls"]
+            state["calls"] += 1
             if captured is not None:
                 captured["text"] = text
                 captured["voice"] = voice
                 captured["rate"] = rate
+                captured["calls"] = state["calls"]
 
         async def stream(self):
+            if attempt_outcomes is not None and self.call_index < len(attempt_outcomes):
+                outcome = attempt_outcomes[self.call_index]
+                if outcome.get("error") is not None:
+                    raise outcome["error"]
+                for item in outcome.get("chunks", []):
+                    yield item
+                return
+
             if error is not None:
                 raise error
             for item in payload_chunks:
@@ -72,7 +85,7 @@ def test_tts_strips_markdown_uses_defaults_and_streams_mp3(monkeypatch):
     assert res.headers["content-type"].startswith("audio/mpeg")
     assert res.headers["content-length"] == "7"
     assert res.content == b"ID3\xff\xfb\x90\x00"
-    assert captured["voice"] == "en-US-EmmaNeural"
+    assert captured["voice"] == "en-GB-RyanNeural"
     assert captured["rate"] == "+12%"
     assert "Pixie" in captured["text"]
     assert "*" not in captured["text"]
@@ -156,21 +169,73 @@ def test_tts_handles_missing_package_and_upstream_failure(monkeypatch):
     unavailable = client.post("/api/tts", json={"text": "Hello"})
     assert unavailable.status_code == 503
 
+    captured_err: dict = {}
     monkeypatch.setattr(
         main_module,
         "edge_tts",
-        _make_fake_edge_tts(error=RuntimeError("network unreachable")),
+        _make_fake_edge_tts(
+            captured=captured_err, error=RuntimeError("network unreachable")
+        ),
     )
     failed = client.post("/api/tts", json={"text": "Hello"})
     assert failed.status_code == 502
+    assert captured_err["calls"] == 2
 
+    captured_empty: dict = {}
     monkeypatch.setattr(
         main_module,
         "edge_tts",
-        _make_fake_edge_tts(chunks=[{"type": "WordBoundary", "offset": 0}]),
+        _make_fake_edge_tts(
+            captured=captured_empty,
+            chunks=[{"type": "WordBoundary", "offset": 0}],
+        ),
     )
     empty_audio = client.post("/api/tts", json={"text": "Hello"})
     assert empty_audio.status_code == 502
+    assert captured_empty["calls"] == 2
+
+
+def test_tts_retries_once_on_transient_synthesis_failure(monkeypatch):
+    monkeypatch.delenv("PIXIE_API_TOKEN", raising=False)
+
+    captured_err_retry: dict = {}
+    monkeypatch.setattr(
+        main_module,
+        "edge_tts",
+        _make_fake_edge_tts(
+            captured=captured_err_retry,
+            attempt_outcomes=[
+                {"error": RuntimeError("transient blip")},
+                {
+                    "chunks": [
+                        {"type": "audio", "data": b"ID3"},
+                        {"type": "audio", "data": b"\xff\xfb\x90\x00"},
+                    ]
+                },
+            ],
+        ),
+    )
+    recovered_from_error = client.post("/api/tts", json={"text": "Retry please."})
+    assert recovered_from_error.status_code == 200
+    assert recovered_from_error.content == b"ID3\xff\xfb\x90\x00"
+    assert captured_err_retry["calls"] == 2
+
+    captured_empty_retry: dict = {}
+    monkeypatch.setattr(
+        main_module,
+        "edge_tts",
+        _make_fake_edge_tts(
+            captured=captured_empty_retry,
+            attempt_outcomes=[
+                {"chunks": [{"type": "WordBoundary", "offset": 0}]},
+                {"chunks": [{"type": "audio", "data": b"MP3OK"}]},
+            ],
+        ),
+    )
+    recovered_from_empty = client.post("/api/tts", json={"text": "Retry empty audio."})
+    assert recovered_from_empty.status_code == 200
+    assert recovered_from_empty.content == b"MP3OK"
+    assert captured_empty_retry["calls"] == 2
 
 
 def test_tts_is_exempt_from_llm_rate_limits(monkeypatch):
@@ -188,14 +253,14 @@ def test_persona_render_defaults_and_frontend_config():
 
     render_yaml = (ROOT / "render.yaml").read_text(encoding="utf-8")
     assert "PIXIE_TTS_VOICE" in render_yaml
-    assert "en-US-EmmaNeural" in render_yaml
+    assert "en-GB-RyanNeural" in render_yaml
     assert "PIXIE_TTS_RATE" in render_yaml
     assert "+12%" in render_yaml
 
     app_js = (ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
     assert "/api/tts" in app_js
     assert "new Audio(" in app_js
-    assert "neuralVoice: 'en-US-EmmaNeural'" in app_js
+    assert "neuralVoice: 'en-GB-RyanNeural'" in app_js
     assert "neuralRate: '+12%'" in app_js
     assert "rate: 1.12" in app_js
     assert "Math.max(1.0, Math.min(1.3," in app_js
@@ -204,16 +269,12 @@ def test_persona_render_defaults_and_frontend_config():
     assert "AudioVolumeDown" in app_js
     assert "MediaStop" in app_js
     assert "volumechange" in app_js
+    assert "voice-toggle-btn" in app_js
     for voice_name in (
-        "Emma",
-        "Aria",
-        "Ava",
-        "Jenny",
-        "Samantha",
+        "Google UK English Male",
         "Daniel",
-        "Alex",
-        "Google UK English",
-        "Google US English",
+        "en-gb",
+        "en-us",
     ):
         assert voice_name in app_js
 
@@ -274,6 +335,8 @@ let synthVoices = [
     { name: 'Microsoft Emma Online (Natural)', lang: 'en-US' },
 ];
 let failTtsEndpoint = false;
+let failTtsCount = 0;
+let ttsAttemptCount = 0;
 
 class FakeUtterance {
     constructor(text) {
@@ -324,7 +387,9 @@ const ttsFetchBodies = [];
 const fakeFetch = async (url, options = {}) => {
     const u = String(url);
     if (u.endsWith('/tts')) {
-        if (failTtsEndpoint) {
+        ttsAttemptCount += 1;
+        if (failTtsEndpoint || failTtsCount > 0) {
+            if (failTtsCount > 0) failTtsCount -= 1;
             return {
                 ok: false,
                 status: 502,
@@ -356,6 +421,7 @@ const fakeFetch = async (url, options = {}) => {
     };
 };
 
+const voiceListeners = {};
 const context = {
     console,
     setTimeout,
@@ -403,8 +469,17 @@ const context = {
                 spokenUtterances.push(utt);
                 if (typeof utt.onend === 'function') utt.onend();
             },
-            addEventListener: () => {},
-            removeEventListener: () => {},
+            addEventListener: (type, fn) => {
+                voiceListeners[type] = voiceListeners[type] || [];
+                voiceListeners[type].push(fn);
+            },
+            removeEventListener: (type, fn) => {
+                if (!voiceListeners[type]) return;
+                voiceListeners[type] = voiceListeners[type].filter((cb) => cb !== fn);
+            },
+            dispatchVoicesChanged: () => {
+                for (const cb of [...(voiceListeners.voiceschanged || [])]) cb();
+            },
         },
     },
 };
@@ -417,18 +492,21 @@ const src = fs.readFileSync('frontend/app.js', 'utf8');
 vm.runInContext(src, context);
 
 (async () => {
-    const chosenVoice = context.selectPreferredWebSpeechVoice([
-        { name: 'Samantha', lang: 'en-US' },
-        { name: 'Jenny', lang: 'en-US' },
-        { name: 'Emma (Natural)', lang: 'en-US' },
-    ]);
-    assert.equal(chosenVoice.name, 'Emma (Natural)');
     assert.equal(
         context.selectPreferredWebSpeechVoice([
-            { name: 'Albert', lang: 'en-US' },
+            { name: 'Google US English', lang: 'en-US' },
             { name: 'Google UK English Female', lang: 'en-GB' },
+            { name: 'Google UK English Male', lang: 'en-GB' },
         ]).name,
-        'Google UK English Female'
+        'Google UK English Male'
+    );
+    assert.equal(
+        context.selectPreferredWebSpeechVoice([
+            { name: 'Samantha', lang: 'en-US' },
+            { name: 'Daniel', lang: 'en-GB' },
+            { name: 'Daniel (Enhanced)', lang: 'en-GB' },
+        ]).name,
+        'Daniel (Enhanced)'
     );
     assert.equal(
         context.selectPreferredWebSpeechVoice([
@@ -436,6 +514,14 @@ vm.runInContext(src, context);
             { name: 'Daniel', lang: 'en-GB' },
         ]).name,
         'Daniel'
+    );
+    assert.equal(
+        context.selectPreferredWebSpeechVoice([
+            { name: 'AU Voice', lang: 'en-AU' },
+            { name: 'US Voice', lang: 'en-US' },
+            { name: 'UK System', lang: 'en_GB' },
+        ]).name,
+        'UK System'
     );
     assert.equal(
         context.selectPreferredWebSpeechVoice([
@@ -453,8 +539,10 @@ vm.runInContext(src, context);
     );
 
     const voiceCfg = vm.runInContext('VOICE_CONFIG', context);
-    assert.equal(voiceCfg.neuralVoice, 'en-US-EmmaNeural');
+    assert.equal(voiceCfg.neuralVoice, 'en-GB-RyanNeural');
     assert.equal(voiceCfg.neuralRate, '+12%');
+    assert.equal(voiceCfg.ttsTimeoutMs, 4000);
+    assert.equal(voiceCfg.ttsRetryCount, 1);
     assert.equal(voiceCfg.rate, 1.12);
     assert.equal(context.clampSpeechRate(0.5), 1.0);
     assert.equal(context.clampSpeechRate(1.12), 1.12);
@@ -465,7 +553,7 @@ vm.runInContext(src, context);
     const play1 = context.speakText('Testing Right Option stop shortcut.');
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(elements['agent-status'].textContent, 'SPEAKING');
-    assert.equal(ttsFetchBodies[0].voice, 'en-US-EmmaNeural');
+    assert.equal(ttsFetchBodies[0].voice, 'en-GB-RyanNeural');
     assert.equal(ttsFetchBodies[0].rate, '+12%');
     const audio1 = createdAudios[0];
     let prevented = false;
@@ -517,24 +605,58 @@ vm.runInContext(src, context);
     });
     assert.equal(idlePrevented, false);
 
-    // 5. Fallback from /api/tts enforces rate=1.12 (clamped 1.0..1.3) and natural English voice
+    // 4b. Single transient /api/tts failure retries once without dropping to Web Speech
+    const audiosBeforeRetry = createdAudios.length;
+    const attemptsBeforeRetry = ttsAttemptCount;
+    failTtsCount = 1;
+    await context.speakText('Transient blip recovers on retry.');
+    assert.equal(ttsAttemptCount - attemptsBeforeRetry, 2);
+    assert.equal(createdAudios.length, audiosBeforeRetry + 1);
+    assert.equal(spokenUtterances.length, 0);
+
+    // 5. Persistent fallback from /api/tts retries once, then locks cached voice across turns
     failTtsEndpoint = true;
     synthVoices = [
-        { name: 'Albert', lang: 'en-US' },
-        { name: 'Samantha', lang: 'en-US' },
+        { name: 'Albert', lang: 'en-US', voiceURI: 'albert-uri' },
+        { name: 'Google UK English Male', lang: 'en_GB', voiceURI: 'g-uk-male' },
     ];
-    context.loadVoices();
+    context.loadVoices(true);
+    const attemptsBeforeFallback = ttsAttemptCount;
     await context.speakText('Testing fallback voice and rate.');
+    assert.equal(ttsAttemptCount - attemptsBeforeFallback, 2);
     assert.equal(spokenUtterances.length, 1);
     assert.equal(spokenUtterances[0].rate, 1.12);
-    assert.equal(spokenUtterances[0].voice.name, 'Samantha');
+    assert.equal(spokenUtterances[0].voice.name, 'Google UK English Male');
+
+    // Even if voice list gains higher-priority voices or voiceschanged fires, cached voice stays locked
+    synthVoices = [
+        { name: 'Daniel (Enhanced)', lang: 'en-GB', voiceURI: 'daniel-enh' },
+        { name: 'Google UK English Male', lang: 'en_GB', voiceURI: 'g-uk-male' },
+    ];
+    context.window.speechSynthesis.dispatchVoicesChanged();
+    await context.speakText('Second fallback turn keeps cached voice.');
+    assert.equal(spokenUtterances.length, 2);
+    assert.equal(spokenUtterances[1].voice.name, 'Google UK English Male');
 
     // Clamps any slow rate like 0.5x up to >= 1.0
     voiceCfg.rate = 0.5;
     await context.speakText('Testing slow rate clamp.');
-    assert.equal(spokenUtterances.length, 2);
-    assert.equal(spokenUtterances[1].rate, 1.0);
+    assert.equal(spokenUtterances.length, 3);
+    assert.equal(spokenUtterances[2].rate, 1.0);
     voiceCfg.rate = 1.12;
+
+    // 6. Voice toggle button mutes/unmutes TTS cleanly
+    const voiceToggleEl = elements['voice-toggle-btn'];
+    assert.ok(voiceToggleEl);
+    assert.equal(voiceToggleEl.getAttribute('aria-pressed'), 'true');
+    voiceToggleEl.listeners.click[0]();
+    assert.equal(voiceCfg.enabled, false);
+    assert.equal(voiceToggleEl.getAttribute('aria-pressed'), 'false');
+    await context.speakText('Should stay muted.');
+    assert.equal(spokenUtterances.length, 3);
+    voiceToggleEl.listeners.click[0]();
+    assert.equal(voiceCfg.enabled, true);
+    assert.equal(voiceToggleEl.getAttribute('aria-pressed'), 'true');
 })().catch((err) => {
     console.error(err);
     process.exit(1);

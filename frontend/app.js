@@ -325,28 +325,45 @@ async function apiFetch(url, options = {}, allowPrompt = true) {
     return response;
 }
 
+const VOICE_ENABLED_STORAGE_KEY = 'pixie_voice_enabled';
+
+function getStoredVoiceEnabled() {
+    try {
+        return localStorage.getItem(VOICE_ENABLED_STORAGE_KEY) !== 'false';
+    } catch (_) {
+        return true;
+    }
+}
+
+function setStoredVoiceEnabled(enabled) {
+    try {
+        localStorage.setItem(VOICE_ENABLED_STORAGE_KEY, enabled ? 'true' : 'false');
+    } catch (_) {
+        // Ignore storage errors
+    }
+}
+
 const VOICE_CONFIG = {
-    enabled: true,
-    lang: 'en-US',
+    enabled: getStoredVoiceEnabled(),
+    lang: 'en-GB',
     pitch: 1.0,
     rate: 1.12,
-    neuralVoice: 'en-US-EmmaNeural',
+    neuralVoice: 'en-GB-RyanNeural',
     neuralRate: '+12%',
     audioPlaybackRate: 1.0,
     ttsTimeoutMs: 4000,
+    ttsRetryCount: 1,
     voiceWaitTimeoutMs: 300,
     preferredVoices: [
-        'Emma',
-        'Aria',
-        'Ava',
-        'Jenny',
-        'Samantha',
+        'Google UK English Male',
         'Daniel',
-        'Alex',
+        'Ryan',
         'Google UK English',
-        'Google US English'
+        'Google US English',
+        'Alex',
+        'Samantha'
     ],
-    qualityKeywords: ['Natural', 'Neural', 'Enhanced']
+    qualityKeywords: ['Natural', 'Neural', 'Enhanced', 'Premium']
 };
 
 function clampSpeechRate(rate, fallback = 1.12) {
@@ -367,6 +384,7 @@ function clampNeuralRate(rate, fallback = '+12%') {
 }
 
 let selectedVoice = null;
+let cachedSpeechVoiceKey = null;
 let audioUnlocked = false;
 let unlockedAudioContext = null;
 let pendingGreetingText = null;
@@ -374,48 +392,108 @@ let greetingSpoken = false;
 let userSentMessageInSession = false;
 const AUDIO_UNLOCK_EVENTS = ['pointerdown', 'touchstart', 'keydown'];
 
-function selectPreferredWebSpeechVoice(voices) {
-    if (!voices || !voices.length) return null;
-    const englishVoices = voices.filter(
+function normalizeVoiceLang(lang) {
+    return String(lang || '').trim().replace(/_/g, '-').toLowerCase();
+}
+
+function getVoiceKey(voice) {
+    if (!voice) return '';
+    return `${voice.voiceURI || ''}::${voice.name || ''}::${normalizeVoiceLang(voice.lang)}`;
+}
+
+function isVoiceAvailable(voice, voices) {
+    if (!voice || !Array.isArray(voices) || !voices.length) return false;
+    const targetKey = getVoiceKey(voice);
+    return voices.some(
         v =>
-            (v.lang && v.lang.toLowerCase().startsWith('en')) ||
-            (!v.lang &&
-                VOICE_CONFIG.preferredVoices.some(name =>
-                    (v.name || '').toLowerCase().includes(name.toLowerCase())
-                ))
+            v === voice ||
+            (voice.voiceURI && v.voiceURI && v.voiceURI === voice.voiceURI) ||
+            (targetKey && getVoiceKey(v) === targetKey)
     );
-    const pool = englishVoices.length ? englishVoices : voices;
+}
 
-    for (const name of VOICE_CONFIG.preferredVoices) {
-        const needle = name.toLowerCase();
-        const enhancedMatch = pool.find(
-            v =>
-                (v.name || '').toLowerCase().includes(needle) &&
-                VOICE_CONFIG.qualityKeywords.some(kw =>
-                    (v.name || '').toLowerCase().includes(kw.toLowerCase())
-                )
-        );
-        if (enhancedMatch) return enhancedMatch;
-
-        const match = pool.find(v => (v.name || '').toLowerCase().includes(needle));
-        if (match) return match;
-    }
-
-    const neuralOrEnhanced = pool.find(v =>
+function pickQualityOrFirst(candidates) {
+    if (!candidates || !candidates.length) return null;
+    const enhanced = candidates.find(v =>
         VOICE_CONFIG.qualityKeywords.some(kw =>
             (v.name || '').toLowerCase().includes(kw.toLowerCase())
         )
     );
+    return enhanced || candidates[0];
+}
+
+function matchPreferredInPool(pool, names) {
+    for (const name of names) {
+        const needle = name.toLowerCase();
+        const matches = pool.filter(v => (v.name || '').toLowerCase().includes(needle));
+        if (matches.length) {
+            return pickQualityOrFirst(matches);
+        }
+    }
+    return null;
+}
+
+function selectPreferredWebSpeechVoice(voices) {
+    if (!voices || !voices.length) return null;
+    const englishVoices = voices.filter(v => {
+        const normLang = normalizeVoiceLang(v.lang);
+        return (
+            normLang.startsWith('en') ||
+            (!normLang &&
+                VOICE_CONFIG.preferredVoices.some(name =>
+                    (v.name || '').toLowerCase().includes(name.toLowerCase())
+                ))
+        );
+    });
+    const pool = englishVoices.length ? englishVoices : voices;
+
+    // 1. Primary consistent voices across Android/iOS/macOS
+    const primaryMatch = matchPreferredInPool(pool, ['Google UK English Male', 'Daniel', 'Ryan']);
+    if (primaryMatch) return primaryMatch;
+
+    // 2. en-GB locale voices
+    const enGbVoices = pool.filter(v => {
+        const normLang = normalizeVoiceLang(v.lang);
+        return normLang === 'en-gb' || normLang.startsWith('en-gb-');
+    });
+    if (enGbVoices.length) {
+        return (
+            matchPreferredInPool(enGbVoices, ['Google UK English']) ||
+            pickQualityOrFirst(enGbVoices)
+        );
+    }
+
+    // 3. en-US locale voices
+    const enUsVoices = pool.filter(v => {
+        const normLang = normalizeVoiceLang(v.lang);
+        return normLang === 'en-us' || normLang.startsWith('en-us-');
+    });
+    if (enUsVoices.length) {
+        return (
+            matchPreferredInPool(enUsVoices, ['Google US English', 'Alex', 'Samantha']) ||
+            pickQualityOrFirst(enUsVoices)
+        );
+    }
+
+    // 4. Remaining named/natural English voices
+    const namedFallback = matchPreferredInPool(pool, VOICE_CONFIG.preferredVoices);
+    if (namedFallback) return namedFallback;
+
+    const neuralOrEnhanced = pickQualityOrFirst(pool);
     if (neuralOrEnhanced) return neuralOrEnhanced;
 
     return englishVoices[0] || voices[0];
 }
 
-function loadVoices() {
+function loadVoices(forceReselect = false) {
     if (!('speechSynthesis' in window)) return null;
     const voices = window.speechSynthesis.getVoices();
-    if (!voices.length) return null;
+    if (!voices || !voices.length) return selectedVoice;
+    if (!forceReselect && selectedVoice && isVoiceAvailable(selectedVoice, voices)) {
+        return selectedVoice;
+    }
     selectedVoice = selectPreferredWebSpeechVoice(voices);
+    cachedSpeechVoiceKey = getVoiceKey(selectedVoice);
     return selectedVoice;
 }
 
@@ -457,9 +535,9 @@ function waitForVoices(timeoutMs = VOICE_CONFIG.voiceWaitTimeoutMs) {
 if ('speechSynthesis' in window) {
     loadVoices();
     if (typeof window.speechSynthesis.addEventListener === 'function') {
-        window.speechSynthesis.addEventListener('voiceschanged', loadVoices);
+        window.speechSynthesis.addEventListener('voiceschanged', () => loadVoices(false));
     } else {
-        window.speechSynthesis.onvoiceschanged = loadVoices;
+        window.speechSynthesis.onvoiceschanged = () => loadVoices(false);
     }
 }
 
@@ -924,24 +1002,14 @@ async function speakWithWebSpeech(text, requestId, options = {}) {
     window.speechSynthesis.speak(utterance);
 }
 
-async function speakText(text) {
-    if (VOICE_CONFIG.enabled === false || !text || !text.trim()) {
-        setStatus('IDLE');
-        return;
+async function requestNeuralTtsOnce(text, requestId, timeoutMs) {
+    if (requestId !== activeTtsRequestId) {
+        return { aborted: true, blob: null, error: null };
     }
-
-    if (pendingGreetingText && text !== pendingGreetingText) {
-        pendingGreetingText = null;
-    }
-
-    stopSpeaking(null);
-    const requestId = activeTtsRequestId;
-    setStatus('SPEAKING');
 
     const controller =
         typeof AbortController === 'function' ? new AbortController() : null;
     activeTtsAbortController = controller;
-    const timeoutMs = VOICE_CONFIG.ttsTimeoutMs || 4000;
     let timedOut = false;
     const timeoutId =
         controller && typeof setTimeout === 'function'
@@ -968,31 +1036,83 @@ async function speakText(text) {
         );
 
         if (requestId !== activeTtsRequestId) {
-            if (timeoutId !== null) clearTimeout(timeoutId);
-            if (activeTtsAbortController === controller) {
-                activeTtsAbortController = null;
-            }
-            return;
+            return { aborted: true, blob: null, error: null };
         }
 
         if (!response.ok) {
-            if (timeoutId !== null) clearTimeout(timeoutId);
-            if (activeTtsAbortController === controller) {
-                activeTtsAbortController = null;
-            }
             throw new Error(`TTS endpoint failed with status ${response.status}`);
         }
 
         const audioBlob = await response.blob();
-        if (timeoutId !== null) clearTimeout(timeoutId);
-        if (activeTtsAbortController === controller) {
-            activeTtsAbortController = null;
+        if (requestId !== activeTtsRequestId) {
+            return { aborted: true, blob: null, error: null };
         }
-        if (requestId !== activeTtsRequestId) return;
         if (!audioBlob || audioBlob.size === 0) {
             throw new Error('TTS endpoint returned empty audio');
         }
 
+        return { aborted: false, blob: audioBlob, error: null };
+    } catch (err) {
+        if (
+            requestId !== activeTtsRequestId ||
+            (!timedOut && err && err.name === 'AbortError')
+        ) {
+            return { aborted: true, blob: null, error: err };
+        }
+        return { aborted: false, blob: null, error: err };
+    } finally {
+        if (timeoutId !== null) clearTimeout(timeoutId);
+        if (activeTtsAbortController === controller) {
+            activeTtsAbortController = null;
+        }
+    }
+}
+
+async function fetchNeuralTtsBlobWithRetry(text, requestId) {
+    const timeoutMs = VOICE_CONFIG.ttsTimeoutMs || 4000;
+    const retryCount =
+        VOICE_CONFIG.ttsRetryCount !== undefined ? Number(VOICE_CONFIG.ttsRetryCount) : 1;
+    const maxAttempts = 1 + Math.max(0, Number.isFinite(retryCount) ? retryCount : 1);
+    let lastError = null;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const result = await requestNeuralTtsOnce(text, requestId, timeoutMs);
+        if (result.aborted) {
+            return { aborted: true, blob: null, error: result.error };
+        }
+        if (result.blob) {
+            return { aborted: false, blob: result.blob, error: null };
+        }
+        lastError = result.error || new Error('TTS endpoint failed');
+    }
+
+    return { aborted: false, blob: null, error: lastError };
+}
+
+async function speakText(text) {
+    if (VOICE_CONFIG.enabled === false || !text || !text.trim()) {
+        setStatus('IDLE');
+        return;
+    }
+
+    if (pendingGreetingText && text !== pendingGreetingText) {
+        pendingGreetingText = null;
+    }
+
+    stopSpeaking(null);
+    const requestId = activeTtsRequestId;
+    setStatus('SPEAKING');
+
+    try {
+        const ttsResult = await fetchNeuralTtsBlobWithRetry(text, requestId);
+        if (ttsResult.aborted || requestId !== activeTtsRequestId) {
+            return;
+        }
+        if (!ttsResult.blob) {
+            throw ttsResult.error || new Error('TTS synthesis failed');
+        }
+
+        const audioBlob = ttsResult.blob;
         const objectUrl = URL.createObjectURL(audioBlob);
         activeAudioUrl = objectUrl;
         const audio = new Audio(objectUrl);
@@ -1071,14 +1191,7 @@ async function speakText(text) {
             }
         });
     } catch (err) {
-        if (timeoutId !== null) clearTimeout(timeoutId);
-        if (activeTtsAbortController === controller) {
-            activeTtsAbortController = null;
-        }
-        if (
-            requestId !== activeTtsRequestId ||
-            (!timedOut && err && err.name === 'AbortError')
-        ) {
+        if (requestId !== activeTtsRequestId) {
             return;
         }
         console.warn('Edge-TTS playback failed, falling back to browser speech:', err);
@@ -1171,7 +1284,42 @@ const sessionList = document.getElementById('session-list');
 
 const killSwitchBtn = document.getElementById('kill-switch-btn');
 const killSwitchLabel = document.getElementById('kill-switch-label');
+const voiceToggleBtn = document.getElementById('voice-toggle-btn');
 let isSystemHalted = false;
+
+function updateVoiceToggleUI() {
+    if (!voiceToggleBtn) return;
+    const isEnabled = VOICE_CONFIG.enabled !== false;
+    voiceToggleBtn.classList.toggle('muted', !isEnabled);
+    voiceToggleBtn.setAttribute('aria-pressed', isEnabled ? 'true' : 'false');
+    voiceToggleBtn.setAttribute(
+        'aria-label',
+        isEnabled ? 'Mute Voice Output' : 'Unmute Voice Output'
+    );
+    voiceToggleBtn.setAttribute(
+        'title',
+        isEnabled ? 'Voice On (Click to Mute)' : 'Voice Muted (Click to Unmute)'
+    );
+}
+
+function toggleVoiceEnabled(forceEnabled = null) {
+    const nextEnabled =
+        forceEnabled !== null ? Boolean(forceEnabled) : VOICE_CONFIG.enabled === false;
+    VOICE_CONFIG.enabled = nextEnabled;
+    setStoredVoiceEnabled(nextEnabled);
+    updateVoiceToggleUI();
+    if (!nextEnabled && isSpeechActive()) {
+        stopSpeaking('IDLE');
+    }
+    return nextEnabled;
+}
+
+if (voiceToggleBtn) {
+    updateVoiceToggleUI();
+    voiceToggleBtn.addEventListener('click', () => {
+        toggleVoiceEnabled();
+    });
+}
 
 function applyKillSwitchState(halted) {
     isSystemHalted = Boolean(halted);

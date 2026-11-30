@@ -287,9 +287,11 @@ class StorageCancelRequest(BaseModel):
     session_id: str | None = None
 
 
-DEFAULT_TTS_VOICE = "en-US-EmmaNeural"
+DEFAULT_TTS_VOICE = "en-GB-RyanNeural"
 DEFAULT_TTS_RATE = "+12%"
 MAX_TTS_CHARS = 1200
+TTS_SYNTHESIS_MAX_ATTEMPTS = 2
+TTS_RETRY_DELAY_SECONDS = 0.1
 
 
 def _clamp_tts_rate(raw_rate: str | None, fallback: str = DEFAULT_TTS_RATE) -> str:
@@ -518,6 +520,49 @@ def _prepare_tts_text(raw_text: str) -> str:
     return capped
 
 
+async def _synthesize_edge_tts_audio(
+    spoken_text: str,
+    voice: str,
+    rate: str,
+    max_attempts: int = TTS_SYNTHESIS_MAX_ATTEMPTS,
+) -> bytes:
+    """Runs Edge-TTS synthesis with a bounded retry for transient upstream errors."""
+    last_exc: Exception | None = None
+    for attempt in range(max_attempts):
+        audio_buffer = io.BytesIO()
+        try:
+            communicate = edge_tts.Communicate(
+                text=spoken_text,
+                voice=voice,
+                rate=rate,
+            )
+            async for chunk in communicate.stream():
+                if isinstance(chunk, dict) and chunk.get("type") == "audio":
+                    data = chunk.get("data")
+                    if data:
+                        audio_buffer.write(data)
+        except Exception as exc:
+            last_exc = exc
+        else:
+            audio_bytes = audio_buffer.getvalue()
+            if audio_bytes:
+                return audio_bytes
+            last_exc = None
+
+        if attempt + 1 < max_attempts:
+            await asyncio.sleep(TTS_RETRY_DELAY_SECONDS)
+
+    if last_exc is not None:
+        raise HTTPException(
+            status_code=502,
+            detail="Neural TTS synthesis failed.",
+        ) from last_exc
+    raise HTTPException(
+        status_code=502,
+        detail="Neural TTS synthesis returned no audio.",
+    )
+
+
 @app.post("/api/tts")
 @app.post("/voice/tts", include_in_schema=False)
 async def tts_endpoint(payload: TTSRequest):
@@ -541,39 +586,17 @@ async def tts_endpoint(payload: TTSRequest):
     voice = (payload.voice or "").strip() or default_voice
     rate = _clamp_tts_rate(payload.rate, default_rate)
 
-    audio_buffer = io.BytesIO()
-    try:
-        communicate = edge_tts.Communicate(
-            text=spoken_text,
-            voice=voice,
-            rate=rate,
-        )
-        async for chunk in communicate.stream():
-            if isinstance(chunk, dict) and chunk.get("type") == "audio":
-                data = chunk.get("data")
-                if data:
-                    audio_buffer.write(data)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(
-            status_code=502,
-            detail="Neural TTS synthesis failed.",
-        ) from exc
-
-    audio_size = audio_buffer.tell()
-    if audio_size == 0:
-        raise HTTPException(
-            status_code=502,
-            detail="Neural TTS synthesis returned no audio.",
-        )
-
-    audio_buffer.seek(0)
+    audio_bytes = await _synthesize_edge_tts_audio(
+        spoken_text=spoken_text,
+        voice=voice,
+        rate=rate,
+    )
+    audio_buffer = io.BytesIO(audio_bytes)
     return StreamingResponse(
         audio_buffer,
         media_type="audio/mpeg",
         headers={
-            "Content-Length": str(audio_size),
+            "Content-Length": str(len(audio_bytes)),
             "Cache-Control": "no-store",
         },
     )
