@@ -64,6 +64,11 @@ from backend.security.passcode import (
 )
 from backend.storage.automation_store import AutomationStore
 from backend.storage.execution_store import ExecutionStore
+from backend.tools.device_bridge import (
+    CHUNK_SIZE_BYTES,
+    MAX_CHUNKED_TRANSFER_BYTES,
+    async_relay_bytes_chunked,
+)
 from backend.tools.file_transfer import MAX_TRANSFER_BYTES, transfer_store
 from backend.tools.filesystem_read import is_sensitive_path
 
@@ -1203,6 +1208,207 @@ async def download_transfer_file(transfer_id: str, inline: int = 0):
             "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+def _extract_share_url(url_val: str | None, text_val: str | None) -> str | None:
+    for candidate in (url_val, text_val):
+        raw = (candidate or "").strip()
+        if not raw:
+            continue
+        match = re.search(r"https?://[^\s<>\"']+", raw, re.IGNORECASE)
+        if match:
+            return match.group(0)
+    return None
+
+
+async def _parse_share_payload(
+    raw_request: Request,
+) -> tuple[str, str, str, str, str, list[tuple[str, bytes, str | None]]]:
+    content_type = raw_request.headers.get("content-type", "").lower()
+    title = ""
+    text = ""
+    url = ""
+    target_device = "mac"
+    destination_dir = "Downloads"
+    files: list[tuple[str, bytes, str | None]] = []
+
+    if "application/json" in content_type:
+        try:
+            body = await raw_request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc!s}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="JSON body must be an object.")
+        title = str(body.get("title") or "").strip()
+        text = str(body.get("text") or "").strip()
+        url = str(body.get("url") or "").strip()
+        target_device = str(body.get("target_device") or "mac").strip() or "mac"
+        destination_dir = str(body.get("destination_dir") or "Downloads").strip() or "Downloads"
+        return title, text, url, target_device, destination_dir, files
+
+    if "multipart/form-data" in content_type:
+        if importlib.util.find_spec("multipart") is not None:
+            form = await raw_request.form()
+            title = str(form.get("title") or "").strip()
+            text = str(form.get("text") or "").strip()
+            url = str(form.get("url") or "").strip()
+            target_device = str(form.get("target_device") or "mac").strip() or "mac"
+            destination_dir = str(form.get("destination_dir") or "Downloads").strip() or "Downloads"
+            for field_name in ("files", "file"):
+                for item in form.getlist(field_name):
+                    if hasattr(item, "read"):
+                        raw_bytes = await item.read()
+                        fname = getattr(item, "filename", None) or "shared_file"
+                        ctype = getattr(item, "content_type", None)
+                        files.append((fname, raw_bytes, ctype))
+        else:
+            raw_body = await raw_request.body()
+            header_bytes = (
+                f"Content-Type: {raw_request.headers.get('content-type', '')}\r\n"
+                "MIME-Version: 1.0\r\n\r\n"
+            ).encode("latin-1", errors="replace")
+            msg = BytesParser(policy=email_default_policy).parsebytes(
+                header_bytes + raw_body
+            )
+            if not msg.is_multipart():
+                raise HTTPException(
+                    status_code=400, detail="Expected multipart/form-data."
+                )
+            for part in msg.iter_parts():
+                field_name = part.get_param("name", header="content-disposition")
+                payload = part.get_payload(decode=True)
+                if field_name in ("files", "file"):
+                    fname = part.get_filename() or "shared_file"
+                    raw_bytes = payload if payload is not None else b""
+                    files.append((fname, raw_bytes, part.get_content_type()))
+                elif payload is not None:
+                    decoded = payload.decode("utf-8", errors="replace").strip()
+                    if field_name == "title":
+                        title = decoded
+                    elif field_name == "text":
+                        text = decoded
+                    elif field_name == "url":
+                        url = decoded
+                    elif field_name == "target_device" and decoded:
+                        target_device = decoded
+                    elif field_name == "destination_dir" and decoded:
+                        destination_dir = decoded
+        return title, text, url, target_device, destination_dir, files
+
+    # Support application/x-www-form-urlencoded cleanly as well
+    raw_body = await raw_request.body()
+    if raw_body:
+        from urllib.parse import parse_qs
+
+        parsed = parse_qs(raw_body.decode("utf-8", errors="replace"))
+        title = (parsed.get("title") or [""])[0].strip()
+        text = (parsed.get("text") or [""])[0].strip()
+        url = (parsed.get("url") or [""])[0].strip()
+        target_device = (parsed.get("target_device") or ["mac"])[0].strip() or "mac"
+        destination_dir = (parsed.get("destination_dir") or ["Downloads"])[0].strip() or "Downloads"
+    return title, text, url, target_device, destination_dir, files
+
+
+@app.post("/api/share")
+async def share_target_endpoint(raw_request: Request):
+    """
+    PWA Web Share Target and cross-device share endpoint.
+    Accepts shared links, text, images, videos, or documents and forwards them
+    to the target device (default 'mac') using 256KB SHA-256 verified chunks.
+    """
+    title, text, url, raw_device, raw_dest, uploaded_files = await _parse_share_payload(
+        raw_request
+    )
+    norm_device = normalize_storage_device_id(raw_device or "mac")
+    norm_dest = normalize_remote_storage_path(raw_dest or "Downloads")
+    if ".." in Path(norm_dest.replace("\\", "/")).parts:
+        raise HTTPException(status_code=403, detail="Invalid destination directory.")
+
+    shared_url = _extract_share_url(url, text)
+    if not shared_url and not text and not title and not uploaded_files:
+        raise HTTPException(
+            status_code=400,
+            detail="Share payload must include a URL, text, title, or file.",
+        )
+
+    is_online = device_relay.get_connection(norm_device) is not None
+    forwarded = False
+    actions_taken: list[str] = []
+    file_results: list[dict[str, Any]] = []
+
+    for raw_name, raw_bytes, mime_type in uploaded_files:
+        safe_name = Path(str(raw_name or "")).name
+        if not safe_name or safe_name in (".", ".."):
+            raise HTTPException(status_code=400, detail="Invalid shared filename.")
+        if len(raw_bytes) > MAX_CHUNKED_TRANSFER_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File exceeds {MAX_CHUNKED_TRANSFER_BYTES // (1024 * 1024)} MB transfer limit.",
+            )
+        rel_check = Path(safe_name) if norm_dest == "." else Path(norm_dest) / safe_name
+        if is_sensitive_path(rel_check):
+            raise HTTPException(
+                status_code=403, detail="Restricted filename or destination path."
+            )
+
+        entry: dict[str, Any] = {
+            "filename": safe_name,
+            "size_bytes": len(raw_bytes),
+            "forwarded": False,
+        }
+        if len(raw_bytes) <= MAX_TRANSFER_BYTES:
+            rec = transfer_store.store_bytes(
+                filename=safe_name, raw_bytes=raw_bytes, mime_type=mime_type
+            )
+            entry["transfer_id"] = rec.transfer_id
+            entry["download_url"] = f"/files/transfer/{rec.transfer_id}"
+
+        if is_online:
+            relay_res = await async_relay_bytes_chunked(
+                norm_device,
+                safe_name,
+                raw_bytes,
+                destination_dir=norm_dest,
+                chunk_size=CHUNK_SIZE_BYTES,
+                timeout_seconds=DEFAULT_TRANSFER_TIMEOUT_SECONDS,
+            )
+            entry["forwarded"] = True
+            entry["sha256"] = relay_res.get("sha256")
+            entry["chunks"] = relay_res.get("chunks")
+            entry["saved_path"] = relay_res.get("saved_path")
+            forwarded = True
+            actions_taken.append(f"chunked_media:{safe_name}")
+        file_results.append(entry)
+
+    if is_online and shared_url:
+        await device_relay.send_request(
+            norm_device,
+            "push_link",
+            {"url": shared_url},
+            timeout_seconds=DEFAULT_TRANSFER_TIMEOUT_SECONDS,
+        )
+        forwarded = True
+        actions_taken.append("push_link")
+    elif is_online and text:
+        await device_relay.send_request(
+            norm_device,
+            "sync_clipboard",
+            {"text": text},
+            timeout_seconds=DEFAULT_TRANSFER_TIMEOUT_SECONDS,
+        )
+        forwarded = True
+        actions_taken.append("sync_clipboard")
+
+    return {
+        "status": "shared" if forwarded else "queued",
+        "target_device": norm_device,
+        "forwarded": forwarded,
+        "actions": actions_taken,
+        "title": title or None,
+        "text": text or None,
+        "url": shared_url,
+        "files": file_results,
+    }
 
 
 @app.post("/files/upload-to-device")

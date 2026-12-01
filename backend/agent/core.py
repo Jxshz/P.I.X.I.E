@@ -616,6 +616,27 @@ class AgentCore:
         self.tool_registry.register(SendReplyTool())
         self.tool_registry.register(SendForwardTool())
 
+        # Cross-Device Bridge & Active macOS Control Tools
+        from backend.tools.device_bridge import (
+            PushLinkTool,
+            SendMediaChunkedTool,
+            SyncClipboardTool,
+        )
+        from backend.tools.mac_control import (
+            CaptureMacScreenTool,
+            MacMediaAndVolumeTool,
+            OpenMacAppTool,
+            RunMacShortcutTool,
+        )
+
+        self.tool_registry.register(PushLinkTool())
+        self.tool_registry.register(SyncClipboardTool())
+        self.tool_registry.register(SendMediaChunkedTool())
+        self.tool_registry.register(OpenMacAppTool())
+        self.tool_registry.register(MacMediaAndVolumeTool())
+        self.tool_registry.register(RunMacShortcutTool())
+        self.tool_registry.register(CaptureMacScreenTool())
+
         # Rolling context compression state
         self._rolling_summary: str = ""
         self._extracted_facts: list[str] = []

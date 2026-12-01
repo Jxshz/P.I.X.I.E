@@ -566,6 +566,8 @@ body {
     display: flex;
     align-items: center;
     gap: 10px;
+    overflow: visible;
+    padding-left: 2px;
     min-height: 44px;
     width: 100%;
 }
@@ -592,13 +594,22 @@ body {
     box-shadow: inset 0 0 0 4px #000000, 0 0 0 1px #262626;
 }
 
+.assistant-orb-column,
+.assistant-orb-column #plasma-orb-container,
+.assistant-orb-column #plasma-orb-canvas {
+    width: 44px !important;
+    height: 44px !important;
+    min-width: 44px;
+    max-width: 44px;
+    flex-shrink: 0;
+    position: relative;
+    transform: none;
+}
+
 .assistant-orb-column {
-    width: 44px;
-    height: 44px;
     display: flex;
     align-items: center;
     justify-content: center;
-    flex-shrink: 0;
     z-index: 1;
 }
 
@@ -607,8 +618,8 @@ body {
 }
 
 .assistant-turn.active-assistant-turn .plasma-orb-container {
-    width: 44px;
-    height: 44px;
+    width: 44px !important;
+    height: 44px !important;
     margin: 0;
     filter: drop-shadow(0 0 7px rgba(255, 255, 255, 0.22));
 }
@@ -617,6 +628,8 @@ body {
     display: flex;
     align-items: center;
     min-height: 20px;
+    flex-shrink: 0;
+    overflow: visible;
 }
 
 .assistant-response-slot .status-pill {
@@ -894,6 +907,14 @@ body[data-state="SPEAKING"] .icon-stop {
         line-height: 1.2;
         gap: 5px;
         white-space: nowrap;
+        flex-shrink: 0;
+    }
+    .assistant-orb-header {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        overflow: visible;
+        padding-left: 2px;
     }
     .status-pill .status {
         font-size: 11px;

@@ -706,8 +706,15 @@ function resizePlasmaCanvas() {
     if (!plasmaCanvas) return;
     const rect = plasmaCanvas.getBoundingClientRect ? plasmaCanvas.getBoundingClientRect() : null;
     const dpr = Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, 2);
-    const w = (rect && rect.width > 0 ? rect.width : orbCachedWidth) || 220;
-    const h = (rect && rect.height > 0 ? rect.height : orbCachedHeight) || 220;
+    let w = (rect && rect.width > 0 ? rect.width : orbCachedWidth) || 220;
+    let h = (rect && rect.height > 0 ? rect.height : orbCachedHeight) || 220;
+    if (typeof isOrbDockedLeft !== 'undefined' && isOrbDockedLeft) {
+        w = 44;
+        h = 44;
+    } else if (!rect || rect.width <= 0) {
+        w = 220;
+        h = 220;
+    }
     orbCachedWidth = w;
     orbCachedHeight = h;
     orbCachedDpr = dpr;
@@ -1424,12 +1431,15 @@ function moveLiveOrbToAssistantTurn(turn) {
     const orb = document.getElementById('plasma-orb-container');
     const statusPill = document.getElementById('agent-status-pill');
     const priorTurn = activeAssistantTurn;
+    const wasDocked = isOrbDockedLeft;
 
     const orbNeedsMove = Boolean(orb && turn._assistantOrbColumn && orb.parentNode !== turn._assistantOrbColumn);
     const pillNeedsMove = Boolean(statusPill && turn._assistantStatusSlot && statusPill.parentNode !== turn._assistantStatusSlot);
 
     if (orbNeedsMove) {
-        reparentWithFlip(orb, turn._assistantOrbColumn);
+        removeFromParent(orb);
+        turn._assistantOrbColumn.appendChild(orb);
+        if (orb.style) orb.style.transform = '';
     }
     if (pillNeedsMove) {
         reparentWithFlip(statusPill, turn._assistantStatusSlot);
@@ -1438,9 +1448,8 @@ function moveLiveOrbToAssistantTurn(turn) {
     activeAssistantTurn = turn;
     isOrbDockedLeft = true;
 
-    if ((orbNeedsMove || priorTurn !== turn) && typeof resizePlasmaCanvas === 'function') {
+    if ((!wasDocked || orbNeedsMove || priorTurn !== turn) && typeof resizePlasmaCanvas === 'function') {
         resizePlasmaCanvas();
-        setTimeout(resizePlasmaCanvas, 550);
     }
 }
 
@@ -2444,6 +2453,7 @@ function ensureHeroStageOrder() {
 
 function showHeroStage(greetingText = null, options = {}) {
     userSentMessageInSession = false;
+    const wasDocked = isOrbDockedLeft;
     isOrbDockedLeft = false;
     const heroStage = document.getElementById('hero-stage');
     if (heroHideTimer !== null) {
@@ -2473,9 +2483,8 @@ function showHeroStage(greetingText = null, options = {}) {
     if (chatBox && chatBox.classList && typeof chatBox.classList.add === 'function') {
         chatBox.classList.add('hidden');
     }
-    if (typeof resizePlasmaCanvas === 'function') {
+    if (wasDocked && typeof resizePlasmaCanvas === 'function') {
         resizePlasmaCanvas();
-        setTimeout(resizePlasmaCanvas, 150);
     }
 }
 
@@ -2486,6 +2495,7 @@ function returnLiveOrbToCenter() {
     const statusPill = document.getElementById('agent-status-pill');
     const greetingTextEl = document.getElementById('initial-greeting');
 
+    const wasDocked = isOrbDockedLeft;
     isOrbDockedLeft = false;
     if (heroStage) {
         if (orb) reparentWithFlip(orb, heroStage);
@@ -2499,11 +2509,15 @@ function returnLiveOrbToCenter() {
     showHeroStage((greetingTextEl && greetingTextEl.textContent) || getGreeting(), {
         revealGreeting: true
     });
+    if (wasDocked && typeof resizePlasmaCanvas === 'function') {
+        resizePlasmaCanvas();
+    }
     setStatus('IDLE');
 }
 
 function parkLiveOrbAtHeroStage() {
     const heroStage = document.getElementById('hero-stage');
+    const wasDocked = isOrbDockedLeft;
     isOrbDockedLeft = false;
     if (!heroStage) return;
     const orb = document.getElementById('plasma-orb-container');
@@ -2512,6 +2526,9 @@ function parkLiveOrbAtHeroStage() {
     if (statusPill) reparentWithFlip(statusPill, heroStage);
     ensureHeroStageOrder();
     activeAssistantTurn = null;
+    if (wasDocked && typeof resizePlasmaCanvas === 'function') {
+        resizePlasmaCanvas();
+    }
 }
 
 function collapseHeroStage() {

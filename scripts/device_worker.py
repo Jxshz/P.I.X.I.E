@@ -13,14 +13,21 @@ import base64
 import binascii
 import datetime
 import fnmatch
+import hashlib
+import hmac
 import inspect
 import json
+import math
 import mimetypes
 import os
 import platform
 import re
 import shutil
+import subprocess
+import tempfile
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse, urlunparse
@@ -34,9 +41,34 @@ MAX_LIST_ENTRIES = 25
 MAX_READ_SIZE = 50 * 1024
 MAX_WRITE_SIZE = 500 * 1024
 MAX_TRANSFER_BYTES = 15 * 1024 * 1024
+CHUNK_SIZE_BYTES = 256 * 1024
+MAX_CHUNKED_TRANSFER_BYTES = 100 * 1024 * 1024
 MAX_WS_FRAME_BYTES = 24 * 1024 * 1024
 MAX_SEARCH_RESULTS = 50
 MAX_SEARCH_DEPTH = 5
+
+MAC_ALLOWED_APPS = (
+    "Visual Studio Code",
+    "Cursor",
+    "Antigravity",
+    "Terminal",
+    "Safari",
+    "Google Chrome",
+    "MATLAB",
+    "Finder",
+    "Notes",
+    "Spotify",
+)
+_MAC_APP_ALIAS_MAP: dict[str, str] = {
+    **{app.lower(): app for app in MAC_ALLOWED_APPS},
+    "vscode": "Visual Studio Code",
+    "vs code": "Visual Studio Code",
+    "code": "Visual Studio Code",
+    "chrome": "Google Chrome",
+}
+_MAC_ONLY_ACTIONS = frozenset(
+    {"open_app", "media_and_volume", "run_shortcut", "capture_screen"}
+)
 
 _ANDROID_ROOT_PREFIXES = (
     "/storage/emulated/0",
@@ -887,6 +919,500 @@ def _delete_file(payload: dict[str, Any], root: Path) -> dict[str, str]:
         raise DeviceWorkerError("os_error", f"Failed to delete file: {exc!s}") from exc
 
 
+_CHUNK_STATE_LOCK = threading.Lock()
+_ACTIVE_CHUNK_UPLOADS: dict[str, dict[str, Any]] = {}
+
+
+def _validate_http_url(raw_url: Any) -> str:
+    url = str(raw_url or "").strip()
+    if not url or len(url) > 2048:
+        raise DeviceWorkerError("invalid_arguments", "A valid http:// or https:// URL is required.")
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise DeviceWorkerError(
+            "invalid_arguments",
+            "Only http:// and https:// URLs are permitted.",
+        )
+    return url
+
+
+def _push_link(payload: dict[str, Any], root: Path) -> dict[str, Any]:
+    url = _validate_http_url(payload.get("url"))
+    sys_name = platform.system().lower()
+    try:
+        if sys_name == "darwin":
+            subprocess.run(["open", url], check=True, timeout=10)
+            plat = "macos"
+        elif is_termux_environment():
+            if shutil.which("termux-open-url"):
+                subprocess.run(["termux-open-url", url], check=True, timeout=10)
+            else:
+                subprocess.run(
+                    ["am", "start", "-a", "android.intent.action.VIEW", "-d", url],
+                    check=True,
+                    timeout=10,
+                )
+            plat = "android"
+        else:
+            raise DeviceWorkerError(
+                "unsupported_platform",
+                "push_link is only supported on macOS and Android Termux.",
+            )
+    except DeviceWorkerError:
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DeviceWorkerError("execution_failed", f"Failed to open link: {exc!s}") from exc
+
+    return {"status": "opened", "url": url, "platform": plat}
+
+
+def _sync_clipboard(payload: dict[str, Any], root: Path) -> dict[str, Any]:
+    raw_text = payload.get("text")
+    sys_name = platform.system().lower()
+    try:
+        if sys_name == "darwin":
+            if raw_text is None:
+                res = subprocess.run(
+                    ["pbpaste"], capture_output=True, text=True, check=True, timeout=5
+                )
+                return {"mode": "read", "text": res.stdout, "platform": "macos"}
+            text_val = str(raw_text)
+            subprocess.run(["pbcopy"], input=text_val, text=True, check=True, timeout=5)
+            return {
+                "mode": "write",
+                "length": len(text_val),
+                "platform": "macos",
+            }
+        if is_termux_environment():
+            if raw_text is None:
+                res = subprocess.run(
+                    ["termux-clipboard-get"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=5,
+                )
+                return {"mode": "read", "text": res.stdout, "platform": "android"}
+            text_val = str(raw_text)
+            subprocess.run(
+                ["termux-clipboard-set", text_val],
+                text=True,
+                check=True,
+                timeout=5,
+            )
+            return {
+                "mode": "write",
+                "length": len(text_val),
+                "platform": "android",
+            }
+        raise DeviceWorkerError(
+            "unsupported_platform",
+            "sync_clipboard is only supported on macOS and Android Termux.",
+        )
+    except DeviceWorkerError:
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DeviceWorkerError(
+            "execution_failed", f"Clipboard operation failed: {exc!s}"
+        ) from exc
+
+
+def _write_chunk_init(payload: dict[str, Any], root: Path) -> dict[str, Any]:
+    raw_filename = str(payload.get("filename", "")).strip()
+    safe_filename = Path(raw_filename).name if raw_filename else ""
+    if not safe_filename or safe_filename in (".", ".."):
+        raise DeviceWorkerError("invalid_arguments", "A valid filename is required.")
+
+    dest_dir = normalize_worker_path(
+        payload.get("destination_dir", "Downloads"), root=root
+    )
+    rel_dest = (
+        safe_filename if dest_dir == "." else f"{dest_dir.rstrip('/')}/{safe_filename}"
+    )
+    target = resolve_and_validate_path(rel_dest, root=root)
+    if target.is_dir():
+        raise DeviceWorkerError(
+            "is_directory", f"'{rel_dest}' is a directory, not a file."
+        )
+
+    total_size = _coerce_int(payload.get("total_size"), default=0) or 0
+    total_chunks = _coerce_int(payload.get("total_chunks"), default=0) or 0
+    chunk_size = _coerce_int(payload.get("chunk_size"), default=CHUNK_SIZE_BYTES) or CHUNK_SIZE_BYTES
+    expected_sha256 = str(payload.get("sha256", "")).strip().lower()
+
+    if total_size < 0 or total_size > MAX_CHUNKED_TRANSFER_BYTES:
+        raise DeviceWorkerError(
+            "file_too_large",
+            f"File exceeds {MAX_CHUNKED_TRANSFER_BYTES // (1024 * 1024)} MB chunked transfer limit.",
+        )
+    if total_chunks < 0 or chunk_size <= 0 or chunk_size > CHUNK_SIZE_BYTES * 4:
+        raise DeviceWorkerError("invalid_arguments", "Invalid chunk geometry.")
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise DeviceWorkerError(
+            "invalid_arguments", "A valid 64-char hex sha256 digest is required."
+        )
+
+    transfer_id = str(payload.get("transfer_id") or "").strip() or str(uuid.uuid4())
+    staging_dir = Path(tempfile.gettempdir()) / "pixie_worker_chunks"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    temp_path = staging_dir / f"{transfer_id}.part"
+    temp_path.write_bytes(b"")
+
+    with _CHUNK_STATE_LOCK:
+        _ACTIVE_CHUNK_UPLOADS[transfer_id] = {
+            "target": target,
+            "temp_path": temp_path,
+            "root": root,
+            "total_size": total_size,
+            "total_chunks": total_chunks,
+            "chunk_size": chunk_size,
+            "expected_sha256": expected_sha256,
+            "received": set(),
+            "created_at": time.time(),
+        }
+
+    return {
+        "transfer_id": transfer_id,
+        "chunk_size": chunk_size,
+        "status": "initialized",
+    }
+
+
+def _write_chunk_part(payload: dict[str, Any], root: Path) -> dict[str, Any]:
+    transfer_id = str(payload.get("transfer_id") or "").strip()
+    chunk_index = _coerce_int(payload.get("chunk_index"), default=None)
+    raw_b64 = payload.get("content_base64", "")
+
+    with _CHUNK_STATE_LOCK:
+        state = _ACTIVE_CHUNK_UPLOADS.get(transfer_id)
+    if state is None:
+        raise DeviceWorkerError("not_found", f"Unknown chunk transfer '{transfer_id}'.")
+    if chunk_index is None or chunk_index < 0 or chunk_index >= state["total_chunks"]:
+        raise DeviceWorkerError("invalid_arguments", "Invalid chunk_index.")
+    if not isinstance(raw_b64, str):
+        raise DeviceWorkerError("invalid_arguments", "content_base64 must be a string.")
+
+    try:
+        chunk_bytes = base64.b64decode(raw_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise DeviceWorkerError(
+            "invalid_arguments", f"Invalid base64 chunk: {exc!s}"
+        ) from exc
+
+    expected_chunk_sha = str(payload.get("chunk_sha256") or "").strip().lower()
+    if expected_chunk_sha:
+        actual_chunk_sha = hashlib.sha256(chunk_bytes).hexdigest()
+        if not hmac.compare_digest(actual_chunk_sha, expected_chunk_sha):
+            raise DeviceWorkerError(
+                "checksum_mismatch",
+                f"SHA-256 mismatch on chunk {chunk_index}.",
+            )
+
+    offset = chunk_index * state["chunk_size"]
+    with open(state["temp_path"], "r+b") as f:
+        f.seek(offset)
+        f.write(chunk_bytes)
+
+    with _CHUNK_STATE_LOCK:
+        state["received"].add(chunk_index)
+
+    return {
+        "transfer_id": transfer_id,
+        "chunk_index": chunk_index,
+        "received_bytes": len(chunk_bytes),
+    }
+
+
+def _write_chunk_commit(payload: dict[str, Any], root: Path) -> dict[str, Any]:
+    transfer_id = str(payload.get("transfer_id") or "").strip()
+    with _CHUNK_STATE_LOCK:
+        state = _ACTIVE_CHUNK_UPLOADS.pop(transfer_id, None)
+    if state is None:
+        raise DeviceWorkerError("not_found", f"Unknown chunk transfer '{transfer_id}'.")
+
+    temp_path: Path = state["temp_path"]
+    target: Path = state["target"]
+    expected_chunks = set(range(state["total_chunks"]))
+    if state["received"] != expected_chunks:
+        temp_path.unlink(missing_ok=True)
+        missing = sorted(expected_chunks - state["received"])
+        raise DeviceWorkerError(
+            "incomplete_transfer",
+            f"Missing chunks for transfer '{transfer_id}': {missing[:5]}",
+        )
+
+    hasher = hashlib.sha256()
+    actual_size = 0
+    with open(temp_path, "rb") as f:
+        while True:
+            buf = f.read(65536)
+            if not buf:
+                break
+            hasher.update(buf)
+            actual_size += len(buf)
+
+    actual_sha = hasher.hexdigest()
+    if not hmac.compare_digest(actual_sha, state["expected_sha256"]):
+        temp_path.unlink(missing_ok=True)
+        raise DeviceWorkerError(
+            "checksum_mismatch",
+            "SHA-256 verification failed after assembling chunks.",
+        )
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(temp_path), str(target))
+    return {
+        "transfer_id": transfer_id,
+        "saved_path": str(target),
+        "relative_path": str(target.relative_to(state["root"])),
+        "filename": target.name,
+        "size_bytes": actual_size,
+        "sha256": actual_sha,
+    }
+
+
+def _read_chunk_init(payload: dict[str, Any], root: Path) -> dict[str, Any]:
+    raw_path = (
+        payload.get("path")
+        if payload.get("path") is not None
+        else payload.get("file_path", "")
+    )
+    path_str = normalize_worker_path(raw_path, root=root)
+    target = resolve_and_validate_path(path_str, root=root)
+    if target.is_dir():
+        target = _find_latest_matching_file(
+            target,
+            root=root,
+            path_label=path_str,
+            pattern=str(payload.get("pattern") or ""),
+            include_hidden=_coerce_bool(payload.get("include_hidden"), default=False),
+        )
+    if not target.exists():
+        raise DeviceWorkerError("not_found", f"File '{path_str}' does not exist.")
+    if not target.is_file():
+        raise DeviceWorkerError("not_a_file", f"'{path_str}' is not a file.")
+
+    size_bytes = target.stat().st_size
+    if size_bytes > MAX_CHUNKED_TRANSFER_BYTES:
+        raise DeviceWorkerError(
+            "file_too_large",
+            f"File '{path_str}' exceeds {MAX_CHUNKED_TRANSFER_BYTES // (1024 * 1024)} MB limit.",
+        )
+
+    chunk_size = _coerce_int(payload.get("chunk_size"), default=CHUNK_SIZE_BYTES) or CHUNK_SIZE_BYTES
+    chunk_size = max(1024, min(CHUNK_SIZE_BYTES, chunk_size))
+    hasher = hashlib.sha256()
+    with open(target, "rb") as f:
+        while True:
+            buf = f.read(65536)
+            if not buf:
+                break
+            hasher.update(buf)
+
+    total_chunks = max(1, math.ceil(size_bytes / chunk_size)) if size_bytes > 0 else 0
+    mime_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+    return {
+        "filename": target.name,
+        "path": str(target.relative_to(root)),
+        "mime_type": mime_type,
+        "size_bytes": size_bytes,
+        "chunk_size": chunk_size,
+        "total_chunks": total_chunks,
+        "sha256": hasher.hexdigest(),
+    }
+
+
+def _read_chunk_part(payload: dict[str, Any], root: Path) -> dict[str, Any]:
+    raw_path = (
+        payload.get("path")
+        if payload.get("path") is not None
+        else payload.get("file_path", "")
+    )
+    path_str = normalize_worker_path(raw_path, root=root)
+    target = resolve_and_validate_path(path_str, root=root)
+    if not target.is_file():
+        raise DeviceWorkerError("not_found", f"File '{path_str}' does not exist.")
+
+    chunk_index = _coerce_int(payload.get("chunk_index"), default=0) or 0
+    chunk_size = _coerce_int(payload.get("chunk_size"), default=CHUNK_SIZE_BYTES) or CHUNK_SIZE_BYTES
+    chunk_size = max(1024, min(CHUNK_SIZE_BYTES, chunk_size))
+    if chunk_index < 0:
+        raise DeviceWorkerError("invalid_arguments", "chunk_index must be >= 0.")
+
+    with open(target, "rb") as f:
+        f.seek(chunk_index * chunk_size)
+        chunk_bytes = f.read(chunk_size)
+
+    return {
+        "chunk_index": chunk_index,
+        "size_bytes": len(chunk_bytes),
+        "chunk_sha256": hashlib.sha256(chunk_bytes).hexdigest(),
+        "content_base64": base64.b64encode(chunk_bytes).decode("ascii"),
+    }
+
+
+def _open_app(payload: dict[str, Any], root: Path) -> dict[str, Any]:
+    raw_app = str(payload.get("app_name") or "").strip()
+    canonical = _MAC_APP_ALIAS_MAP.get(raw_app.lower())
+    if canonical is None:
+        raise DeviceWorkerError(
+            "permission_denied",
+            f"App '{raw_app}' is not in the macOS allowlist ({', '.join(MAC_ALLOWED_APPS)}).",
+        )
+    try:
+        subprocess.run(["open", "-a", canonical], check=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DeviceWorkerError(
+            "execution_failed", f"Failed to open '{canonical}': {exc!s}"
+        ) from exc
+    return {"status": "launched", "app": canonical}
+
+
+def _media_and_volume(payload: dict[str, Any], root: Path) -> dict[str, Any]:
+    raw_action = str(payload.get("action") or "").strip().lower()
+    action_map = {
+        "volume": "set_volume",
+        "set_volume": "set_volume",
+        "mute": "mute",
+        "unmute": "unmute",
+        "play_pause": "play_pause",
+        "play": "play_pause",
+        "pause": "play_pause",
+        "next": "next",
+        "previous": "previous",
+    }
+    action = action_map.get(raw_action)
+    if action is None:
+        raise DeviceWorkerError(
+            "invalid_arguments",
+            "action must be one of: set_volume, mute, unmute, play_pause, next, previous.",
+        )
+
+    try:
+        if action == "set_volume":
+            level = _coerce_int(payload.get("level"), default=None)
+            if level is None or level < 0 or level > 100:
+                raise DeviceWorkerError(
+                    "invalid_arguments", "Volume level must be an integer between 0 and 100."
+                )
+            subprocess.run(
+                ["osascript", "-e", f"set volume output volume {level}"],
+                check=True,
+                timeout=5,
+            )
+            return {"status": "ok", "action": action, "level": level}
+
+        if action == "mute":
+            subprocess.run(
+                ["osascript", "-e", "set volume with output muted"],
+                check=True,
+                timeout=5,
+            )
+            return {"status": "ok", "action": action}
+
+        if action == "unmute":
+            subprocess.run(
+                ["osascript", "-e", "set volume without output muted"],
+                check=True,
+                timeout=5,
+            )
+            return {"status": "ok", "action": action}
+
+        if action == "play_pause":
+            subprocess.run(
+                [
+                    "osascript",
+                    "-e",
+                    'if application "Spotify" is running then tell application "Spotify" to playpause',
+                    "-e",
+                    'if application "Music" is running then tell application "Music" to playpause',
+                ],
+                check=True,
+                timeout=5,
+            )
+            return {"status": "ok", "action": action}
+
+        track_cmd = "next track" if action == "next" else "previous track"
+        subprocess.run(
+            [
+                "osascript",
+                "-e",
+                f'if application "Spotify" is running then tell application "Spotify" to {track_cmd}',
+                "-e",
+                f'if application "Music" is running then tell application "Music" to {track_cmd}',
+            ],
+            check=True,
+            timeout=5,
+        )
+        return {"status": "ok", "action": action}
+    except DeviceWorkerError:
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DeviceWorkerError(
+            "execution_failed", f"macOS media/volume control failed: {exc!s}"
+        ) from exc
+
+
+def _run_shortcut(payload: dict[str, Any], root: Path) -> dict[str, Any]:
+    shortcut_name = str(payload.get("shortcut_name") or "").strip()
+    if (
+        not shortcut_name
+        or len(shortcut_name) > 120
+        or not re.fullmatch(r"[A-Za-z0-9 _.\-()]+", shortcut_name)
+    ):
+        raise DeviceWorkerError(
+            "invalid_arguments",
+            "Invalid shortcut_name. Use alphanumeric characters, spaces, hyphens, or underscores.",
+        )
+    try:
+        res = subprocess.run(
+            ["shortcuts", "run", shortcut_name],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        return {
+            "status": "executed",
+            "shortcut": shortcut_name,
+            "output": (res.stdout or "").strip(),
+        }
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DeviceWorkerError(
+            "execution_failed", f"Failed to run shortcut '{shortcut_name}': {exc!s}"
+        ) from exc
+
+
+def _capture_screen(payload: dict[str, Any], root: Path) -> dict[str, Any]:
+    ts = int(time.time())
+    fd, tmp_str = tempfile.mkstemp(prefix=f"pixie_screen_{ts}_", suffix=".jpg")
+    os.close(fd)
+    tmp_path = Path(tmp_str)
+    try:
+        subprocess.run(
+            ["screencapture", "-x", "-t", "jpg", str(tmp_path)],
+            check=True,
+            timeout=15,
+        )
+        raw_bytes = tmp_path.read_bytes()
+        if not raw_bytes:
+            raise DeviceWorkerError("execution_failed", "Screenshot capture returned empty image.")
+        return {
+            "filename": f"mac_screen_{ts}.jpg",
+            "mime_type": "image/jpeg",
+            "size_bytes": len(raw_bytes),
+            "content_base64": base64.b64encode(raw_bytes).decode("ascii"),
+        }
+    except DeviceWorkerError:
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DeviceWorkerError(
+            "execution_failed", f"Failed to capture Mac screen: {exc!s}"
+        ) from exc
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 _ACTION_HANDLERS = {
     "list_directory": _list_directory,
     "get_file_metadata": _get_file_metadata,
@@ -899,21 +1425,50 @@ _ACTION_HANDLERS = {
     "create_directory": _create_directory,
     "move_file": _move_file,
     "delete_file": _delete_file,
+    "push_link": _push_link,
+    "sync_clipboard": _sync_clipboard,
+    "write_chunk_init": _write_chunk_init,
+    "write_chunk_part": _write_chunk_part,
+    "write_chunk_commit": _write_chunk_commit,
+    "read_chunk_init": _read_chunk_init,
+    "read_chunk_part": _read_chunk_part,
+    "open_app": _open_app,
+    "media_and_volume": _media_and_volume,
+    "run_shortcut": _run_shortcut,
+    "capture_screen": _capture_screen,
 }
 
 
 def execute_device_action(
-    action: str, payload: dict[str, Any], *, root: Path | None = None
+    action: str,
+    payload: dict[str, Any],
+    *,
+    root: Path | None = None,
+    device_id: str | None = None,
 ) -> Any:
     handler = _ACTION_HANDLERS.get(action)
     if handler is None:
         raise DeviceWorkerError("unsupported_action", f"Unsupported action '{action}'.")
+    if action in _MAC_ONLY_ACTIONS:
+        if device_id is not None and device_id != "mac":
+            raise DeviceWorkerError(
+                "unsupported_platform",
+                f"Action '{action}' is restricted to device_id='mac'.",
+            )
+        if platform.system().lower() != "darwin":
+            raise DeviceWorkerError(
+                "unsupported_platform",
+                f"Action '{action}' requires macOS.",
+            )
     resolved_root = (root or get_device_root()).resolve()
     return handler(payload, resolved_root)
 
 
 def handle_relay_message(
-    raw_message: dict[str, Any], *, root: Path | None = None
+    raw_message: dict[str, Any],
+    *,
+    root: Path | None = None,
+    device_id: str | None = None,
 ) -> dict[str, Any] | None:
     msg_type = str(raw_message.get("type", "")).lower()
     if msg_type == "ping":
@@ -930,7 +1485,7 @@ def handle_relay_message(
         payload = {}
 
     try:
-        data = execute_device_action(action, payload, root=root)
+        data = execute_device_action(action, payload, root=root, device_id=device_id)
         return {
             "type": "response",
             "request_id": request_id,
@@ -1026,10 +1581,15 @@ async def run_worker(
                         continue
                     if str(msg.get("type", "")).lower() == "request":
                         reply = await asyncio.to_thread(
-                            handle_relay_message, msg, root=resolved_root
+                            handle_relay_message,
+                            msg,
+                            root=resolved_root,
+                            device_id=device_id,
                         )
                     else:
-                        reply = handle_relay_message(msg, root=resolved_root)
+                        reply = handle_relay_message(
+                            msg, root=resolved_root, device_id=device_id
+                        )
                     if reply is not None:
                         await socket.send(json.dumps(reply))
         except asyncio.CancelledError:

@@ -339,8 +339,26 @@ class DeviceRelayManager:
         timeout = (
             timeout_seconds if timeout_seconds is not None else self.timeout_seconds
         )
-        request_id = secrets.token_hex(12)
         loop = asyncio.get_running_loop()
+        if conn.loop is not loop:
+            # Bridge coroutines running on a different event loop (e.g., separate ASGI portals)
+            # onto the WebSocket connection's owning event loop.
+            try:
+                future = asyncio.run_coroutine_threadsafe(
+                    self.send_request(norm_id, action, payload, timeout_seconds=timeout),
+                    conn.loop,
+                )
+            except RuntimeError as exc:
+                raise DeviceOfflineError(norm_id) from exc
+            try:
+                return await asyncio.wait_for(
+                    asyncio.wrap_future(future), timeout=timeout + 1.0
+                )
+            except TimeoutError as exc:
+                future.cancel()
+                raise DeviceTimeoutError(norm_id, timeout) from exc
+
+        request_id = secrets.token_hex(12)
         resp_future: asyncio.Future[dict[str, Any]] = loop.create_future()
         conn.pending[request_id] = resp_future
 

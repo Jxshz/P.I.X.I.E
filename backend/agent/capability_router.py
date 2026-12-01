@@ -58,6 +58,15 @@ class CapabilityRouter:
         "set_reminder_recurrence": "reminders",
         # Orchestration
         "execute_action_plan": "orchestration",
+        # Cross-Device Bridge (Part B)
+        "push_link": "device_bridge",
+        "sync_clipboard": "device_bridge",
+        "send_media_chunked": "device_bridge",
+        # Active macOS Control (Part C)
+        "open_mac_app": "mac_control",
+        "mac_media_and_volume": "mac_control",
+        "run_mac_shortcut": "mac_control",
+        "capture_mac_screen": "mac_control",
     }
 
     DOMAIN_KEYWORDS = {
@@ -138,6 +147,39 @@ class CapabilityRouter:
             r"\borchestrat(?:e|ion)\b",
             r"\bstep(?:s)?\b",
             r"\bworkflow\b",
+        ],
+        "device_bridge": [
+            r"\bclipboard\b",
+            r"\bshare\s+link\b",
+            r"\bpush\s+link\b",
+            r"\bopen\s+link\b",
+            r"\bsend\s+video\b",
+            r"\bsend\s+photo\b",
+            r"\bsend\s+media\b",
+            r"\bs23\s*u(?:ltra)?\b",
+            r"\bs24\b",
+            r"\bmac\b",
+            r"\blink\b",
+            r"\burl\b",
+        ],
+        "mac_control": [
+            r"\bopen\s+on\s+mac\b",
+            r"\blaunch\b",
+            r"\bvolume\b",
+            r"\bmute\b",
+            r"\bunmute\b",
+            r"\bplay\b",
+            r"\bpause\b",
+            r"\bscreenshot(?:s)?\b",
+            r"\bshortcut(?:s)?\b",
+            r"\bmac\s+screen\b",
+            r"\bmac\b",
+            r"\bcursor\b",
+            r"\bspotify\b",
+            r"\bmatlab\b",
+            r"\bterminal\b",
+            r"\bsafari\b",
+            r"\bantigravity\b",
         ],
     }
 
