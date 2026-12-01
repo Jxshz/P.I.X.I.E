@@ -1,4 +1,5 @@
 from backend.llm.provider import (
+    DEFAULT_FALLBACK_MODEL,
     DEFAULT_TOOL_USE_FALLBACK_MODEL,
     LLMProvider,
     ProviderRateLimitError,
@@ -9,12 +10,15 @@ from backend.llm.provider import (
     get_shared_governor,
     get_shared_provider,
     get_shared_usage_store,
+    is_rate_limit_or_tpm_error,
     is_tool_use_failed_error,
+    resolve_fallback_model,
     resolve_tool_use_fallback_model,
     unbind_shared_governance,
 )
 
 __all__ = [
+    "DEFAULT_FALLBACK_MODEL",
     "DEFAULT_TOOL_USE_FALLBACK_MODEL",
     "LLMProvider",
     "ProviderRateLimitError",
@@ -25,7 +29,9 @@ __all__ = [
     "get_shared_governor",
     "get_shared_provider",
     "get_shared_usage_store",
+    "is_rate_limit_or_tpm_error",
     "is_tool_use_failed_error",
+    "resolve_fallback_model",
     "resolve_tool_use_fallback_model",
     "unbind_shared_governance",
 ]

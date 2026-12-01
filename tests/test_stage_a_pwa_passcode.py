@@ -420,8 +420,11 @@ def test_frontend_inline_passcode_card_and_no_launch_overlay():
     # Inline chat passcode card in CSS + JS
     assert ".passcode-card" in css
     assert ".lock-storage-btn" in css
+    assert "max-height: 75vh;" in css
+    assert "overscroll-behavior: contain;" in css
     assert "PASSCODE_REQUIRED" in js
     assert "appendStoragePasscodeCard" in js
+    assert "storage-passcode-card" in js
     assert "Unlock & Continue" in js
     assert "X-Pixie-Storage-Unlock" in js
     assert "/api/storage/unlock" in js
@@ -433,3 +436,201 @@ def test_frontend_inline_passcode_card_and_no_launch_overlay():
         ).returncode
         == 0
     )
+
+
+def test_passcode_unlock_no_redundant_llm_or_card_rate_limit_error(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("PIXIE_ALLOWED_FS_ROOT", str(tmp_path))
+    monkeypatch.setenv("PIXIE_PASSCODE_HASH", hash_passcode("2468"))
+    (tmp_path / "shot.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (tmp_path / "readme.txt").write_text("Unlocked secret text.", encoding="utf-8")
+
+    sid = client.post("/sessions", json={"title": "Passcode Optimal"}).json()["id"]
+    target_agent = main_module.session_manager.get_session(sid)
+    assert target_agent.governor.get_status()["governor_status"] == "OPTIMAL"
+
+    # 1. grab_file -> PASSCODE_REQUIRED -> unlock returns attachment with ZERO secondary LLM call
+    target_agent.client.chat.completions.create = AsyncMock(
+        side_effect=[
+            _mock_completion(
+                tool_calls=[_mock_tool_call("tc-grab-unlock", "grab_file", {"path": "shot.png"})]
+            ),
+        ]
+    )
+    r_grab = client.post(
+        "/chat", json={"message": "Grab shot.png from Mac", "session_id": sid}
+    )
+    assert r_grab.status_code == 200
+    d_grab = r_grab.json()
+    assert d_grab["action_required"] == "PASSCODE_REQUIRED"
+    assert target_agent.client.chat.completions.create.call_count == 1
+
+    u_grab = client.post(
+        "/api/storage/unlock",
+        json={
+            "passcode": "2468",
+            "challenge_id": d_grab["challenge_id"],
+            "session_id": sid,
+        },
+    )
+    assert u_grab.status_code == 200
+    u_grab_body = u_grab.json()
+    assert u_grab_body["unlocked"] is True
+    assert u_grab_body["attachments"][0]["filename"] == "shot.png"
+    assert target_agent.client.chat.completions.create.call_count == 1
+
+    # 2. Frontend runtime check: unlocked 429 payload never injects rate-limit error inside .storage-passcode-card
+    node_script = """
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    const vm = require('node:vm');
+
+    function makeElement(tag = 'div', id = '') {
+        const classes = new Set();
+        return {
+            tagName: tag.toUpperCase(),
+            id,
+            value: '',
+            textContent: '',
+            attrs: {},
+            dataset: {},
+            style: {},
+            listeners: {},
+            children: [],
+            parentNode: null,
+            scrollTop: 0,
+            scrollHeight: 0,
+            disabled: false,
+            type: '',
+            placeholder: '',
+            autocomplete: '',
+            classList: {
+                add(...n) { n.forEach(x => classes.add(x)); },
+                remove(...n) { n.forEach(x => classes.delete(x)); },
+                contains(n) { return classes.has(n); },
+                toggle(n, force) {
+                    if (force === true) { classes.add(n); return true; }
+                    if (force === false) { classes.delete(n); return false; }
+                    if (classes.has(n)) { classes.delete(n); return false; }
+                    classes.add(n); return true;
+                },
+            },
+            set className(v) {
+                classes.clear();
+                String(v || '').split(/\\s+/).filter(Boolean).forEach(x => classes.add(x));
+            },
+            get className() {
+                return Array.from(classes).join(' ');
+            },
+            setAttribute(k, v) { this.attrs[k] = String(v); },
+            getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+            removeAttribute(k) { delete this.attrs[k]; },
+            appendChild(c) { if (c) { c.parentNode = this; this.children.push(c); } return c; },
+            prepend(c) { if (c) { c.parentNode = this; this.children.unshift(c); } return c; },
+            remove() {
+                if (this.parentNode && Array.isArray(this.parentNode.children)) {
+                    this.parentNode.children = this.parentNode.children.filter(x => x !== this);
+                    this.parentNode = null;
+                }
+            },
+            querySelector(sel) {
+                if (sel.startsWith('.')) {
+                    const cls = sel.slice(1);
+                    const walk = (n) => {
+                        if (n.classList && n.classList.contains(cls)) return n;
+                        for (const ch of n.children || []) { const r = walk(ch); if (r) return r; }
+                        return null;
+                    };
+                    return walk(this);
+                }
+                return null;
+            },
+            querySelectorAll() { return []; },
+            addEventListener(t, fn) { (this.listeners[t] = this.listeners[t] || []).push(fn); },
+            focus() {},
+            getBoundingClientRect() { return { left: 0, top: 0, width: 220, height: 220 }; },
+            getContext() { return null; },
+        };
+    }
+
+    const els = {};
+    const reg = (id, tag = 'div') => (els[id] = els[id] || makeElement(tag, id));
+    ['chat-box', 'hero-stage', 'hero-greeting', 'initial-greeting', 'agent-status', 'agent-status-pill',
+     'plasma-orb-container', 'plasma-orb-canvas', 'user-input', 'send-btn', 'mic-btn', 'usage-toggle-btn',
+     'usage-dashboard', 'session-sidebar', 'session-list'].forEach(id => reg(id));
+
+    const fetchCalls = [];
+    const fakeFetch = (url, opts = {}) => {
+        const u = String(url);
+        fetchCalls.push(u);
+        if (u.endsWith('/api/storage/unlock')) {
+            return Promise.resolve({
+                ok: false,
+                status: 429,
+                headers: new Headers({ 'X-Pixie-Storage-Unlock': 'tok-ok' }),
+                json: async () => ({
+                    unlocked: true,
+                    token: 'tok-ok',
+                    response: 'Unlocked response.',
+                }),
+            });
+        }
+        return Promise.resolve({ ok: true, status: 200, headers: new Headers(), json: async () => ({}) });
+    };
+
+    const sMap = new Map();
+    const sStore = { getItem: k => sMap.get(k) ?? null, setItem: (k, v) => sMap.set(k, String(v)), removeItem: k => sMap.delete(k) };
+
+    const context = {
+        console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+        requestAnimationFrame: fn => fn(), Headers, AbortController, fetch: fakeFetch,
+        localStorage: sStore, sessionStorage: sStore,
+        navigator: { userAgent: 'Mozilla/5.0' },
+        window: { location: { protocol: 'http:', hostname: '127.0.0.1', origin: 'http://127.0.0.1:8000', port: '8000' }, localStorage: sStore, sessionStorage: sStore, addEventListener: () => {} },
+        document: {
+            readyState: 'complete',
+            body: makeElement('body'),
+            getElementById: id => els[id] || null,
+            createElement: tag => makeElement(tag),
+            querySelectorAll: () => [],
+            addEventListener: () => {},
+        },
+    };
+    vm.createContext(context);
+    vm.runInContext(fs.readFileSync('frontend/app.js', 'utf8'), context);
+    vm.runInContext('VOICE_CONFIG.enabled = false;', context);
+
+    (async () => {
+        const beforeCount = fetchCalls.length;
+        context.handleAssistantResponsePayload({
+            response: 'Passcode required to access mac · grab_file (shot.png).',
+            action_required: 'PASSCODE_REQUIRED',
+            challenge_id: 'ch-1',
+            target_summary: 'mac · grab_file (shot.png)',
+        }, 'sess-1');
+        // No redundant /chat call triggered by passcode prompt
+        assert.equal(fetchCalls.filter(u => u.endsWith('/chat')).length, 0);
+        const card = els['chat-box'].querySelector('.storage-passcode-card');
+        assert.ok(card, 'Expected .storage-passcode-card in chatBox');
+        const input = card.querySelector('.passcode-card-input');
+        const form = card.querySelector('.passcode-card-form');
+        const errorEl = card.querySelector('.passcode-card-error');
+        const statusEl = card.querySelector('.passcode-card-status');
+        input.value = '2468';
+        await form.listeners.submit[0]({ preventDefault() {} });
+        assert.equal(errorEl.textContent, '');
+        assert.ok(errorEl.classList.contains('hidden'));
+        assert.equal(statusEl.textContent, 'Storage unlocked.');
+        assert.ok(!statusEl.classList.contains('hidden'));
+        assert.equal(sStore.getItem('pixie_storage_unlock_token'), 'tok-ok');
+    })().catch(err => { console.error(err); process.exit(1); });
+    """
+    proc = subprocess.run(
+        ["node", "-e", node_script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node script failed:\n{proc.stderr}\n{proc.stdout}"

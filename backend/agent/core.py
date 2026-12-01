@@ -27,7 +27,9 @@ from backend.llm import (
     LLMProvider,
     ProviderRateLimitError,
     get_groq_timeout,
+    is_rate_limit_or_tpm_error,
     is_tool_use_failed_error,
+    resolve_fallback_model,
     resolve_tool_use_fallback_model,
 )
 from backend.llm.provider import extract_retry_after_seconds
@@ -337,6 +339,45 @@ class PendingStorageChallenge:
     created_at: float
     expires_at: float
     session_id: str | None = None
+
+
+def _format_unlocked_tool_fallback(
+    tool_name: str,
+    tool_result_str: str,
+    attachments: list[dict[str, Any]],
+) -> str:
+    """Formats a deterministic user-facing summary after storage unlock when skipping or falling back from LLM."""
+    if attachments:
+        names = ", ".join(str(att.get("filename") or "file") for att in attachments)
+        return f"Ready for download: {names}."
+    try:
+        parsed = json.loads(tool_result_str) if tool_result_str else None
+    except (TypeError, ValueError):
+        parsed = None
+    if isinstance(parsed, dict):
+        if parsed.get("error"):
+            return str(parsed.get("message") or parsed.get("error"))
+        msg = str(parsed.get("message") or "").strip()
+        if msg and not (msg.startswith("{") and msg.endswith("}")):
+            return msg
+        data = parsed.get("data") if isinstance(parsed.get("data"), dict) else parsed
+        if isinstance(data, dict):
+            if "content" in data:
+                path_label = str(data.get("path") or "file")
+                return f"Content of {path_label}:\n{str(data['content'])[:1200]}"
+            entries = data.get("entries")
+            if isinstance(entries, list):
+                names = [
+                    str(e.get("name") or e)
+                    for e in entries[:15]
+                    if isinstance(e, (dict, str))
+                ]
+                return (
+                    f"Found {len(entries)} items: {', '.join(names)}"
+                    if names
+                    else "Directory is empty."
+                )
+    return f"Completed {tool_name}."
 
 
 def _summarize_storage_target(
@@ -1161,7 +1202,10 @@ class AgentCore:
             self._replace_or_append_tool_placeholder(
                 placeholder, pending.tool_call_id, pending.tool_name, tool_result_str
             )
-            return await self._resume_loop(storage_unlock_token=storage_unlock_token)
+            return await self._resume_loop(
+                storage_unlock_token=storage_unlock_token,
+                from_tool_resume=True,
+            )
 
     async def handle_storage_unlock(
         self, challenge_id: str, storage_unlock_token: str
@@ -1237,7 +1281,33 @@ class AgentCore:
             self._replace_or_append_tool_placeholder(
                 placeholder, pending.tool_call_id, pending.tool_name, tool_result_str
             )
-            return await self._resume_loop(storage_unlock_token=storage_unlock_token)
+            if pending.tool_name == "grab_file" and self._pending_turn_attachments:
+                msg = _format_unlocked_tool_fallback(
+                    pending.tool_name, tool_result_str, self._pending_turn_attachments
+                )
+                self.conversation_history.append({"role": "assistant", "content": msg})
+                self._persist_message("assistant", msg)
+                return (
+                    format_display_response(msg),
+                    generate_spoken_response(msg),
+                    None,
+                )
+            try:
+                return await self._resume_loop(
+                    storage_unlock_token=storage_unlock_token,
+                    from_tool_resume=True,
+                )
+            except RateLimitException:
+                msg = _format_unlocked_tool_fallback(
+                    pending.tool_name, tool_result_str, self._pending_turn_attachments
+                )
+                self.conversation_history.append({"role": "assistant", "content": msg})
+                self._persist_message("assistant", msg)
+                return (
+                    format_display_response(msg),
+                    generate_spoken_response(msg),
+                    None,
+                )
 
     async def cancel_storage_challenge(
         self, challenge_id: str
@@ -1406,6 +1476,7 @@ class AgentCore:
         self,
         pending_user_msg_id: str | None = None,
         storage_unlock_token: str | None = None,
+        from_tool_resume: bool = False,
     ) -> tuple[str, str, dict[str, Any] | None]:
         """
         Internal loop to run inference.
@@ -1413,6 +1484,7 @@ class AgentCore:
         max_iterations = 3
         seen_tool_calls: dict[tuple[str, str], str] = {}
         tool_use_retried = False
+        rate_limit_retried = False
         email_tool_attempted = False
         email_greeting_retried = False
         last_user_msg = _get_latest_user_message(self.conversation_history)
@@ -1438,6 +1510,12 @@ class AgentCore:
                 is_allowed, error_msg, reservation = self.governor.preflight(
                     llm_messages, tools=tools
                 )
+                if not is_allowed and tools and (iteration > 0 or from_tool_resume):
+                    is_allowed, error_msg, reservation = self.governor.preflight(
+                        llm_messages, tools=None
+                    )
+                    if is_allowed:
+                        tools = []
             except Exception:
                 if iteration == 0:
                     self._rollback_pending_user_turn(pending_user_msg_id)
@@ -1523,6 +1601,46 @@ class AgentCore:
                             tool_choice=forced_tool_choice,
                             model=retry_model,
                             temperature=0.0,
+                            max_tokens=self.governor.max_completion_tokens,
+                            reservation=retry_reservation,
+                            governor=self.governor,
+                            usage_store=self.usage_store,
+                            client=self.client,
+                        )
+                    elif (
+                        not rate_limit_retried
+                        and is_rate_limit_or_tpm_error(exc)
+                        and not getattr(exc, "fallback_attempted", False)
+                        and not getattr(exc, "from_local_governor", False)
+                    ):
+                        retry_model = resolve_fallback_model(self.model)
+                        if not retry_model or retry_model == self.model:
+                            raise
+                        rate_limit_retried = True
+                        logger.warning(
+                            "Groq 429/TPM rate-limit on model=%s; retrying turn with fallback model=%s",
+                            self.model,
+                            retry_model,
+                        )
+                        (
+                            is_retry_allowed,
+                            retry_err_msg,
+                            retry_reservation,
+                        ) = self.governor.preflight(llm_messages, tools=tools)
+                        if not is_retry_allowed or retry_reservation is None:
+                            self.usage_store.record_rate_limit(retry_model)
+                            raise ProviderRateLimitError(
+                                retry_err_msg,
+                                fallback_attempted=True,
+                                from_local_governor=True,
+                            ) from exc
+                        reservation = retry_reservation
+                        chat_completion = await self.llm_provider.achat_completion(
+                            messages=llm_messages,
+                            tools=tools or None,
+                            tool_choice=forced_tool_choice,
+                            model=retry_model,
+                            temperature=0.7,
                             max_tokens=self.governor.max_completion_tokens,
                             reservation=retry_reservation,
                             governor=self.governor,

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -23,9 +24,17 @@ _shared_usage_store: UsageStore | None = None
 class ProviderRateLimitError(Exception):
     """Raised when the local TokenGovernor or upstream provider rejects a call for rate limiting."""
 
-    def __init__(self, message: str, retry_after: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        retry_after: int | None = None,
+        fallback_attempted: bool = False,
+        from_local_governor: bool = False,
+    ):
         self.message = message
         self.retry_after = retry_after
+        self.fallback_attempted = fallback_attempted
+        self.from_local_governor = from_local_governor
         super().__init__(self.message)
 
 
@@ -139,6 +148,8 @@ def extract_retry_after_seconds(exc: Exception) -> int | None:
 
 
 DEFAULT_TOOL_USE_FALLBACK_MODEL = "llama-3.3-70b-versatile"
+DEFAULT_FALLBACK_MODEL = DEFAULT_TOOL_USE_FALLBACK_MODEL
+_TPM_WORD_PATTERN = re.compile(r"\btpm\b", re.IGNORECASE)
 
 
 def extract_groq_error_details(exc: Exception) -> dict[str, Any]:
@@ -205,14 +216,55 @@ def is_tool_use_failed_error(exc: Exception) -> bool:
     return "tool_use_failed" in combined
 
 
-def resolve_tool_use_fallback_model(active_model: str) -> str:
-    """Returns the fallback model for retrying a Groq tool_use_failed turn."""
+def resolve_fallback_model(active_model: str) -> str:
+    """Returns the configured fallback model for retrying failed or rate-limited turns."""
     configured = os.getenv("GROQ_FALLBACK_MODEL", "").strip()
     if configured:
         return configured
     if active_model and active_model != DEFAULT_TOOL_USE_FALLBACK_MODEL:
         return DEFAULT_TOOL_USE_FALLBACK_MODEL
     return active_model or DEFAULT_TOOL_USE_FALLBACK_MODEL
+
+
+def resolve_tool_use_fallback_model(active_model: str) -> str:
+    """Returns the fallback model for retrying a Groq tool_use_failed turn."""
+    return resolve_fallback_model(active_model)
+
+
+def is_rate_limit_or_tpm_error(exc: Exception) -> bool:
+    """Returns True when Groq returned HTTP 429 or a per-minute token (TPM) rate-limit error."""
+    if isinstance(exc, groq.RateLimitError):
+        return True
+    if isinstance(exc, ProviderRateLimitError):
+        return not getattr(exc, "from_local_governor", False)
+    details = extract_groq_error_details(exc)
+    status_code = details.get("status_code")
+    if status_code == 429:
+        return True
+    code = str(details.get("code") or "").strip().lower()
+    err_type = str(details.get("type") or "").strip().lower()
+    if code in {
+        "rate_limit_exceeded",
+        "tokens_per_minute",
+        "tpm_limit_exceeded",
+        "requests_per_minute",
+    }:
+        return True
+    combined = f"{details.get('message') or ''} {exc!s}".lower()
+    if status_code in (413, 429, None):
+        if (
+            "rate limit" in combined
+            or "rate_limit_exceeded" in combined
+            or "tokens per minute" in combined
+            or "too many requests" in combined
+            or _TPM_WORD_PATTERN.search(combined)
+            or (
+                status_code == 413
+                and (("limit" in combined and "requested" in combined) or err_type == "tokens")
+            )
+        ):
+            return True
+    return False
 
 
 def _log_bad_request(exc: Exception, model_name: str) -> None:
@@ -344,7 +396,7 @@ class LLMProvider:
             allowed, err_msg, reservation = gov.preflight(messages, tools=tools)
             if not allowed or reservation is None:
                 store.record_rate_limit(active_model)
-                raise ProviderRateLimitError(err_msg)
+                raise ProviderRateLimitError(err_msg, from_local_governor=True)
 
         active_client = client or self._async_client
         if active_client is None:
@@ -364,6 +416,7 @@ class LLMProvider:
             kwargs["tool_choice"] = tool_choice if tool_choice is not None else "auto"
 
         attempt = 0
+        fallback_attempted = False
         while True:
             try:
                 coro = active_client.chat.completions.create(**kwargs)
@@ -372,15 +425,31 @@ class LLMProvider:
                     gov, store, reservation, active_model, completion
                 )
                 return completion
-            except groq.RateLimitError as exc:
-                gov.record_usage(reservation, failed=True)
-                store.record_rate_limit(active_model)
-                retry_after = extract_retry_after_seconds(exc)
-                raise ProviderRateLimitError(
-                    "Sir, my AI provider rate limit has been reached. Please give me a moment.",
-                    retry_after=retry_after,
-                ) from exc
             except Exception as exc:
+                if is_rate_limit_or_tpm_error(exc):
+                    fallback_model = resolve_fallback_model(active_model)
+                    if (
+                        not fallback_attempted
+                        and fallback_model
+                        and fallback_model != active_model
+                    ):
+                        logger.warning(
+                            "Groq 429/TPM rate-limit on model=%s; immediately retrying with fallback model=%s",
+                            active_model,
+                            fallback_model,
+                        )
+                        fallback_attempted = True
+                        active_model = fallback_model
+                        kwargs["model"] = fallback_model
+                        continue
+                    gov.record_usage(reservation, failed=True)
+                    store.record_rate_limit(active_model)
+                    retry_after = extract_retry_after_seconds(exc)
+                    raise ProviderRateLimitError(
+                        "Sir, my AI provider rate limit has been reached. Please give me a moment.",
+                        retry_after=retry_after,
+                        fallback_attempted=fallback_attempted,
+                    ) from exc
                 _log_bad_request(exc, active_model)
                 if is_transient_network_error(exc) and attempt < self.max_retries:
                     attempt += 1
@@ -420,7 +489,7 @@ class LLMProvider:
         allowed, err_msg, reservation = gov.preflight(messages)
         if not allowed or reservation is None:
             store.record_rate_limit(active_model)
-            raise ProviderRateLimitError(err_msg)
+            raise ProviderRateLimitError(err_msg, from_local_governor=True)
 
         factory = client_factory or Groq
         kwargs = {
@@ -432,6 +501,7 @@ class LLMProvider:
         }
 
         attempt = 0
+        fallback_attempted = False
         while True:
             try:
                 active_client = (
@@ -447,15 +517,31 @@ class LLMProvider:
                 return json.loads(response_text)
             except json.JSONDecodeError:
                 raise
-            except groq.RateLimitError as exc:
-                gov.record_usage(reservation, failed=True)
-                store.record_rate_limit(active_model)
-                retry_after = extract_retry_after_seconds(exc)
-                raise ProviderRateLimitError(
-                    "Rate limit reached during model analysis. Please try again in a moment.",
-                    retry_after=retry_after,
-                ) from exc
             except Exception as exc:
+                if is_rate_limit_or_tpm_error(exc):
+                    fallback_model = resolve_fallback_model(active_model)
+                    if (
+                        not fallback_attempted
+                        and fallback_model
+                        and fallback_model != active_model
+                    ):
+                        logger.warning(
+                            "Groq 429/TPM rate-limit on model=%s during JSON call; immediately retrying with fallback model=%s",
+                            active_model,
+                            fallback_model,
+                        )
+                        fallback_attempted = True
+                        active_model = fallback_model
+                        kwargs["model"] = fallback_model
+                        continue
+                    gov.record_usage(reservation, failed=True)
+                    store.record_rate_limit(active_model)
+                    retry_after = extract_retry_after_seconds(exc)
+                    raise ProviderRateLimitError(
+                        "Rate limit reached during model analysis. Please try again in a moment.",
+                        retry_after=retry_after,
+                        fallback_attempted=fallback_attempted,
+                    ) from exc
                 _log_bad_request(exc, active_model)
                 if is_transient_network_error(exc) and attempt < self.max_retries:
                     attempt += 1

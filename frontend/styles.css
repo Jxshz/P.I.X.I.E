@@ -957,13 +957,16 @@ body[data-state="SPEAKING"] .icon-stop {
 }
 
 /* 13. Usage Dashboard (Floating Monochrome Popover / Drawer) */
-.usage-dashboard {
+#usage-dashboard,
+.usage-dashboard,
+.usage-popover {
     position: absolute;
     top: 64px;
     right: 16px;
     width: min(370px, calc(100vw - 32px));
-    max-height: 70vh;
+    max-height: 75vh;
     overflow-y: auto;
+    overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
     padding: 1.15rem 1.25rem;
     display: flex;
@@ -978,6 +981,7 @@ body[data-state="SPEAKING"] .icon-stop {
 
 .dashboard-header {
     display: flex;
+    flex-shrink: 0;
     justify-content: space-between;
     align-items: center;
     gap: 0.75rem;
@@ -1062,6 +1066,7 @@ body[data-state="SPEAKING"] .icon-stop {
 .dashboard-content {
     display: flex;
     flex-direction: column;
+    flex-shrink: 0;
     gap: 1.15rem;
     max-width: 100%;
 }

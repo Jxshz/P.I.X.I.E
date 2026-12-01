@@ -375,3 +375,146 @@ async def test_agent_auto_recovers_once_from_tool_use_failed(
     disp2, _, _ = await agent2.process_intent("Grab the latest photo")
     assert agent2.client.chat.completions.create.call_count == 2
     assert disp2 == "Error connecting to Groq API: AI provider returned an error (status 400)."
+
+
+def _make_rate_limit_error(
+    status_code: int = 429,
+    code: str = "rate_limit_exceeded",
+    message: str = (
+        "Rate limit reached for model openai/gpt-oss-120b on tokens per minute (TPM): "
+        "Limit 8000, Requested 8450, Used 0."
+    ),
+) -> Exception:
+    payload = {
+        "error": {
+            "message": message,
+            "type": "tokens",
+            "code": code,
+        }
+    }
+    req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    resp = httpx.Response(status_code, request=req, json=payload, headers={"Retry-After": "12"})
+    if status_code == 429:
+        return groq.RateLimitError("Error code: 429", response=resp, body=payload)
+    return groq.APIStatusError(f"Error code: {status_code}", response=resp, body=payload)
+
+
+@pytest.mark.asyncio
+async def test_provider_auto_falls_back_on_groq_429_and_tpm_errors(tmp_path):
+    from backend.agent.token_governor import TokenGovernor
+    from backend.llm import ProviderRateLimitError
+
+    gov = TokenGovernor()
+    store = UsageStore(db_path=str(tmp_path / "usage.db"))
+    try:
+        provider = LLMProvider(
+            governor=gov,
+            usage_store=store,
+            model="openai/gpt-oss-120b",
+            timeout=5.0,
+            max_retries=1,
+            retry_base_delay=0.0,
+        )
+        client = MagicMock()
+        client.chat.completions.create = AsyncMock(
+            side_effect=[
+                _make_rate_limit_error(status_code=429),
+                _make_completion("Fallback succeeded", prompt_tokens=30, total_tokens=70),
+            ]
+        )
+
+        comp = await provider.achat_completion(
+            messages=[{"role": "user", "content": "Hello"}],
+            client=client,
+        )
+        assert comp.choices[0].message.content == "Fallback succeeded"
+        assert client.chat.completions.create.call_count == 2
+        assert client.chat.completions.create.call_args_list[0].kwargs["model"] == "openai/gpt-oss-120b"
+        assert client.chat.completions.create.call_args_list[1].kwargs["model"] == "llama-3.3-70b-versatile"
+        assert gov.get_status()["governor_status"] == "OPTIMAL"
+        assert store.get_daily_history(days=1)["days"][0]["rate_limit_blocks"] == 0
+
+        # HTTP 413 TPM single-turn limit error also falls back immediately
+        client.chat.completions.create = AsyncMock(
+            side_effect=[
+                _make_rate_limit_error(status_code=413),
+                _make_completion("Recovered from 413 TPM", prompt_tokens=20, total_tokens=50),
+            ]
+        )
+        comp2 = await provider.achat_completion(
+            messages=[{"role": "user", "content": "Grab photo"}],
+            client=client,
+        )
+        assert comp2.choices[0].message.content == "Recovered from 413 TPM"
+        assert client.chat.completions.create.call_args_list[1].kwargs["model"] == "llama-3.3-70b-versatile"
+
+        # When BOTH primary and fallback return 429, raise ProviderRateLimitError
+        client.chat.completions.create = AsyncMock(
+            side_effect=[
+                _make_rate_limit_error(status_code=429),
+                _make_rate_limit_error(status_code=429),
+            ]
+        )
+        with pytest.raises(ProviderRateLimitError) as exc_info:
+            await provider.achat_completion(
+                messages=[{"role": "user", "content": "Still limited"}],
+                client=client,
+            )
+        assert exc_info.value.fallback_attempted is True
+        assert exc_info.value.retry_after == 12
+        assert client.chat.completions.create.call_count == 2
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_retries_with_fallback_model_on_429_before_rate_limit_error(
+    tmp_path, monkeypatch
+):
+    from backend.agent.core import AgentCore
+
+    monkeypatch.setenv("PIXIE_ALLOWED_FS_ROOT", str(tmp_path))
+    monkeypatch.delenv("PIXIE_PASSCODE_HASH", raising=False)
+    monkeypatch.delenv("PIXIE_PASSCODE", raising=False)
+    cam = tmp_path / "DCIM" / "Camera"
+    cam.mkdir(parents=True)
+    (cam / "IMG_777.jpg").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    agent = AgentCore(enable_memory=False)
+    agent.model = "openai/gpt-oss-120b"
+    agent.governor.tpm_limit = 8000
+
+    tc = MagicMock()
+    tc.id = "tc-tpm-1"
+    tc.function = MagicMock()
+    tc.function.name = "grab_file"
+    tc.function.arguments = json.dumps({"path": "DCIM/Camera", "latest": True})
+
+    tool_comp = MagicMock()
+    tool_msg = MagicMock()
+    tool_msg.content = None
+    tool_msg.tool_calls = [tc]
+    tool_comp.choices = [MagicMock(message=tool_msg)]
+    tool_comp.usage = MagicMock(prompt_tokens=3000, total_tokens=3500)
+
+    final_comp = _make_completion("Grabbed IMG_777.jpg.", prompt_tokens=3100, total_tokens=3400)
+
+    agent.client.chat.completions.create = AsyncMock(
+        side_effect=[
+            _make_rate_limit_error(status_code=429),
+            tool_comp,
+            _make_rate_limit_error(status_code=429),
+            final_comp,
+        ]
+    )
+
+    disp, _, action = await agent.process_intent("Grab the latest photo from DCIM/Camera")
+    assert action is None
+    assert "IMG_777.jpg" in disp
+    assert "short-term processing limit" not in disp.lower()
+    assert agent.client.chat.completions.create.call_count == 4
+    assert agent.client.chat.completions.create.call_args_list[0].kwargs["model"] == "openai/gpt-oss-120b"
+    assert agent.client.chat.completions.create.call_args_list[1].kwargs["model"] == "llama-3.3-70b-versatile"
+    assert agent.client.chat.completions.create.call_args_list[2].kwargs["model"] == "openai/gpt-oss-120b"
+    assert agent.client.chat.completions.create.call_args_list[3].kwargs["model"] == "llama-3.3-70b-versatile"
+    assert agent.governor.get_status()["governor_status"] == "OPTIMAL"

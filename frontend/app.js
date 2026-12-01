@@ -2916,7 +2916,7 @@ function appendStoragePasscodeCard(challengeData, targetSessionId = currentSessi
     msgDiv.classList.add('message', 'system-msg');
 
     const contentDiv = document.createElement('div');
-    contentDiv.classList.add('message-content', 'confirmation-card', 'passcode-card');
+    contentDiv.classList.add('message-content', 'confirmation-card', 'passcode-card', 'storage-passcode-card');
 
     const title = document.createElement('p');
     title.className = 'passcode-card-title';
@@ -3015,7 +3015,7 @@ function appendStoragePasscodeCard(challengeData, targetSessionId = currentSessi
                 resData = null;
             }
 
-            if (!res.ok) {
+            if (!res.ok && !(resData && resData.unlocked)) {
                 const detail = (resData && (resData.detail || resData.response)) || (
                     res.status === 429
                         ? 'Too many failed passcode attempts. Try again later.'
@@ -3040,6 +3040,10 @@ function appendStoragePasscodeCard(challengeData, targetSessionId = currentSessi
             statusEl.classList.remove('hidden');
 
             if (resData) {
+                const activeContent = getAssistantContent(activeAssistantTurn);
+                if (activeContent && String(activeContent.textContent || '').trim()) {
+                    prepareAssistantTurn('PROCESSING');
+                }
                 handleAssistantResponsePayload(resData, targetSessionId);
             } else {
                 setStatus('IDLE');
