@@ -348,43 +348,45 @@ const VOICE_CONFIG = {
     lang: 'en-GB',
     pitch: 1.0,
     rate: 1.12,
-    neuralVoice: 'en-GB-SoniaNeural',
-    secondaryNeuralVoice: 'en-US-JennyNeural',
+    neuralVoice: 'en-GB-RyanNeural',
     neuralRate: '+12%',
     audioPlaybackRate: 1.0,
-    ttsTimeoutMs: 1500,
-    ttsRetryCount: 0,
+    ttsTimeoutMs: 8000,
+    ttsRetryCount: 1,
     voiceWaitTimeoutMs: 300,
     preferredVoices: [
-        'Google UK English Female',
+        'Ryan',
+        'Daniel',
+        'Google UK English Male',
+        'George',
+        'Arthur',
+        'Google UK English',
         'Sonia',
         'Libby',
+        'Google UK English Female',
+        'Andrew',
+        'Aria',
+        'Jenny',
         'Samantha',
         'Victoria',
-        'Jenny',
-        'Aria',
-        'Google UK English',
         'Google US English'
     ],
     qualityKeywords: ['Natural', 'Neural', 'Enhanced', 'Premium']
 };
 
-const FEMALE_PRIORITY_VOICES = [
-    'Google UK English Female',
-    'Sonia',
-    'Libby',
-    'Samantha',
-    'Victoria',
-    'Jenny',
-    'Aria'
-];
+const SUPPORTED_VOICE_FALLBACKS = {
+    'en-GB-RyanNeural': ['Ryan', 'Daniel', 'Google UK English Male', 'George', 'Arthur', 'Google UK English'],
+    'en-GB-SoniaNeural': ['Sonia', 'Libby', 'Google UK English Female', 'Google UK English'],
+    'en-US-AndrewNeural': ['Andrew', 'Guy', 'Alex', 'Google US English'],
+    'en-US-AriaNeural': ['Aria', 'Jenny', 'Samantha', 'Victoria', 'Google US English']
+};
 
-const EXCLUDED_MALE_VOICE_PATTERN = /\b(?:ryan|daniel|andrew|guy|male)\b/i;
-
-function isExcludedMaleVoice(voice) {
-    if (!voice || !voice.name) return false;
-    return EXCLUDED_MALE_VOICE_PATTERN.test(String(voice.name));
-}
+const VOICE_PROFILE_LABELS = {
+    'en-GB-RyanNeural': 'RYAN (UK)',
+    'en-GB-SoniaNeural': 'SONIA (UK)',
+    'en-US-AndrewNeural': 'ANDREW (US)',
+    'en-US-AriaNeural': 'ARIA (US)'
+};
 
 function clampSpeechRate(rate, fallback = 1.12) {
     const numeric = Number(rate);
@@ -435,12 +437,16 @@ function isVoiceAvailable(voice, voices) {
 
 function pickQualityOrFirst(candidates) {
     if (!candidates || !candidates.length) return null;
-    const enhanced = candidates.find(v =>
+    const sorted = [...candidates].sort((a, b) =>
+        String(a.name || '').localeCompare(String(b.name || '')) ||
+        String(a.voiceURI || '').localeCompare(String(b.voiceURI || ''))
+    );
+    const enhanced = sorted.find(v =>
         VOICE_CONFIG.qualityKeywords.some(kw =>
             (v.name || '').toLowerCase().includes(kw.toLowerCase())
         )
     );
-    return enhanced || candidates[0];
+    return enhanced || sorted[0];
 }
 
 function matchPreferredInPool(pool, names) {
@@ -456,10 +462,8 @@ function matchPreferredInPool(pool, names) {
 
 function selectPreferredWebSpeechVoice(voices) {
     if (!voices || !voices.length) return null;
-    const femaleSafeVoices = voices.filter(v => !isExcludedMaleVoice(v));
-    if (!femaleSafeVoices.length) return null;
 
-    const englishVoices = femaleSafeVoices.filter(v => {
+    const englishVoices = voices.filter(v => {
         const normLang = normalizeVoiceLang(v.lang);
         return (
             normLang.startsWith('en') ||
@@ -469,44 +473,41 @@ function selectPreferredWebSpeechVoice(voices) {
                 ))
         );
     });
-    const pool = englishVoices.length ? englishVoices : femaleSafeVoices;
+    const pool = englishVoices.length ? englishVoices : voices;
 
-    // 1. Strictly prioritize female voices across Android/iOS/macOS
-    const primaryMatch = matchPreferredInPool(pool, FEMALE_PRIORITY_VOICES);
-    if (primaryMatch) return primaryMatch;
+    const lockedId = VOICE_CONFIG.neuralVoice || 'en-GB-RyanNeural';
+    const profilePriority = SUPPORTED_VOICE_FALLBACKS[lockedId] || SUPPORTED_VOICE_FALLBACKS['en-GB-RyanNeural'];
+    const wantsUsLocale = lockedId.startsWith('en-US-');
 
-    // 2. en-GB female-safe locale voices
-    const enGbVoices = pool.filter(v => {
+    // 1. Deterministic match for the currently locked neural voice profile
+    const profileMatch = matchPreferredInPool(pool, profilePriority);
+    if (profileMatch) return profileMatch;
+
+    // 2. Locale-matched deterministic fallback (prefer en-GB by default, or en-US if US voice is locked)
+    const primaryLocale = wantsUsLocale ? 'en-us' : 'en-gb';
+    const secondaryLocale = wantsUsLocale ? 'en-gb' : 'en-us';
+
+    const primaryLocaleVoices = pool.filter(v => {
         const normLang = normalizeVoiceLang(v.lang);
-        return normLang === 'en-gb' || normLang.startsWith('en-gb-');
+        return normLang === primaryLocale || normLang.startsWith(`${primaryLocale}-`);
     });
-    if (enGbVoices.length) {
-        return (
-            matchPreferredInPool(enGbVoices, ['Google UK English Female', 'Sonia', 'Libby', 'Google UK English']) ||
-            pickQualityOrFirst(enGbVoices)
-        );
+    if (primaryLocaleVoices.length) {
+        return pickQualityOrFirst(primaryLocaleVoices);
     }
 
-    // 3. en-US female-safe locale voices
-    const enUsVoices = pool.filter(v => {
+    const secondaryLocaleVoices = pool.filter(v => {
         const normLang = normalizeVoiceLang(v.lang);
-        return normLang === 'en-us' || normLang.startsWith('en-us-');
+        return normLang === secondaryLocale || normLang.startsWith(`${secondaryLocale}-`);
     });
-    if (enUsVoices.length) {
-        return (
-            matchPreferredInPool(enUsVoices, ['Samantha', 'Victoria', 'Jenny', 'Aria', 'Google US English']) ||
-            pickQualityOrFirst(enUsVoices)
-        );
+    if (secondaryLocaleVoices.length) {
+        return pickQualityOrFirst(secondaryLocaleVoices);
     }
 
-    // 4. Remaining named/natural female-safe English voices
+    // 3. Remaining named/natural English voices (sorted deterministically)
     const namedFallback = matchPreferredInPool(pool, VOICE_CONFIG.preferredVoices);
     if (namedFallback) return namedFallback;
 
-    const neuralOrEnhanced = pickQualityOrFirst(pool);
-    if (neuralOrEnhanced) return neuralOrEnhanced;
-
-    return englishVoices[0] || femaleSafeVoices[0];
+    return pickQualityOrFirst(pool);
 }
 
 function loadVoices(forceReselect = false) {
@@ -2060,9 +2061,9 @@ async function requestNeuralTtsOnce(text, requestId, timeoutMs) {
 }
 
 async function fetchNeuralTtsBlobWithRetry(text, requestId) {
-    const timeoutMs = VOICE_CONFIG.ttsTimeoutMs || 1500;
+    const timeoutMs = VOICE_CONFIG.ttsTimeoutMs || 8000;
     const retryCount =
-        VOICE_CONFIG.ttsRetryCount !== undefined ? Number(VOICE_CONFIG.ttsRetryCount) : 0;
+        VOICE_CONFIG.ttsRetryCount !== undefined ? Number(VOICE_CONFIG.ttsRetryCount) : 1;
     const maxAttempts = 1 + Math.max(0, Number.isFinite(retryCount) ? retryCount : 0);
     let lastError = null;
 
@@ -2080,7 +2081,64 @@ async function fetchNeuralTtsBlobWithRetry(text, requestId) {
     return { aborted: false, blob: null, error: lastError };
 }
 
+function syncVoiceProfileUI(activeVoice = VOICE_CONFIG.neuralVoice) {
+    const selectEl = document.getElementById('voice-profile-select');
+    const statusEl = document.getElementById('voice-profile-status');
+    const chosen = activeVoice || VOICE_CONFIG.neuralVoice || 'en-GB-RyanNeural';
+    if (selectEl && selectEl.value !== chosen) {
+        selectEl.value = chosen;
+    }
+    if (statusEl) {
+        statusEl.textContent = VOICE_PROFILE_LABELS[chosen] || chosen.toUpperCase();
+    }
+}
+
+async function fetchTtsVoices() {
+    try {
+        const res = await apiFetch(`${API_BASE}/api/tts/voices`, {}, false);
+        if (!res.ok) return null;
+        const data = await res.json();
+        if (data && typeof data.active_voice === 'string' && data.active_voice.trim()) {
+            VOICE_CONFIG.neuralVoice = data.active_voice.trim();
+            VOICE_CONFIG.lang = VOICE_CONFIG.neuralVoice.startsWith('en-US-') ? 'en-US' : 'en-GB';
+            selectedVoice = null;
+            loadVoices(true);
+            syncVoiceProfileUI(VOICE_CONFIG.neuralVoice);
+        }
+        return data;
+    } catch (_) {
+        return null;
+    }
+}
+
+async function setGlobalTtsVoice(voiceId) {
+    const chosen = String(voiceId || '').trim();
+    if (!chosen) return false;
+    try {
+        const res = await apiFetch(`${API_BASE}/api/tts/voices`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ voice: chosen })
+        });
+        if (!res.ok) {
+            syncVoiceProfileUI(VOICE_CONFIG.neuralVoice);
+            return false;
+        }
+        const data = await res.json();
+        VOICE_CONFIG.neuralVoice = (data && data.active_voice) || chosen;
+        VOICE_CONFIG.lang = VOICE_CONFIG.neuralVoice.startsWith('en-US-') ? 'en-US' : 'en-GB';
+        selectedVoice = null;
+        loadVoices(true);
+        syncVoiceProfileUI(VOICE_CONFIG.neuralVoice);
+        return true;
+    } catch (_) {
+        syncVoiceProfileUI(VOICE_CONFIG.neuralVoice);
+        return false;
+    }
+}
+
 async function prewarmNeuralTts() {
+    await fetchTtsVoices();
     try {
         await apiFetch(
             `${API_BASE}/api/tts`,
@@ -2123,12 +2181,6 @@ async function speakText(text, options = {}) {
     stopSpeaking(null);
     const requestId = activeTtsRequestId;
     setStatus('SPEAKING');
-
-    // If session has already locked into webspeech, bypass neural endpoint directly
-    if (sessionTtsMode === 'webspeech') {
-        await speakWithWebSpeech(text, requestId, { onPlaybackStart: notifyPlaybackStart });
-        return;
-    }
 
     try {
         const ttsResult = await fetchNeuralTtsBlobWithRetry(text, requestId);
@@ -2229,7 +2281,6 @@ async function speakText(text, options = {}) {
             return;
         }
         console.warn('Edge-TTS playback failed, falling back to browser speech:', err);
-        sessionTtsMode = 'webspeech';
         await speakWithWebSpeech(text, requestId, { onPlaybackStart: notifyPlaybackStart });
     }
 }
@@ -4085,6 +4136,7 @@ function setUsagePopoverVisible(visible) {
         }
         usageDashboard.classList.remove('hidden');
         updateDashboard();
+        fetchTtsVoices();
         if (dashboardInterval) clearInterval(dashboardInterval);
         dashboardInterval = setInterval(updateDashboard, 5000);
     } else {
@@ -4575,6 +4627,21 @@ async function handleLockStorage() {
 if (lockStorageBtn) {
     lockStorageBtn.addEventListener('click', handleLockStorage);
 }
+
+const voiceProfileSelect = document.getElementById('voice-profile-select');
+const voicePreviewBtn = document.getElementById('voice-preview-btn');
+if (voiceProfileSelect && typeof voiceProfileSelect.addEventListener === 'function') {
+    voiceProfileSelect.addEventListener('change', (e) => {
+        const chosen = e && e.target ? e.target.value : voiceProfileSelect.value;
+        setGlobalTtsVoice(chosen);
+    });
+}
+if (voicePreviewBtn && typeof voicePreviewBtn.addEventListener === 'function') {
+    voicePreviewBtn.addEventListener('click', () => {
+        speakText('P.I.X.I.E. neural voice locked across all devices.');
+    });
+}
+syncVoiceProfileUI(VOICE_CONFIG.neuralVoice);
 
 if ('serviceWorker' in navigator && !isTauriEnv && window.isSecureContext) {
     window.addEventListener('load', () => {

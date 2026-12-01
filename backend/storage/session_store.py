@@ -91,6 +91,15 @@ class SessionStore:
             )
 
             conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_session_timestamp ON messages(session_id, timestamp)"
             )
             conn.execute(
@@ -371,6 +380,32 @@ class SessionStore:
                 (session_id,),
             )
             return [dict(row) for row in cursor.fetchall()]
+
+    def get_setting(self, key: str) -> str | None:
+        """Retrieves a persisted global setting value by key."""
+        with self._lock:
+            conn = self._get_connection()
+            cursor = conn.execute(
+                "SELECT value FROM settings WHERE key = ?",
+                (key,),
+            )
+            row = cursor.fetchone()
+            return str(row["value"]) if row else None
+
+    def set_setting(self, key: str, value: str) -> None:
+        """Persists a global setting key-value pair atomically."""
+        with self._lock:
+            conn = self._get_connection()
+            now = time.time()
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, value, now),
+            )
+            conn.commit()
 
     def close(self):
         """Closes connections cleanly."""

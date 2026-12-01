@@ -31,6 +31,6 @@ services:
         sync: false
       # Neural TTS voice & rate defaults (Edge-TTS)
       - key: PIXIE_TTS_VOICE
-        value: "en-GB-SoniaNeural"
+        value: "en-GB-RyanNeural"
       - key: PIXIE_TTS_RATE
         value: "+12%"

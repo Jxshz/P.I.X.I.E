@@ -430,7 +430,7 @@ vm.runInContext(fs.readFileSync('frontend/app.js', 'utf8'), context);
 
 (async () => {
     const voiceCfg = vm.runInContext('VOICE_CONFIG', context);
-    assert.equal(voiceCfg.ttsTimeoutMs, 1500);
+    assert.equal(voiceCfg.ttsTimeoutMs, 8000);
     assert.equal(voiceCfg.voiceWaitTimeoutMs, 300);
 
     // Verify waitForVoices caps at 300ms when voiceschanged never fires

@@ -6,7 +6,9 @@ import io
 import os
 import re
 import sqlite3
+import threading
 import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
@@ -302,12 +304,48 @@ class StorageCancelRequest(BaseModel):
     session_id: str | None = None
 
 
-DEFAULT_TTS_VOICE = "en-GB-SoniaNeural"
-SECONDARY_TTS_VOICE = "en-US-JennyNeural"
+DEFAULT_TTS_VOICE = "en-GB-RyanNeural"
 DEFAULT_TTS_RATE = "+12%"
 MAX_TTS_CHARS = 1200
-TTS_SYNTHESIS_MAX_ATTEMPTS = 2
-TTS_RETRY_DELAY_SECONDS = 0.1
+TTS_SYNTHESIS_MAX_ATTEMPTS = 3
+TTS_SYNTHESIS_TIMEOUT_SECONDS = 8.0
+TTS_RETRY_DELAY_SECONDS = 0.15
+TTS_SETTING_KEY = "tts_voice"
+_TTS_CACHE_MAX_CHARS = 240
+_TTS_CACHE_MAX_ENTRIES = 128
+
+SUPPORTED_TTS_VOICES: tuple[dict[str, str], ...] = (
+    {
+        "id": "en-GB-RyanNeural",
+        "label": "Ryan (UK)",
+        "locale": "en-GB",
+        "gender": "Male",
+    },
+    {
+        "id": "en-GB-SoniaNeural",
+        "label": "Sonia (UK)",
+        "locale": "en-GB",
+        "gender": "Female",
+    },
+    {
+        "id": "en-US-AndrewNeural",
+        "label": "Andrew (US)",
+        "locale": "en-US",
+        "gender": "Male",
+    },
+    {
+        "id": "en-US-AriaNeural",
+        "label": "Aria (US)",
+        "locale": "en-US",
+        "gender": "Female",
+    },
+)
+SUPPORTED_TTS_VOICE_IDS: frozenset[str] = frozenset(
+    v["id"] for v in SUPPORTED_TTS_VOICES
+)
+
+_tts_audio_cache: OrderedDict[tuple[int, str, str, str], bytes] = OrderedDict()
+_tts_cache_lock = threading.Lock()
 
 
 def _clamp_tts_rate(raw_rate: str | None, fallback: str = DEFAULT_TTS_RATE) -> str:
@@ -326,6 +364,11 @@ class TTSRequest(BaseModel):
     text: str
     voice: str | None = None
     rate: str | None = None
+    persist: bool = False
+
+
+class TTSVoiceSelectRequest(BaseModel):
+    voice: str
 
 
 class SessionResponse(BaseModel):
@@ -561,38 +604,82 @@ def _prepare_tts_text(raw_text: str) -> str:
     return capped
 
 
+def _validate_tts_voice(raw_voice: str | None) -> str:
+    candidate = (raw_voice or "").strip()
+    if candidate not in SUPPORTED_TTS_VOICE_IDS:
+        allowed = ", ".join(sorted(SUPPORTED_TTS_VOICE_IDS))
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported TTS voice '{candidate}'. Supported voices: {allowed}.",
+        )
+    return candidate
+
+
+def _resolve_active_tts_voice() -> str:
+    store = getattr(session_manager, "session_store", None)
+    if store is not None and hasattr(store, "get_setting"):
+        try:
+            persisted = (store.get_setting(TTS_SETTING_KEY) or "").strip()
+            if persisted in SUPPORTED_TTS_VOICE_IDS:
+                return persisted
+        except Exception:
+            pass
+    env_voice = os.getenv("PIXIE_TTS_VOICE", "").strip()
+    if env_voice in SUPPORTED_TTS_VOICE_IDS:
+        return env_voice
+    return DEFAULT_TTS_VOICE
+
+
+async def _collect_edge_tts_stream(
+    spoken_text: str, voice: str, rate: str
+) -> bytes:
+    audio_buffer = io.BytesIO()
+    communicate = edge_tts.Communicate(
+        text=spoken_text,
+        voice=voice,
+        rate=rate,
+    )
+    async for chunk in communicate.stream():
+        if isinstance(chunk, dict) and chunk.get("type") == "audio":
+            data = chunk.get("data")
+            if data:
+                audio_buffer.write(data)
+    return audio_buffer.getvalue()
+
+
 async def _synthesize_edge_tts_audio(
     spoken_text: str,
     voice: str,
     rate: str,
     max_attempts: int = TTS_SYNTHESIS_MAX_ATTEMPTS,
-    fallback_voice: str | None = None,
+    timeout_seconds: float = TTS_SYNTHESIS_TIMEOUT_SECONDS,
 ) -> bytes:
-    """Runs Edge-TTS synthesis with a bounded retry for transient upstream errors."""
+    """Runs Edge-TTS synthesis for a single locked voice with bounded retries and timeout."""
+    cache_key = (id(edge_tts), voice, rate, spoken_text)
+    if len(spoken_text) <= _TTS_CACHE_MAX_CHARS:
+        with _tts_cache_lock:
+            cached = _tts_audio_cache.get(cache_key)
+            if cached is not None:
+                _tts_audio_cache.move_to_end(cache_key)
+                return cached
+
     last_exc: Exception | None = None
     for attempt in range(max_attempts):
-        attempt_voice = (
-            fallback_voice
-            if attempt > 0 and fallback_voice and fallback_voice != voice
-            else voice
-        )
-        audio_buffer = io.BytesIO()
         try:
-            communicate = edge_tts.Communicate(
-                text=spoken_text,
-                voice=attempt_voice,
-                rate=rate,
+            audio_bytes = await asyncio.wait_for(
+                _collect_edge_tts_stream(spoken_text, voice, rate),
+                timeout=timeout_seconds,
             )
-            async for chunk in communicate.stream():
-                if isinstance(chunk, dict) and chunk.get("type") == "audio":
-                    data = chunk.get("data")
-                    if data:
-                        audio_buffer.write(data)
         except Exception as exc:
             last_exc = exc
         else:
-            audio_bytes = audio_buffer.getvalue()
             if audio_bytes:
+                if len(spoken_text) <= _TTS_CACHE_MAX_CHARS:
+                    with _tts_cache_lock:
+                        _tts_audio_cache[cache_key] = audio_bytes
+                        _tts_audio_cache.move_to_end(cache_key)
+                        while len(_tts_audio_cache) > _TTS_CACHE_MAX_ENTRIES:
+                            _tts_audio_cache.popitem(last=False)
                 return audio_bytes
             last_exc = None
 
@@ -610,6 +697,32 @@ async def _synthesize_edge_tts_audio(
     )
 
 
+@app.get("/api/tts/voices")
+def list_tts_voices():
+    """Returns supported neural TTS voices and the globally locked active voice."""
+    return {
+        "active_voice": _resolve_active_tts_voice(),
+        "default_voice": DEFAULT_TTS_VOICE,
+        "voices": list(SUPPORTED_TTS_VOICES),
+    }
+
+
+@app.post("/api/tts/voices")
+@app.post("/api/tts/voice", include_in_schema=False)
+def set_global_tts_voice(payload: TTSVoiceSelectRequest):
+    """Persists the single global neural TTS voice across all connected devices."""
+    voice = _validate_tts_voice(payload.voice)
+    store = getattr(session_manager, "session_store", None)
+    if store is not None and hasattr(store, "set_setting"):
+        store.set_setting(TTS_SETTING_KEY, voice)
+    return {
+        "status": "ok",
+        "active_voice": voice,
+        "default_voice": DEFAULT_TTS_VOICE,
+        "voices": list(SUPPORTED_TTS_VOICES),
+    }
+
+
 @app.post("/api/tts")
 @app.post("/voice/tts", include_in_schema=False)
 async def tts_endpoint(payload: TTSRequest):
@@ -624,25 +737,25 @@ async def tts_endpoint(payload: TTSRequest):
             detail="Neural TTS backend (edge-tts) is not installed.",
         )
 
-    env_voice = os.getenv("PIXIE_TTS_VOICE", "").strip()
-    default_voice = env_voice or DEFAULT_TTS_VOICE
+    explicit_voice = (payload.voice or "").strip()
+    if explicit_voice:
+        voice = _validate_tts_voice(explicit_voice)
+        if payload.persist:
+            store = getattr(session_manager, "session_store", None)
+            if store is not None and hasattr(store, "set_setting"):
+                store.set_setting(TTS_SETTING_KEY, voice)
+    else:
+        voice = _resolve_active_tts_voice()
+
     default_rate = _clamp_tts_rate(
         os.getenv("PIXIE_TTS_RATE", DEFAULT_TTS_RATE), DEFAULT_TTS_RATE
     )
-    explicit_voice = (payload.voice or "").strip()
-    voice = explicit_voice or default_voice
     rate = _clamp_tts_rate(payload.rate, default_rate)
-    fallback_voice = (
-        SECONDARY_TTS_VOICE
-        if not explicit_voice and not env_voice and voice == DEFAULT_TTS_VOICE
-        else None
-    )
 
     audio_bytes = await _synthesize_edge_tts_audio(
         spoken_text=spoken_text,
         voice=voice,
         rate=rate,
-        fallback_voice=fallback_voice,
     )
     audio_buffer = io.BytesIO(audio_bytes)
     return StreamingResponse(
@@ -651,6 +764,7 @@ async def tts_endpoint(payload: TTSRequest):
         headers={
             "Content-Length": str(len(audio_bytes)),
             "Cache-Control": "no-store",
+            "X-Pixie-TTS-Voice": voice,
         },
     )
 
