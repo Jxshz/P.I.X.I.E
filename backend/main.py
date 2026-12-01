@@ -6,10 +6,11 @@ import io
 import math
 import os
 import re
+import secrets
 import sqlite3
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
@@ -232,6 +233,7 @@ class DeviceOfflinePayload(BaseModel):
     device_id: str
     connected_devices: list[str] = Field(default_factory=list)
     message: str | None = None
+    last_seen: float | None = None
 
 
 class PasscodeChallenge(BaseModel):
@@ -414,6 +416,82 @@ def resolve_target_session_id(session_id: str | None) -> str:
     return "default"
 
 
+_active_agent_tasks: dict[str, dict[str, Any]] = {}
+_recent_agent_tasks: deque[dict[str, Any]] = deque(maxlen=60)
+_task_lock = threading.Lock()
+
+
+def _safe_device_last_seen(device_id: str) -> float | None:
+    getter = getattr(device_relay, "get_last_seen", None)
+    if not callable(getter):
+        return None
+    try:
+        ts = getter(device_id)
+    except Exception:
+        return None
+    return float(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None
+
+
+def _start_tracked_task(session_id: str, title: str, detail: str = "") -> str:
+    task_id = f"op_{secrets.token_hex(6)}"
+    now = time.time()
+    entry = {
+        "id": task_id,
+        "source": "agent",
+        "status": "RUNNING",
+        "title": title[:120],
+        "detail": detail[:240] if detail else "",
+        "device_id": None,
+        "session_id": session_id,
+        "created_at": now,
+        "updated_at": now,
+        "can_retry": False,
+        "can_cancel": False,
+    }
+    with _task_lock:
+        _active_agent_tasks[task_id] = entry
+    return task_id
+
+
+def _finish_tracked_task(
+    task_id: str, status: str, *, detail: str | None = None
+) -> None:
+    now = time.time()
+    with _task_lock:
+        entry = _active_agent_tasks.pop(task_id, None)
+        if entry is None:
+            return
+        entry["status"] = status
+        entry["updated_at"] = now
+        if detail:
+            entry["detail"] = detail[:240]
+        _recent_agent_tasks.appendleft(entry)
+
+
+async def _flush_queued_agent_prompt(
+    device_id: str, payload: dict[str, Any], item: dict[str, Any]
+) -> dict[str, Any]:
+    """Replays a queued user prompt once the offline device worker comes back online."""
+    msg = str(payload.get("message") or "").strip()
+    if not msg:
+        raise DeviceRelayError("invalid_payload", "Queued prompt has empty message.")
+    sid = str(payload.get("session_id") or item.get("session_id") or "default").strip() or "default"
+    if not session_manager.get_session(sid):
+        session_manager.get_or_create_session(sid)
+    resp_text, _, action_req = await session_manager.process_intent(sid, msg)
+    return {
+        "device_id": device_id,
+        "session_id": sid,
+        "response": sanitize_assistant_response(resp_text),
+        "action_required": bool(action_req),
+        "verified": True,
+    }
+
+
+if hasattr(device_relay, "set_prompt_flush_handler"):
+    device_relay.set_prompt_flush_handler(_flush_queued_agent_prompt)
+
+
 def _build_chat_response(
     response_text: str,
     spoken_response: str | None,
@@ -444,11 +522,15 @@ def _build_chat_response(
         if active_agent and hasattr(active_agent, "pop_turn_device_offline")
         else None
     )
-    device_offline = (
-        DeviceOfflinePayload(**raw_offline)
-        if isinstance(raw_offline, dict) and raw_offline.get("device_id")
-        else None
-    )
+    if isinstance(raw_offline, dict) and raw_offline.get("device_id"):
+        if "last_seen" not in raw_offline or raw_offline["last_seen"] is None:
+            raw_offline = {
+                **raw_offline,
+                "last_seen": _safe_device_last_seen(str(raw_offline["device_id"])),
+            }
+        device_offline = DeviceOfflinePayload(**raw_offline)
+    else:
+        device_offline = None
     raw_calendar_preview = (
         active_agent.pop_turn_calendar_preview()
         if active_agent and hasattr(active_agent, "pop_turn_calendar_preview")
@@ -811,6 +893,7 @@ async def chat_endpoint(request: ChatRequest, raw_request: Request):
     storage_token = (
         raw_request.headers.get(STORAGE_UNLOCK_HEADER_NAME, "").strip() or None
     )
+    task_id = _start_tracked_task(sid, "Chat turn", request.message)
     try:
         if storage_token is not None:
             (
@@ -826,11 +909,17 @@ async def chat_endpoint(request: ChatRequest, raw_request: Request):
                 spoken_response,
                 action_required,
             ) = await session_manager.process_intent(sid, request.message)
+        result_status = "WAITING_APPROVAL" if action_required else "COMPLETED"
+        _finish_tracked_task(task_id, result_status)
         return _build_chat_response(
             response_text, spoken_response, action_required, sid
         )
     except RateLimitException as e:
+        _finish_tracked_task(task_id, "FAILED", detail=e.message)
         return _rate_limit_json_response(e)
+    except Exception as e:
+        _finish_tracked_task(task_id, "FAILED", detail=str(e))
+        raise
 
 
 @app.post("/voice", response_model=ChatResponse)
@@ -842,6 +931,7 @@ async def voice_endpoint(request: ChatRequest, raw_request: Request):
     storage_token = (
         raw_request.headers.get(STORAGE_UNLOCK_HEADER_NAME, "").strip() or None
     )
+    task_id = _start_tracked_task(sid, "Voice turn", request.message)
     try:
         if storage_token is not None:
             (
@@ -857,11 +947,17 @@ async def voice_endpoint(request: ChatRequest, raw_request: Request):
                 spoken_response,
                 action_required,
             ) = await session_manager.process_intent(sid, request.message)
+        result_status = "WAITING_APPROVAL" if action_required else "COMPLETED"
+        _finish_tracked_task(task_id, result_status)
         return _build_chat_response(
             response_text, spoken_response, action_required, sid
         )
     except RateLimitException as e:
+        _finish_tracked_task(task_id, "FAILED", detail=e.message)
         return _rate_limit_json_response(e)
+    except Exception as e:
+        _finish_tracked_task(task_id, "FAILED", detail=str(e))
+        raise
 
 
 @app.post("/confirm", response_model=ChatResponse)
@@ -873,6 +969,8 @@ async def confirm_endpoint(request: ConfirmRequest, raw_request: Request):
     storage_token = (
         raw_request.headers.get(STORAGE_UNLOCK_HEADER_NAME, "").strip() or None
     )
+    action_label = "Approval confirmed" if request.approved else "Approval cancelled"
+    task_id = _start_tracked_task(sid, action_label, request.confirmation_id)
     try:
         if storage_token is not None:
             (
@@ -893,11 +991,17 @@ async def confirm_endpoint(request: ConfirmRequest, raw_request: Request):
             ) = await session_manager.handle_confirmation(
                 sid, request.confirmation_id, request.approved
             )
+        result_status = "WAITING_APPROVAL" if action_required else "COMPLETED"
+        _finish_tracked_task(task_id, result_status)
         return _build_chat_response(
             response_text, spoken_response, action_required, sid
         )
     except RateLimitException as e:
+        _finish_tracked_task(task_id, "FAILED", detail=e.message)
         return _rate_limit_json_response(e)
+    except Exception as e:
+        _finish_tracked_task(task_id, "FAILED", detail=str(e))
+        raise
 
 
 def _format_storage_bytes(num_bytes: int) -> str:
@@ -1613,6 +1717,7 @@ async def upload_file_to_device(raw_request: Request):
                     "device_id": norm_device,
                     "connected_devices": device_relay.list_connected_devices(),
                     "message": exc.message,
+                    "last_seen": _safe_device_last_seen(norm_device),
                 },
             },
         )
@@ -1684,6 +1789,421 @@ async def device_relay_websocket(websocket: WebSocket, device_id: str):
         pass
     finally:
         device_relay.unregister(conn)
+
+
+@app.get("/api/devices/status")
+def devices_status_endpoint():
+    """Returns online devices, persisted last_seen timestamps, and offline queue counts."""
+    snapshot_fn = getattr(device_relay, "get_device_status_snapshot", None)
+    if callable(snapshot_fn):
+        return snapshot_fn()
+    connected = device_relay.list_connected_devices()
+    return {
+        "connected_devices": connected,
+        "devices": [
+            {
+                "device_id": d,
+                "online": d in connected,
+                "last_seen": _safe_device_last_seen(d),
+                "queued_count": 0,
+                "delivered_count": 0,
+                "failed_count": 0,
+            }
+            for d in ("mac", "s23u", "s24")
+        ],
+        "queued_counts": {},
+        "last_seen": {d: _safe_device_last_seen(d) for d in ("mac", "s23u", "s24")},
+        "queue": [],
+    }
+
+
+@app.post("/api/devices/queue", status_code=201)
+async def enqueue_device_transfer_endpoint(raw_request: Request):
+    """
+    Queues a pending file transfer or remote device command for automatic execution
+    as soon as the target device worker reconnects over WebSocket.
+    """
+    transfer_queue = getattr(device_relay, "transfer_queue", None)
+    if transfer_queue is None:
+        raise HTTPException(
+            status_code=503, detail="Device transfer queue is unavailable."
+        )
+
+    content_type = raw_request.headers.get("content-type", "")
+    session_id: str | None = None
+    summary = ""
+    kind = "command"
+
+    if "multipart/form-data" in content_type.lower():
+        filename, raw_bytes, norm_device, norm_dest = await _extract_upload_fields(
+            raw_request
+        )
+        action = "write_binary_file"
+        kind = "file_transfer"
+        payload: dict[str, Any] = {
+            "filename": filename,
+            "destination_dir": norm_dest,
+            "content_base64": base64.b64encode(raw_bytes).decode("ascii"),
+            "size_bytes": len(raw_bytes),
+        }
+        summary = f"Transfer {filename} -> {norm_device}:{norm_dest}"
+    else:
+        try:
+            body = await raw_request.json()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=422, detail=f"Invalid JSON payload: {exc!s}"
+            ) from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=422, detail="Queue body must be a JSON object."
+            )
+
+        raw_device = str(
+            body.get("device_id") or body.get("target_device") or "mac"
+        ).strip()
+        try:
+            norm_device = device_relay.normalize(raw_device or "mac")
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        action = str(body.get("action") or "").strip()
+        raw_payload = body.get("payload")
+        payload = dict(raw_payload) if isinstance(raw_payload, dict) else {}
+        session_id = (
+            str(body.get("session_id")).strip() if body.get("session_id") else None
+        )
+        summary = str(body.get("summary") or "").strip()
+
+        if not action:
+            if body.get("message") or body.get("prompt"):
+                action = "agent_prompt"
+                kind = "prompt"
+                payload.setdefault(
+                    "message", str(body.get("message") or body.get("prompt")).strip()
+                )
+                if session_id and "session_id" not in payload:
+                    payload["session_id"] = session_id
+            elif body.get("filename") or payload.get("filename"):
+                action = "write_binary_file"
+                kind = "file_transfer"
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Must specify 'action' or 'message'/'filename'.",
+                )
+
+        if body.get("kind"):
+            kind = str(body["kind"]).strip()
+        elif action in ("write_binary_file", "write_file", "move_file"):
+            kind = "file_transfer"
+        elif action == "agent_prompt":
+            kind = "prompt"
+
+        if action == "write_binary_file":
+            raw_name = str(
+                payload.get("filename") or body.get("filename") or ""
+            ).strip()
+            safe_name = Path(raw_name).name
+            if not safe_name or safe_name in (".", ".."):
+                raise HTTPException(
+                    status_code=400, detail="Valid 'filename' is required."
+                )
+            norm_dest = normalize_remote_storage_path(
+                payload.get("destination_dir")
+                or body.get("destination_dir")
+                or "Downloads"
+            )
+            if ".." in Path(norm_dest.replace("\\", "/")).parts:
+                raise HTTPException(
+                    status_code=403, detail="Invalid destination directory."
+                )
+            rel_check = Path(safe_name) if norm_dest == "." else Path(norm_dest) / safe_name
+            if is_sensitive_path(rel_check):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Restricted filename or destination path.",
+                )
+            payload["filename"] = safe_name
+            payload["destination_dir"] = norm_dest
+            if "content_base64" not in payload and body.get("content_base64"):
+                payload["content_base64"] = str(body["content_base64"])
+            if "content_base64" not in payload and body.get("content") is not None:
+                payload["content_base64"] = base64.b64encode(
+                    str(body["content"]).encode("utf-8")
+                ).decode("ascii")
+
+    queued_item = transfer_queue.enqueue(
+        norm_device,
+        action,
+        payload,
+        kind=kind,
+        summary=summary,
+        session_id=session_id,
+    )
+
+    if device_relay.get_connection(norm_device) is not None and hasattr(
+        device_relay, "flush_queued_items"
+    ):
+        asyncio.create_task(device_relay.flush_queued_items(norm_device))
+
+    return {"status": "QUEUED", "item": queued_item}
+
+
+@app.post("/api/devices/queue/{item_id}/cancel")
+def cancel_queued_device_item(item_id: str):
+    transfer_queue = getattr(device_relay, "transfer_queue", None)
+    if transfer_queue is None:
+        raise HTTPException(status_code=404, detail="Queue item not found.")
+    updated = transfer_queue.cancel_item(item_id)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Queue item not found.")
+    return {"status": "ok", "item": updated}
+
+
+@app.post("/api/devices/queue/{item_id}/retry")
+async def retry_queued_device_item(item_id: str):
+    transfer_queue = getattr(device_relay, "transfer_queue", None)
+    if transfer_queue is None:
+        raise HTTPException(status_code=404, detail="Queue item not found.")
+    updated = transfer_queue.retry_item(item_id)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Queue item not found.")
+    dev_id = updated["device_id"]
+    if device_relay.get_connection(dev_id) is not None and hasattr(
+        device_relay, "flush_queued_items"
+    ):
+        asyncio.create_task(device_relay.flush_queued_items(dev_id))
+    return {"status": "ok", "item": updated}
+
+
+def _map_audit_event_status(event: dict[str, Any]) -> str | None:
+    ev_type = str(event.get("event_type") or "").lower()
+    exec_status = str(event.get("execution_status") or "").lower()
+    if ev_type in ("failed", "timed_out", "rejected") or exec_status in ("failed", "timed_out"):
+        return "FAILED"
+    if ev_type in ("succeeded", "cancelled", "skipped") or exec_status == "succeeded":
+        return "COMPLETED"
+    return None
+
+
+@app.get("/api/tasks")
+def list_tasks_endpoint(limit: int = 50):
+    """
+    Aggregates live & recent operational tasks across active turns, pending confirmations,
+    offline device transfer queue items, and audit/automation execution history.
+    """
+    capped = max(1, min(100, int(limit)))
+    tasks: list[dict[str, Any]] = []
+
+    with _task_lock:
+        active_ops = [dict(t) for t in _active_agent_tasks.values()]
+        recent_ops = [dict(t) for t in _recent_agent_tasks]
+    tasks.extend(active_ops)
+
+    # Pending approvals & storage passcode challenges across active sessions
+    active_agents = list(getattr(session_manager, "_active_agents", {}).items())
+    for sid, ag in active_agents:
+        for conf_id, pending in list(getattr(ag, "pending_confirmations", {}).items()):
+            tasks.append(
+                {
+                    "id": conf_id,
+                    "source": "confirmation",
+                    "status": "WAITING_APPROVAL",
+                    "title": f"Approve {getattr(pending, 'tool_name', 'action')}",
+                    "detail": f"Session {sid}",
+                    "device_id": None,
+                    "session_id": sid,
+                    "created_at": float(getattr(pending, "created_at", time.time())),
+                    "updated_at": float(getattr(pending, "created_at", time.time())),
+                    "can_retry": False,
+                    "can_cancel": True,
+                }
+            )
+        for ch_id, ch in list(getattr(ag, "pending_storage_challenges", {}).items()):
+            tasks.append(
+                {
+                    "id": ch_id,
+                    "source": "storage_challenge",
+                    "status": "WAITING_APPROVAL",
+                    "title": f"Unlock {getattr(ch, 'tool_name', 'storage')}",
+                    "detail": str(getattr(ch, "target_summary", "") or ""),
+                    "device_id": getattr(ch, "device", None),
+                    "session_id": sid,
+                    "created_at": float(getattr(ch, "created_at", time.time())),
+                    "updated_at": float(getattr(ch, "created_at", time.time())),
+                    "can_retry": False,
+                    "can_cancel": True,
+                }
+            )
+
+    # Offline / auto-flushed device transfer queue items
+    transfer_queue = getattr(device_relay, "transfer_queue", None)
+    if transfer_queue is not None:
+        status_map = {
+            "QUEUED": "QUEUED_DEVICE",
+            "DELIVERING": "RUNNING",
+            "DELIVERED": "COMPLETED",
+            "FAILED": "FAILED",
+            "CANCELLED": "FAILED",
+        }
+        for q_item in transfer_queue.list_items(limit=capped):
+            q_status = q_item["status"]
+            mapped = status_map.get(q_status, "QUEUED_DEVICE")
+            tasks.append(
+                {
+                    "id": q_item["id"],
+                    "source": "device_queue",
+                    "status": mapped,
+                    "queue_status": q_status,
+                    "title": q_item.get("summary") or q_item["action"],
+                    "detail": q_item.get("error_message")
+                    or f"{q_item['device_id']} · {q_item['action']}",
+                    "device_id": q_item["device_id"],
+                    "session_id": q_item.get("session_id"),
+                    "created_at": q_item["created_at"],
+                    "updated_at": q_item["updated_at"],
+                    "can_retry": q_status in ("FAILED", "CANCELLED"),
+                    "can_cancel": q_status in ("QUEUED", "FAILED"),
+                }
+            )
+
+    # Recent completed/failed agent operations
+    tasks.extend(recent_ops)
+
+    # Observational audit events from first available session tool registry
+    seen_audit = False
+    for _, ag in active_agents:
+        audit_store = getattr(getattr(getattr(ag, "tool_registry", None), "audit", None), "store", None)
+        if audit_store is not None and hasattr(audit_store, "list_recent_events"):
+            seen_audit = True
+            for ev in audit_store.list_recent_events(limit=20):
+                mapped = _map_audit_event_status(ev)
+                if not mapped:
+                    continue
+                tool = ev.get("tool_name") or "tool"
+                tasks.append(
+                    {
+                        "id": f"aud_{ev['id']}",
+                        "source": "audit",
+                        "status": mapped,
+                        "title": f"{tool}",
+                        "detail": ev.get("error_classification")
+                        or ev.get("confirmation_status")
+                        or ev.get("event_type")
+                        or "",
+                        "device_id": None,
+                        "session_id": None,
+                        "created_at": float(ev.get("timestamp") or 0.0),
+                        "updated_at": float(ev.get("timestamp") or 0.0),
+                        "can_retry": False,
+                        "can_cancel": False,
+                    }
+                )
+            break
+
+    if not seen_audit and execution_store is not None and hasattr(execution_store, "list_recent_executions"):
+        exec_map = {
+            "RUNNING": "RUNNING",
+            "COMPLETED": "COMPLETED",
+            "FAILED": "FAILED",
+            "SKIPPED": "COMPLETED",
+        }
+        for ex in execution_store.list_recent_executions(limit=20):
+            tasks.append(
+                {
+                    "id": f"ex_{ex['automation_id']}_{ex['occurrence_id']}",
+                    "source": "automation",
+                    "status": exec_map.get(str(ex.get("status") or ""), "COMPLETED"),
+                    "title": f"Automation {ex['automation_id']}",
+                    "detail": ex.get("error_message") or str(ex.get("status") or ""),
+                    "device_id": None,
+                    "session_id": None,
+                    "created_at": float(ex.get("started_at") or 0.0),
+                    "updated_at": float(ex.get("completed_at") or ex.get("started_at") or 0.0),
+                    "can_retry": False,
+                    "can_cancel": False,
+                }
+            )
+
+    priority_order = {
+        "RUNNING": 0,
+        "WAITING_APPROVAL": 1,
+        "QUEUED_DEVICE": 2,
+        "FAILED": 3,
+        "COMPLETED": 4,
+    }
+    tasks.sort(
+        key=lambda t: (priority_order.get(t["status"], 9), -(float(t.get("updated_at") or 0.0)))
+    )
+    tasks = tasks[:capped]
+
+    counts = {
+        "RUNNING": 0,
+        "WAITING_APPROVAL": 0,
+        "QUEUED_DEVICE": 0,
+        "COMPLETED": 0,
+        "FAILED": 0,
+    }
+    for item in tasks:
+        st = item["status"]
+        if st in counts:
+            counts[st] += 1
+
+    return {"counts": counts, "tasks": tasks}
+
+
+@app.post("/api/tasks/{task_id}/cancel")
+async def cancel_task_endpoint(task_id: str):
+    transfer_queue = getattr(device_relay, "transfer_queue", None)
+    if transfer_queue is not None:
+        item = transfer_queue.get_item(task_id)
+        if item is not None:
+            updated = transfer_queue.cancel_item(task_id)
+            return {"status": "ok", "task": updated}
+
+    for sid, ag in list(getattr(session_manager, "_active_agents", {}).items()):
+        if task_id in getattr(ag, "pending_confirmations", {}):
+            resp_text, _, action_req = await session_manager.handle_confirmation(
+                sid, task_id, False
+            )
+            return {
+                "status": "ok",
+                "message": sanitize_assistant_response(resp_text),
+                "action_required": action_req,
+            }
+        if task_id in getattr(ag, "pending_storage_challenges", {}):
+            resp_text, _, action_req = await session_manager.cancel_storage_challenge(
+                sid, task_id
+            )
+            return {
+                "status": "ok",
+                "message": sanitize_assistant_response(resp_text),
+                "action_required": action_req,
+            }
+
+    raise HTTPException(status_code=404, detail="Task not found.")
+
+
+@app.post("/api/tasks/{task_id}/retry")
+async def retry_task_endpoint(task_id: str):
+    transfer_queue = getattr(device_relay, "transfer_queue", None)
+    if transfer_queue is not None:
+        item = transfer_queue.get_item(task_id)
+        if item is not None:
+            updated = transfer_queue.retry_item(task_id)
+            if not updated:
+                raise HTTPException(
+                    status_code=400, detail="Task is not in a retryable state."
+                )
+            dev_id = updated["device_id"]
+            if device_relay.get_connection(dev_id) is not None and hasattr(
+                device_relay, "flush_queued_items"
+            ):
+                asyncio.create_task(device_relay.flush_queued_items(dev_id))
+            return {"status": "ok", "task": updated}
+
+    raise HTTPException(status_code=404, detail="Retryable task not found.")
 
 
 from fastapi.staticfiles import StaticFiles

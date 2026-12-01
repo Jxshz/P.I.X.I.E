@@ -3546,6 +3546,16 @@ if (document.readyState === 'loading') {
 let lastSubmittedPromptText = '';
 let lastSubmittedIsVoice = false;
 
+function formatRelativeLastSeen(tsSeconds) {
+    const num = Number(tsSeconds);
+    if (!Number.isFinite(num) || num <= 0) return 'Never connected';
+    const elapsedSec = Math.max(0, Math.floor(Date.now() / 1000 - num));
+    if (elapsedSec < 60) return 'Just now';
+    if (elapsedSec < 3600) return `${Math.floor(elapsedSec / 60)}m ago`;
+    if (elapsedSec < 86400) return `${Math.floor(elapsedSec / 3600)}h ago`;
+    return new Date(num * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
+
 function extractOfflineDeviceInfo(data, fallbackText = '') {
     if (data && typeof data === 'object' && data.device_offline && typeof data.device_offline === 'object') {
         return {
@@ -3553,6 +3563,10 @@ function extractOfflineDeviceInfo(data, fallbackText = '') {
             connected_devices: Array.isArray(data.device_offline.connected_devices)
                 ? data.device_offline.connected_devices
                 : [],
+            last_seen:
+                typeof data.device_offline.last_seen === 'number'
+                    ? data.device_offline.last_seen
+                    : null,
             message: String(data.device_offline.message || fallbackText || '')
         };
     }
@@ -3562,18 +3576,27 @@ function extractOfflineDeviceInfo(data, fallbackText = '') {
         return {
             device_id: match[1],
             connected_devices: [],
+            last_seen: null,
             message: text
         };
     }
     return null;
 }
 
-function appendDeviceOfflineCard(offlineInfo, retryText = '', isVoice = false, retryCallback = null) {
+function appendDeviceOfflineCard(
+    offlineInfo,
+    retryText = '',
+    isVoice = false,
+    retryCallback = null,
+    queueOptions = null
+) {
     if (!chatBox || !offlineInfo) return null;
     const deviceId = String(offlineInfo.device_id || 'mac');
     const onlineDevices = Array.isArray(offlineInfo.connected_devices)
         ? offlineInfo.connected_devices
         : [];
+    let currentLastSeen =
+        typeof offlineInfo.last_seen === 'number' ? offlineInfo.last_seen : null;
 
     const msgDiv = document.createElement('div');
     msgDiv.classList.add('message', 'system-msg');
@@ -3597,11 +3620,17 @@ function appendDeviceOfflineCard(offlineInfo, retryText = '', isVoice = false, r
 
     const body = document.createElement('p');
     body.className = 'device-offline-body';
-    body.textContent = `Target device '${deviceId}' is currently disconnected. Start its worker and retry.`;
+    body.textContent = `Target device '${deviceId}' is currently disconnected. Retry once started, or queue until online.`;
 
     const meta = document.createElement('div');
     meta.className = 'device-offline-meta';
-    meta.textContent = `Online devices: ${onlineDevices.length ? onlineDevices.join(', ') : 'none'} · python scripts/device_worker.py --device ${deviceId}`;
+    const renderMetaText = () => {
+        meta.textContent = `Online devices: ${onlineDevices.length ? onlineDevices.join(', ') : 'none'} · Last seen: ${formatRelativeLastSeen(currentLastSeen)} · python scripts/device_worker.py --device ${deviceId}`;
+    };
+    renderMetaText();
+
+    const queueStatusEl = document.createElement('div');
+    queueStatusEl.className = 'device-queue-status hidden';
 
     const actions = document.createElement('div');
     actions.className = 'confirmation-buttons';
@@ -3610,8 +3639,24 @@ function appendDeviceOfflineCard(offlineInfo, retryText = '', isVoice = false, r
     retryBtn.type = 'button';
     retryBtn.classList.add('action-btn', 'primary-action-btn', 'device-retry-btn');
     retryBtn.textContent = 'Retry Now';
+
+    const queueBtn = document.createElement('button');
+    queueBtn.type = 'button';
+    queueBtn.classList.add('action-btn', 'device-queue-btn');
+    queueBtn.textContent = 'Queue Until Online';
+
+    let pollTimer = null;
+    const stopPolling = () => {
+        if (pollTimer !== null) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+        }
+    };
+
     retryBtn.addEventListener('click', async () => {
+        stopPolling();
         retryBtn.disabled = true;
+        queueBtn.disabled = true;
         retryBtn.textContent = 'Retrying...';
         if (typeof msgDiv.remove === 'function') {
             msgDiv.remove();
@@ -3623,16 +3668,128 @@ function appendDeviceOfflineCard(offlineInfo, retryText = '', isVoice = false, r
         }
     });
 
+    queueBtn.addEventListener('click', async () => {
+        queueBtn.disabled = true;
+        queueBtn.textContent = 'Queuing...';
+        try {
+            let res;
+            if (queueOptions && queueOptions.file) {
+                const formData = new FormData();
+                formData.append('file', queueOptions.file, queueOptions.file.name);
+                formData.append('target_device', deviceId);
+                formData.append('destination_dir', queueOptions.destinationDir || 'Downloads');
+                res = await apiFetch(
+                    `${API_BASE}/api/devices/queue`,
+                    { method: 'POST', body: formData },
+                    false
+                );
+            } else {
+                const action = (queueOptions && queueOptions.action) || 'agent_prompt';
+                const payload = (queueOptions && queueOptions.payload) || {
+                    message: retryText || `Check device '${deviceId}'`,
+                    session_id: currentSessionId
+                };
+                const summary =
+                    (queueOptions && queueOptions.summary) ||
+                    (retryText ? retryText.slice(0, 100) : `Queued action for ${deviceId}`);
+                res = await apiFetch(
+                    `${API_BASE}/api/devices/queue`,
+                    {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            device_id: deviceId,
+                            action,
+                            payload,
+                            summary,
+                            session_id: currentSessionId
+                        })
+                    },
+                    false
+                );
+            }
+            if (!res.ok) {
+                throw new Error(`Queue request failed (${res.status})`);
+            }
+            const data = await res.json();
+            const queuedItem = data && data.item ? data.item : null;
+            const queuedId = queuedItem && queuedItem.id ? queuedItem.id : null;
+            badge.textContent = 'QUEUED';
+            queueBtn.textContent = 'Queued';
+            if (queueStatusEl.classList) queueStatusEl.classList.remove('hidden');
+            queueStatusEl.textContent = `QUEUED · Auto-delivering once '${deviceId}' reconnects.`;
+            if (typeof updateTaskCentre === 'function') {
+                updateTaskCentre();
+            }
+
+            if (queuedId && typeof setInterval === 'function') {
+                pollTimer = setInterval(async () => {
+                    try {
+                        const statusRes = await apiFetch(
+                            `${API_BASE}/api/devices/status`,
+                            {},
+                            false
+                        );
+                        if (!statusRes.ok) return;
+                        const statusData = await statusRes.json();
+                        const queueList = Array.isArray(statusData.queue) ? statusData.queue : [];
+                        const matchItem = queueList.find((it) => it && it.id === queuedId);
+                        if (!matchItem) return;
+                        if (matchItem.status === 'DELIVERED') {
+                            stopPolling();
+                            badge.textContent = 'DELIVERED';
+                            queueStatusEl.textContent = `QUEUED → DELIVERED (${deviceId})`;
+                            if (typeof updateTaskCentre === 'function') {
+                                updateTaskCentre();
+                            }
+                        } else if (matchItem.status === 'FAILED' || matchItem.status === 'CANCELLED') {
+                            stopPolling();
+                            badge.textContent = matchItem.status;
+                            queueStatusEl.textContent = `${matchItem.status}: ${matchItem.error_message || 'Delivery failed.'}`;
+                            queueBtn.disabled = false;
+                            queueBtn.textContent = 'Queue Until Online';
+                            if (typeof updateTaskCentre === 'function') {
+                                updateTaskCentre();
+                            }
+                        }
+                    } catch (_) {
+                        // Best-effort status polling
+                    }
+                }, 2000);
+            }
+        } catch (err) {
+            queueBtn.disabled = false;
+            queueBtn.textContent = 'Queue Until Online';
+            if (queueStatusEl.classList) queueStatusEl.classList.remove('hidden');
+            queueStatusEl.textContent = `FAILED TO QUEUE: ${err && err.message ? err.message : 'Request failed.'}`;
+        }
+    });
+
     actions.appendChild(retryBtn);
+    actions.appendChild(queueBtn);
     card.appendChild(header);
     card.appendChild(body);
     card.appendChild(meta);
+    card.appendChild(queueStatusEl);
     card.appendChild(actions);
     msgDiv.appendChild(card);
 
     stageOutHero();
     chatBox.appendChild(msgDiv);
     scrollChatToBottom(true);
+
+    if (currentLastSeen === null && typeof apiFetch === 'function') {
+        apiFetch(`${API_BASE}/api/devices/status`, {}, false)
+            .then((r) => (r && r.ok ? r.json() : null))
+            .then((snapshot) => {
+                if (snapshot && snapshot.last_seen && typeof snapshot.last_seen[deviceId] === 'number') {
+                    currentLastSeen = snapshot.last_seen[deviceId];
+                    renderMetaText();
+                }
+            })
+            .catch(() => {});
+    }
+
     return msgDiv;
 }
 
@@ -4381,7 +4538,13 @@ async function uploadSelectedFileToMac(file) {
             (err && err.deviceOffline) ||
             extractOfflineDeviceInfo(null, err && err.message ? err.message : '');
         if (offlineInfo) {
-            appendDeviceOfflineCard(offlineInfo, '', false, () => uploadSelectedFileToMac(file));
+            appendDeviceOfflineCard(
+                offlineInfo,
+                '',
+                false,
+                () => uploadSelectedFileToMac(file),
+                { file, destinationDir: 'Downloads' }
+            );
         }
         scrollChatToBottom(false);
         setTimeout(() => setStatus('IDLE'), 2000);
@@ -4413,6 +4576,38 @@ const closeUsageBtn = document.getElementById('close-usage-btn');
 
 let dashboardInterval = null;
 let isDashboardVisible = false;
+let activeDrawerTab = 'telemetry';
+
+function setDrawerTab(tabName) {
+    const nextTab = tabName === 'tasks' ? 'tasks' : 'telemetry';
+    activeDrawerTab = nextTab;
+    const telemetryTabBtn = document.getElementById('drawer-tab-telemetry');
+    const tasksTabBtn = document.getElementById('drawer-tab-tasks');
+    const telemetryPanel = document.getElementById('drawer-telemetry-panel');
+    const tasksPanel = document.getElementById('drawer-tasks-panel');
+
+    if (telemetryTabBtn) {
+        telemetryTabBtn.classList.toggle('is-active', nextTab === 'telemetry');
+        if (typeof telemetryTabBtn.setAttribute === 'function') {
+            telemetryTabBtn.setAttribute('aria-selected', nextTab === 'telemetry' ? 'true' : 'false');
+        }
+    }
+    if (tasksTabBtn) {
+        tasksTabBtn.classList.toggle('is-active', nextTab === 'tasks');
+        if (typeof tasksTabBtn.setAttribute === 'function') {
+            tasksTabBtn.setAttribute('aria-selected', nextTab === 'tasks' ? 'true' : 'false');
+        }
+    }
+    if (telemetryPanel && telemetryPanel.classList) {
+        telemetryPanel.classList.toggle('hidden', nextTab !== 'telemetry');
+    }
+    if (tasksPanel && tasksPanel.classList) {
+        tasksPanel.classList.toggle('hidden', nextTab !== 'tasks');
+    }
+    if (nextTab === 'tasks' && typeof updateTaskCentre === 'function') {
+        updateTaskCentre();
+    }
+}
 
 function setUsagePopoverVisible(visible) {
     isDashboardVisible = Boolean(visible);
@@ -4428,8 +4623,16 @@ function setUsagePopoverVisible(visible) {
         usageDashboard.classList.remove('hidden');
         updateDashboard();
         fetchTtsVoices();
+        if (typeof updateTaskCentre === 'function') {
+            updateTaskCentre();
+        }
         if (dashboardInterval) clearInterval(dashboardInterval);
-        dashboardInterval = setInterval(updateDashboard, 5000);
+        dashboardInterval = setInterval(() => {
+            updateDashboard();
+            if (typeof updateTaskCentre === 'function') {
+                updateTaskCentre();
+            }
+        }, 5000);
     } else {
         usageDashboard.classList.add('hidden');
         if (dashboardInterval) {
@@ -4437,6 +4640,180 @@ function setUsagePopoverVisible(visible) {
             dashboardInterval = null;
         }
     }
+}
+
+function renderTaskCentreDevices(snapshot) {
+    const devicesEl = document.getElementById('task-centre-devices');
+    if (!devicesEl) return;
+    const devices = snapshot && Array.isArray(snapshot.devices) ? snapshot.devices : [];
+    devicesEl.innerHTML = '';
+    if (!devices.length) {
+        const empty = document.createElement('div');
+        empty.className = 'history-empty';
+        empty.textContent = 'NO REGISTERED DEVICES';
+        devicesEl.appendChild(empty);
+        return;
+    }
+    for (const dev of devices) {
+        const chip = document.createElement('div');
+        chip.className = `task-device-chip${dev.online ? ' is-online' : ''}`;
+
+        const main = document.createElement('div');
+        main.className = 'task-device-chip-main';
+        const dot = document.createElement('span');
+        dot.className = 'task-device-dot';
+        const name = document.createElement('span');
+        name.className = 'task-device-name';
+        name.textContent = String(dev.device_id || 'device').toUpperCase();
+        main.appendChild(dot);
+        main.appendChild(name);
+
+        const meta = document.createElement('span');
+        meta.className = 'task-device-meta';
+        const stateLabel = dev.online ? 'ONLINE' : `OFFLINE · ${formatRelativeLastSeen(dev.last_seen)}`;
+        const queueLabel = dev.queued_count > 0 ? ` · ${dev.queued_count} QUEUED` : '';
+        meta.textContent = `${stateLabel}${queueLabel}`;
+
+        chip.appendChild(main);
+        chip.appendChild(meta);
+        devicesEl.appendChild(chip);
+    }
+}
+
+function renderTaskCentreList(tasksData) {
+    const listEl = document.getElementById('task-centre-list');
+    const summaryEl = document.getElementById('task-centre-summary');
+    const badgeEl = document.getElementById('tasks-tab-badge');
+    const counts = (tasksData && tasksData.counts) || {};
+    const activeCount =
+        (Number(counts.RUNNING) || 0) +
+        (Number(counts.WAITING_APPROVAL) || 0) +
+        (Number(counts.QUEUED_DEVICE) || 0);
+
+    if (badgeEl) {
+        badgeEl.textContent = String(activeCount);
+        if (badgeEl.classList) {
+            badgeEl.classList.toggle('hidden', activeCount <= 0);
+        }
+    }
+    if (summaryEl) {
+        summaryEl.textContent = activeCount > 0 ? `${activeCount} ACTIVE` : 'ALL CLEAR';
+    }
+    if (!listEl) return;
+
+    const tasks = tasksData && Array.isArray(tasksData.tasks) ? tasksData.tasks : [];
+    listEl.innerHTML = '';
+    if (!tasks.length) {
+        const empty = document.createElement('div');
+        empty.className = 'history-empty';
+        empty.textContent = 'NO RECENT TASKS';
+        listEl.appendChild(empty);
+        return;
+    }
+
+    for (const task of tasks) {
+        const card = document.createElement('div');
+        card.className = 'task-item-card';
+
+        const header = document.createElement('div');
+        header.className = 'task-item-header';
+        const titleEl = document.createElement('span');
+        titleEl.className = 'task-item-title';
+        titleEl.textContent = String(task.title || 'Task');
+        const statusEl = document.createElement('span');
+        const st = String(task.status || 'COMPLETED').toUpperCase();
+        const isActive = st === 'RUNNING' || st === 'WAITING_APPROVAL' || st === 'QUEUED_DEVICE';
+        statusEl.className = `task-item-status${isActive ? ' is-active' : ''}`;
+        statusEl.textContent = st;
+        header.appendChild(titleEl);
+        header.appendChild(statusEl);
+        card.appendChild(header);
+
+        if (task.detail) {
+            const metaEl = document.createElement('div');
+            metaEl.className = 'task-item-meta';
+            metaEl.textContent = String(task.detail);
+            card.appendChild(metaEl);
+        }
+
+        if (task.can_retry || task.can_cancel) {
+            const actionsEl = document.createElement('div');
+            actionsEl.className = 'task-item-actions';
+            if (task.can_retry) {
+                const retryBtn = document.createElement('button');
+                retryBtn.type = 'button';
+                retryBtn.className = 'connection-action-btn primary-action-btn';
+                retryBtn.textContent = 'Retry';
+                retryBtn.addEventListener('click', async () => {
+                    retryBtn.disabled = true;
+                    try {
+                        await apiFetch(
+                            `${API_BASE}/api/tasks/${encodeURIComponent(task.id)}/retry`,
+                            { method: 'POST' },
+                            false
+                        );
+                    } finally {
+                        await updateTaskCentre();
+                    }
+                });
+                actionsEl.appendChild(retryBtn);
+            }
+            if (task.can_cancel) {
+                const cancelBtn = document.createElement('button');
+                cancelBtn.type = 'button';
+                cancelBtn.className = 'connection-action-btn';
+                cancelBtn.textContent = 'Cancel';
+                cancelBtn.addEventListener('click', async () => {
+                    cancelBtn.disabled = true;
+                    try {
+                        await apiFetch(
+                            `${API_BASE}/api/tasks/${encodeURIComponent(task.id)}/cancel`,
+                            { method: 'POST' },
+                            false
+                        );
+                    } finally {
+                        await updateTaskCentre();
+                    }
+                });
+                actionsEl.appendChild(cancelBtn);
+            }
+            card.appendChild(actionsEl);
+        }
+
+        listEl.appendChild(card);
+    }
+}
+
+async function updateTaskCentre() {
+    try {
+        const [tasksRes, devicesRes] = await Promise.all([
+            apiFetch(`${API_BASE}/api/tasks`, {}, false),
+            apiFetch(`${API_BASE}/api/devices/status`, {}, false)
+        ]);
+        if (tasksRes && tasksRes.ok) {
+            const tasksData = await tasksRes.json();
+            renderTaskCentreList(tasksData);
+        }
+        if (devicesRes && devicesRes.ok) {
+            const devicesData = await devicesRes.json();
+            renderTaskCentreDevices(devicesData);
+        }
+    } catch (_) {
+        // Ignore background refresh failures in offline environments
+    }
+}
+
+const drawerTelemetryTabBtn = document.getElementById('drawer-tab-telemetry');
+const drawerTasksTabBtn = document.getElementById('drawer-tab-tasks');
+const refreshTasksBtn = document.getElementById('refresh-tasks-btn');
+if (drawerTelemetryTabBtn && typeof drawerTelemetryTabBtn.addEventListener === 'function') {
+    drawerTelemetryTabBtn.addEventListener('click', () => setDrawerTab('telemetry'));
+}
+if (drawerTasksTabBtn && typeof drawerTasksTabBtn.addEventListener === 'function') {
+    drawerTasksTabBtn.addEventListener('click', () => setDrawerTab('tasks'));
+}
+if (refreshTasksBtn && typeof refreshTasksBtn.addEventListener === 'function') {
+    refreshTasksBtn.addEventListener('click', () => updateTaskCentre());
 }
 
 if (usageToggleBtn) {

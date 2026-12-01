@@ -139,6 +139,28 @@ class AuditStore:
                 "Audit prune failed safely (exception type: %s)", type(e).__name__
             )
 
+    def list_recent_events(self, limit: int = 30) -> list[dict]:
+        """Returns recent audit events ordered newest-first for operational visibility."""
+        capped = max(1, min(200, int(limit)))
+        try:
+            with self._lock:
+                conn = self._get_connection()
+                cursor = conn.execute(
+                    """
+                    SELECT id, timestamp, event_type, tool_name, permission_level,
+                           confirmation_status, execution_status, plan_id, step_id,
+                           correlation_id, duration_ms, error_classification
+                    FROM audit_events
+                    ORDER BY timestamp DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (capped,),
+                )
+                cols = [d[0] for d in (cursor.description or [])]
+                return [dict(zip(cols, row)) for row in cursor.fetchall()]
+        except Exception:
+            return []
+
     def close(self) -> None:
         """Closes the underlying SQLite connection cleanly."""
         with self._lock:

@@ -181,6 +181,24 @@ class ExecutionStore:
             return None
         return self._row_to_execution(row)
 
+    def list_recent_executions(self, limit: int = 30) -> list[dict]:
+        """Returns recent automation executions ordered newest-first."""
+        capped = max(1, min(200, int(limit)))
+        try:
+            conn = self._get_connection()
+            cursor = conn.execute(
+                """
+                SELECT automation_id, occurrence_id, status, started_at, completed_at, error_message
+                FROM automation_executions
+                ORDER BY started_at DESC
+                LIMIT ?
+                """,
+                (capped,),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+        except Exception:
+            return []
+
     def close(self):
         if self._is_memory and hasattr(self, "_shared_conn"):
             self._shared_conn.close()

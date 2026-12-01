@@ -1779,3 +1779,179 @@ body[data-state="SPEAKING"] #plasma-orb-container {
 .new-message-pill.hidden {
     display: none !important;
 }
+
+.drawer-tab-bar {
+    display: flex;
+    gap: 0.4rem;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 0.65rem;
+}
+
+.drawer-tab-btn {
+    flex: 1 1 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    padding: 0.42rem 0.65rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition: color 0.18s ease, border-color 0.18s ease, background-color 0.18s ease;
+}
+
+.drawer-tab-btn:hover {
+    color: var(--text);
+    border-color: var(--text-muted);
+}
+
+.drawer-tab-btn.is-active {
+    background: var(--surface-soft);
+    border-color: var(--text-muted);
+    color: var(--text);
+}
+
+.tasks-tab-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 1.15rem;
+    height: 1.15rem;
+    padding: 0 0.3rem;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 0.62rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.task-centre-devices {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+}
+
+.task-device-chip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.45rem 0.6rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg);
+    font-size: 0.74rem;
+}
+
+.task-device-chip-main {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    min-width: 0;
+}
+
+.task-device-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-dim);
+    flex-shrink: 0;
+}
+
+.task-device-chip.is-online .task-device-dot {
+    background: var(--text);
+}
+
+.task-device-name {
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    color: var(--text);
+}
+
+.task-device-meta {
+    font-size: 0.66rem;
+    color: var(--text-muted);
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+.task-centre-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+}
+
+.task-item-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    padding: 0.58rem 0.68rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg);
+}
+
+.task-item-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+}
+
+.task-item-title {
+    font-size: 0.78rem;
+    font-weight: 500;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.task-item-status {
+    flex-shrink: 0;
+    font-size: 0.6rem;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    padding: 0.14rem 0.44rem;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-soft);
+    color: var(--text-muted);
+}
+
+.task-item-status.is-active {
+    color: var(--text);
+    border-color: var(--text-muted);
+}
+
+.task-item-meta {
+    font-size: 0.7rem;
+    color: var(--text-muted);
+    word-break: break-word;
+}
+
+.task-item-actions {
+    display: flex;
+    gap: 0.4rem;
+    padding-top: 0.15rem;
+}
+
+.device-queue-status {
+    font-size: 0.72rem;
+    font-weight: 500;
+    letter-spacing: 0.04em;
+    color: var(--text);
+    padding: 0.35rem 0.55rem;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--bg);
+}

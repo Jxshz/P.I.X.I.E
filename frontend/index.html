@@ -139,7 +139,12 @@
                 </div>
             </div>
 
-            <div class="dashboard-content">
+            <div class="drawer-tab-bar" role="tablist" aria-label="Operational Drawer Tabs">
+                <button id="drawer-tab-telemetry" class="drawer-tab-btn is-active" type="button" role="tab" data-drawer-tab="telemetry" aria-selected="true" aria-controls="drawer-telemetry-panel">Telemetry</button>
+                <button id="drawer-tab-tasks" class="drawer-tab-btn" type="button" role="tab" data-drawer-tab="tasks" aria-selected="false" aria-controls="drawer-tasks-panel">Tasks <span id="tasks-tab-badge" class="tasks-tab-badge hidden">0</span></button>
+            </div>
+
+            <div id="drawer-telemetry-panel" class="dashboard-content">
                 <div class="dashboard-section">
                     <div class="section-heading-row">
                         <h3 class="section-heading">LIVE GOVERNOR (ROLLING WINDOWS)</h3>
@@ -282,6 +287,28 @@
                             </div>
                             <div id="connection-editor-error" class="connection-editor-error hidden"></div>
                         </div>
+                    </div>
+                </div>
+            </div>
+
+            <div id="drawer-tasks-panel" class="dashboard-content hidden" aria-label="Task Centre">
+                <div class="dashboard-section">
+                    <div class="section-heading-row">
+                        <h3 class="section-heading">DEVICE WORKERS</h3>
+                        <button id="refresh-tasks-btn" class="connection-action-btn" type="button">Refresh</button>
+                    </div>
+                    <div id="task-centre-devices" class="task-centre-devices">
+                        <div class="metric-row"><span>LOADING DEVICES...</span></div>
+                    </div>
+                </div>
+
+                <div class="dashboard-section">
+                    <div class="section-heading-row">
+                        <h3 class="section-heading">ACTIVE &amp; QUEUED TASKS</h3>
+                        <span id="task-centre-summary" class="usage-last-updated">LOADING...</span>
+                    </div>
+                    <div id="task-centre-list" class="task-centre-list">
+                        <div class="history-empty">NO RECENT TASKS</div>
                     </div>
                 </div>
             </div>

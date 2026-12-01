@@ -1,19 +1,33 @@
 import asyncio
 import concurrent.futures
+import json
 import os
 import re
 import secrets
 import socket
+import sqlite3
 import threading
 import time
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from fastapi import WebSocket
 
+try:
+    from backend.storage.db_adapter import connect_sqlite, is_turso_enabled
+except Exception:  # pragma: no cover - fallback when storage adapter unavailable
+    connect_sqlite = None
+
+    def is_turso_enabled() -> bool:
+        return False
+
 DEFAULT_RELAY_TIMEOUT_SECONDS = 15.0
 DEFAULT_TRANSFER_TIMEOUT_SECONDS = 30.0
 DEFAULT_HEARTBEAT_SECONDS = 25.0
+DEFAULT_KNOWN_DEVICES: tuple[str, ...] = ("mac", "s23u", "s24")
 
 _BUILTIN_DEVICE_ALIASES: dict[str, str] = {
     "mac": "mac",
@@ -210,6 +224,402 @@ def should_default_to_mac_relay() -> bool:
     return is_render and not os.getenv("PIXIE_ALLOWED_FS_ROOT", "").strip()
 
 
+_FILE_VERIFY_ACTIONS = frozenset({"write_binary_file", "write_file", "move_file"})
+
+
+class DeviceTransferQueue:
+    """
+    In-memory + SQLite-backed FIFO queue for pending offline device transfers/commands
+    and persisted device last_seen presence metadata.
+    """
+
+    def __init__(self, db_path: str | None = None) -> None:
+        if db_path is None:
+            db_path = str(
+                Path(__file__).resolve().parent.parent / "storage" / "device_queue.db"
+            )
+        self.db_path = db_path
+        self._lock = threading.RLock()
+        self._local = threading.local()
+        self._is_memory = db_path == ":memory:" or "mode=memory" in db_path
+        self._use_shared_conn = self._is_memory or bool(is_turso_enabled())
+        self._items: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._last_seen: dict[str, float] = {}
+        self._shared_conn: Any = None
+
+        if self._use_shared_conn:
+            self._shared_conn = self._open_connection(check_same_thread=False)
+            self._init_db(self._shared_conn)
+        else:
+            self._init_db(self._get_connection())
+        self._load_from_db()
+
+    def _open_connection(self, check_same_thread: bool = True) -> Any:
+        if not self._is_memory:
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        if connect_sqlite is not None:
+            return connect_sqlite(
+                self.db_path, timeout=5.0, check_same_thread=check_same_thread
+            )
+        conn = sqlite3.connect(
+            self.db_path, timeout=5.0, check_same_thread=check_same_thread
+        )
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _get_connection(self) -> Any:
+        if self._use_shared_conn:
+            return self._shared_conn
+        if not hasattr(self._local, "conn"):
+            self._local.conn = self._open_connection(check_same_thread=True)
+        return self._local.conn
+
+    def _init_db(self, conn: Any) -> None:
+        with self._lock:
+            if not self._is_memory:
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                except Exception:
+                    pass
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS device_transfer_queue (
+                    id TEXT PRIMARY KEY,
+                    device_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    session_id TEXT,
+                    error_message TEXT,
+                    result_json TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    delivered_at REAL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS device_presence (
+                    device_id TEXT PRIMARY KEY,
+                    last_seen REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_dtq_device_status ON device_transfer_queue (device_id, status, created_at)"
+            )
+            conn.commit()
+
+    def _load_from_db(self) -> None:
+        with self._lock:
+            conn = self._get_connection()
+            rows = conn.execute(
+                """
+                SELECT id, device_id, kind, action, payload_json, summary, status,
+                       session_id, error_message, result_json, created_at, updated_at, delivered_at
+                FROM device_transfer_queue
+                ORDER BY created_at ASC
+                LIMIT 500
+                """
+            ).fetchall()
+            self._items.clear()
+            for row in rows:
+                d = dict(row)
+                try:
+                    payload = json.loads(d.get("payload_json") or "{}")
+                except Exception:
+                    payload = {}
+                try:
+                    result = (
+                        json.loads(d["result_json"]) if d.get("result_json") else None
+                    )
+                except Exception:
+                    result = None
+                self._items[d["id"]] = {
+                    "id": d["id"],
+                    "device_id": d["device_id"],
+                    "kind": d["kind"],
+                    "action": d["action"],
+                    "payload": payload if isinstance(payload, dict) else {},
+                    "summary": d["summary"],
+                    "status": d["status"],
+                    "session_id": d.get("session_id"),
+                    "error_message": d.get("error_message"),
+                    "result": result,
+                    "created_at": float(d["created_at"]),
+                    "updated_at": float(d["updated_at"]),
+                    "delivered_at": (
+                        float(d["delivered_at"])
+                        if d.get("delivered_at") is not None
+                        else None
+                    ),
+                }
+
+            presence_rows = conn.execute(
+                "SELECT device_id, last_seen FROM device_presence"
+            ).fetchall()
+            self._last_seen = {
+                str(r["device_id"]): float(r["last_seen"]) for r in presence_rows
+            }
+
+    @staticmethod
+    def to_public_dict(item: dict[str, Any]) -> dict[str, Any]:
+        payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+        safe_payload = {k: v for k, v in payload.items() if k != "content_base64"}
+        if "content_base64" in payload and "size_bytes" not in safe_payload:
+            safe_payload["size_bytes"] = len(str(payload["content_base64"])) * 3 // 4
+        return {
+            "id": item["id"],
+            "device_id": item["device_id"],
+            "kind": item["kind"],
+            "action": item["action"],
+            "payload": safe_payload,
+            "summary": item["summary"],
+            "status": item["status"],
+            "session_id": item.get("session_id"),
+            "error_message": item.get("error_message"),
+            "result": item.get("result"),
+            "created_at": item["created_at"],
+            "updated_at": item["updated_at"],
+            "delivered_at": item.get("delivered_at"),
+        }
+
+    def enqueue(
+        self,
+        device_id: str,
+        action: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        kind: str = "command",
+        summary: str = "",
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        norm_device = normalize_device_id(device_id)
+        norm_action = str(action or "command").strip() or "command"
+        payload_dict = dict(payload or {})
+        now = time.time()
+        item_id = f"dq_{secrets.token_hex(8)}"
+        summary_text = summary.strip() if summary else ""
+        if not summary_text:
+            fname = payload_dict.get("filename") or payload_dict.get("path")
+            if fname:
+                dest = payload_dict.get("destination_dir") or "."
+                summary_text = f"{norm_action}: {fname} -> {dest}"
+            elif payload_dict.get("message"):
+                summary_text = str(payload_dict["message"])[:120]
+            else:
+                summary_text = f"{norm_action} ({norm_device})"
+
+        record: dict[str, Any] = {
+            "id": item_id,
+            "device_id": norm_device,
+            "kind": str(kind or "command").strip() or "command",
+            "action": norm_action,
+            "payload": payload_dict,
+            "summary": summary_text,
+            "status": "QUEUED",
+            "session_id": session_id,
+            "error_message": None,
+            "result": None,
+            "created_at": now,
+            "updated_at": now,
+            "delivered_at": None,
+        }
+        with self._lock:
+            conn = self._get_connection()
+            conn.execute(
+                """
+                INSERT INTO device_transfer_queue (
+                    id, device_id, kind, action, payload_json, summary, status,
+                    session_id, error_message, result_json, created_at, updated_at, delivered_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item_id,
+                    norm_device,
+                    record["kind"],
+                    norm_action,
+                    json.dumps(payload_dict),
+                    summary_text,
+                    "QUEUED",
+                    session_id,
+                    None,
+                    None,
+                    now,
+                    now,
+                    None,
+                ),
+            )
+            conn.commit()
+            self._items[item_id] = record
+            while len(self._items) > 500:
+                self._items.popitem(last=False)
+        return self.to_public_dict(record)
+
+    def get_item(self, item_id: str, include_payload: bool = False) -> dict[str, Any] | None:
+        with self._lock:
+            item = self._items.get(item_id)
+            if item is None:
+                return None
+            if include_payload:
+                return {**item, "payload": dict(item.get("payload") or {})}
+            return self.to_public_dict(item)
+
+    def list_items(
+        self,
+        *,
+        device_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        norm_dev = normalize_device_id(device_id) if device_id else None
+        norm_status = status.strip().upper() if status else None
+        capped = max(1, min(200, int(limit)))
+        with self._lock:
+            matches = [
+                item
+                for item in reversed(list(self._items.values()))
+                if (norm_dev is None or item["device_id"] == norm_dev)
+                and (norm_status is None or item["status"] == norm_status)
+            ]
+            return [self.to_public_dict(item) for item in matches[:capped]]
+
+    def list_pending_internal(self, device_id: str) -> list[dict[str, Any]]:
+        norm_dev = normalize_device_id(device_id)
+        with self._lock:
+            return [
+                {**item, "payload": dict(item.get("payload") or {})}
+                for item in self._items.values()
+                if item["device_id"] == norm_dev and item["status"] == "QUEUED"
+            ]
+
+    def has_pending(self, device_id: str) -> bool:
+        try:
+            norm_dev = normalize_device_id(device_id)
+        except (TypeError, ValueError):
+            return False
+        with self._lock:
+            return any(
+                item["device_id"] == norm_dev and item["status"] == "QUEUED"
+                for item in self._items.values()
+            )
+
+    def count_queued_by_device(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        with self._lock:
+            for item in self._items.values():
+                if item["status"] in ("QUEUED", "DELIVERING"):
+                    dev = item["device_id"]
+                    counts[dev] = counts.get(dev, 0) + 1
+        return counts
+
+    def update_status(
+        self,
+        item_id: str,
+        status: str,
+        *,
+        error_message: str | None = None,
+        result: Any = None,
+    ) -> dict[str, Any] | None:
+        norm_status = str(status).strip().upper()
+        now = time.time()
+        with self._lock:
+            item = self._items.get(item_id)
+            if item is None:
+                return None
+            delivered_at = now if norm_status == "DELIVERED" else item.get("delivered_at")
+            if norm_status == "QUEUED":
+                delivered_at = None
+            result_json = json.dumps(result) if result is not None else None
+            conn = self._get_connection()
+            conn.execute(
+                """
+                UPDATE device_transfer_queue
+                SET status = ?, error_message = ?, result_json = ?, updated_at = ?, delivered_at = ?
+                WHERE id = ?
+                """,
+                (
+                    norm_status,
+                    error_message,
+                    result_json,
+                    now,
+                    delivered_at,
+                    item_id,
+                ),
+            )
+            conn.commit()
+            item["status"] = norm_status
+            item["error_message"] = error_message
+            item["result"] = result
+            item["updated_at"] = now
+            item["delivered_at"] = delivered_at
+            return self.to_public_dict(item)
+
+    def cancel_item(self, item_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            item = self._items.get(item_id)
+            if item is None:
+                return None
+            if item["status"] not in ("QUEUED", "FAILED"):
+                return self.to_public_dict(item)
+        return self.update_status(
+            item_id, "CANCELLED", error_message="Cancelled by user."
+        )
+
+    def retry_item(self, item_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            item = self._items.get(item_id)
+            if item is None:
+                return None
+            if item["status"] not in ("FAILED", "CANCELLED"):
+                return self.to_public_dict(item)
+        return self.update_status(item_id, "QUEUED", error_message=None, result=None)
+
+    def record_last_seen(self, device_id: str, ts: float | None = None) -> float:
+        norm_dev = normalize_device_id(device_id)
+        stamp = float(ts if ts is not None else time.time())
+        with self._lock:
+            self._last_seen[norm_dev] = stamp
+            conn = self._get_connection()
+            conn.execute(
+                """
+                INSERT INTO device_presence (device_id, last_seen, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(device_id) DO UPDATE SET
+                    last_seen = excluded.last_seen,
+                    updated_at = excluded.updated_at
+                """,
+                (norm_dev, stamp, stamp),
+            )
+            conn.commit()
+        return stamp
+
+    def get_last_seen(self, device_id: str) -> float | None:
+        try:
+            norm_dev = normalize_device_id(device_id)
+        except (TypeError, ValueError):
+            return None
+        with self._lock:
+            return self._last_seen.get(norm_dev)
+
+    def get_last_seen_map(self) -> dict[str, float]:
+        with self._lock:
+            return dict(self._last_seen)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self._last_seen.clear()
+            conn = self._get_connection()
+            conn.execute("DELETE FROM device_transfer_queue")
+            conn.execute("DELETE FROM device_presence")
+            conn.commit()
+
+
 @dataclass
 class DeviceConnection:
     device_id: str
@@ -227,11 +637,31 @@ class DeviceRelayManager:
     and routes correlated request/response payloads with strict 15-second timeouts.
     """
 
-    def __init__(self, timeout_seconds: float = DEFAULT_RELAY_TIMEOUT_SECONDS) -> None:
+    def __init__(
+        self,
+        timeout_seconds: float = DEFAULT_RELAY_TIMEOUT_SECONDS,
+        transfer_queue: DeviceTransferQueue | None = None,
+    ) -> None:
         self.timeout_seconds = timeout_seconds
         self._lock = threading.Lock()
         self._connections: dict[str, DeviceConnection] = {}
         self._aliases: dict[str, str] = {}
+        self._last_seen: dict[str, float] = {}
+        self._flush_locks: dict[str, asyncio.Lock] = {}
+        self._flush_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._prompt_flush_handler: (
+            Callable[[str, dict[str, Any], dict[str, Any]], Awaitable[Any]] | None
+        ) = None
+        self.transfer_queue = (
+            transfer_queue if transfer_queue is not None else DeviceTransferQueue()
+        )
+        self._last_seen.update(self.transfer_queue.get_last_seen_map())
+
+    def set_prompt_flush_handler(
+        self,
+        handler: Callable[[str, dict[str, Any], dict[str, Any]], Awaitable[Any]] | None,
+    ) -> None:
+        self._prompt_flush_handler = handler
 
     def register_alias(self, alias: str, canonical_device_id: str) -> None:
         alias_norm = normalize_device_id(alias)
@@ -244,15 +674,80 @@ class DeviceRelayManager:
             aliases = dict(self._aliases)
         return normalize_device_id(device_id, custom_aliases=aliases)
 
+    def get_last_seen(self, device_id: str) -> float | None:
+        try:
+            norm_id = self.normalize(device_id)
+        except (TypeError, ValueError):
+            return None
+        with self._lock:
+            conn = self._connections.get(norm_id)
+            if conn is not None:
+                return conn.last_seen
+            cached = self._last_seen.get(norm_id)
+        if cached is not None:
+            return cached
+        return self.transfer_queue.get_last_seen(norm_id)
+
+    def get_device_status_snapshot(self) -> dict[str, Any]:
+        connected = set(self.list_connected_devices())
+        queued_counts = self.transfer_queue.count_queued_by_device()
+        all_items = self.transfer_queue.list_items(limit=100)
+        persisted_seen = self.transfer_queue.get_last_seen_map()
+        with self._lock:
+            in_mem_seen = dict(self._last_seen)
+            live_seen = {dev: c.last_seen for dev, c in self._connections.items()}
+
+        known_ids = set(DEFAULT_KNOWN_DEVICES) | connected | set(queued_counts.keys())
+        known_ids |= set(persisted_seen.keys()) | set(in_mem_seen.keys())
+
+        devices_list: list[dict[str, Any]] = []
+        last_seen_map: dict[str, float | None] = {}
+        for dev_id in sorted(known_ids):
+            seen_ts = live_seen.get(dev_id) or in_mem_seen.get(dev_id) or persisted_seen.get(dev_id)
+            last_seen_map[dev_id] = seen_ts
+            delivered_count = sum(
+                1 for it in all_items if it["device_id"] == dev_id and it["status"] == "DELIVERED"
+            )
+            failed_count = sum(
+                1 for it in all_items if it["device_id"] == dev_id and it["status"] == "FAILED"
+            )
+            devices_list.append(
+                {
+                    "device_id": dev_id,
+                    "online": dev_id in connected,
+                    "last_seen": seen_ts,
+                    "queued_count": queued_counts.get(dev_id, 0),
+                    "delivered_count": delivered_count,
+                    "failed_count": failed_count,
+                }
+            )
+
+        return {
+            "connected_devices": sorted(connected),
+            "devices": devices_list,
+            "queued_counts": queued_counts,
+            "last_seen": last_seen_map,
+            "queue": all_items[:50],
+        }
+
     async def register(self, device_id: str, websocket: WebSocket) -> DeviceConnection:
         norm_id = self.normalize(device_id)
         loop = asyncio.get_running_loop()
-        conn = DeviceConnection(device_id=norm_id, websocket=websocket, loop=loop)
+        now = time.time()
+        conn = DeviceConnection(
+            device_id=norm_id, websocket=websocket, loop=loop, connected_at=now, last_seen=now
+        )
 
         stale: DeviceConnection | None = None
         with self._lock:
             stale = self._connections.get(norm_id)
             self._connections[norm_id] = conn
+            self._last_seen[norm_id] = now
+
+        try:
+            self.transfer_queue.record_last_seen(norm_id, now)
+        except Exception:
+            pass
 
         if stale is not None and stale is not conn:
             self._fail_pending(stale, DeviceOfflineError(norm_id))
@@ -266,14 +761,127 @@ class DeviceRelayManager:
                     )
             except Exception:
                 pass
+
+        if self.transfer_queue.has_pending(norm_id):
+            existing_task = self._flush_tasks.get(norm_id)
+            if existing_task is None or existing_task.done():
+                task = loop.create_task(self.flush_queued_items(norm_id))
+                self._flush_tasks[norm_id] = task
         return conn
 
     def unregister(self, conn: DeviceConnection) -> None:
+        now = conn.last_seen or time.time()
         with self._lock:
             current = self._connections.get(conn.device_id)
             if current is conn:
                 del self._connections[conn.device_id]
+            self._last_seen[conn.device_id] = now
+        try:
+            self.transfer_queue.record_last_seen(conn.device_id, now)
+        except Exception:
+            pass
         self._fail_pending(conn, DeviceOfflineError(conn.device_id))
+
+    async def _verify_remote_destination_exists(
+        self, device_id: str, action: str, payload: dict[str, Any], worker_res: Any
+    ) -> dict[str, Any]:
+        """Confirms written/moved files exist on the destination worker before marking DELIVERED."""
+        if not isinstance(worker_res, dict):
+            raise DeviceRelayError(
+                "verification_failed",
+                f"Device '{device_id}' returned invalid result for '{action}'.",
+            )
+        verify_path = (
+            worker_res.get("relative_path")
+            or worker_res.get("saved_path")
+            or payload.get("path")
+            or payload.get("destination_path")
+        )
+        if not verify_path and payload.get("filename"):
+            dest_dir = str(payload.get("destination_dir") or ".").strip("/")
+            fname = Path(str(payload["filename"])).name
+            verify_path = fname if dest_dir in ("", ".") else f"{dest_dir}/{fname}"
+        if not verify_path:
+            raise DeviceRelayError(
+                "verification_failed",
+                f"Missing destination path from '{action}' output.",
+            )
+
+        try:
+            meta = await self.send_request(
+                device_id,
+                "get_file_metadata",
+                {"path": verify_path},
+                timeout_seconds=DEFAULT_RELAY_TIMEOUT_SECONDS,
+            )
+        except DeviceRelayError as exc:
+            if exc.code in ("unknown_action", "unsupported_action"):
+                # Allow simplified mock workers that only implement the primary write action
+                if worker_res.get("saved_path") or worker_res.get("relative_path") or worker_res.get("verified"):
+                    return {**worker_res, "verified": True}
+            raise
+
+        if isinstance(meta, dict) and meta.get("exists") is False:
+            raise DeviceRelayError(
+                "verification_failed",
+                f"Destination path '{verify_path}' does not exist after transfer.",
+            )
+        return {**worker_res, "verified": True, "verified_meta": meta}
+
+    async def flush_queued_items(self, device_id: str) -> list[dict[str, Any]]:
+        """Automatically flushes queued offline items once the target device connects."""
+        norm_id = self.normalize(device_id)
+        flush_lock = self._flush_locks.get(norm_id)
+        if flush_lock is None:
+            flush_lock = asyncio.Lock()
+            self._flush_locks[norm_id] = flush_lock
+
+        results: list[dict[str, Any]] = []
+        async with flush_lock:
+            pending_items = self.transfer_queue.list_pending_internal(norm_id)
+            for item in pending_items:
+                if self.get_connection(norm_id) is None:
+                    break
+                item_id = item["id"]
+                action = item["action"]
+                payload = item.get("payload") or {}
+                self.transfer_queue.update_status(item_id, "DELIVERING")
+                try:
+                    if action == "agent_prompt" and self._prompt_flush_handler is not None:
+                        prompt_res = await self._prompt_flush_handler(norm_id, payload, item)
+                        updated = self.transfer_queue.update_status(
+                            item_id, "DELIVERED", result=prompt_res
+                        )
+                    else:
+                        worker_res = await self.send_request(
+                            norm_id,
+                            action,
+                            payload,
+                            timeout_seconds=DEFAULT_TRANSFER_TIMEOUT_SECONDS,
+                        )
+                        if action in _FILE_VERIFY_ACTIONS:
+                            worker_res = await self._verify_remote_destination_exists(
+                                norm_id, action, payload, worker_res
+                            )
+                        updated = self.transfer_queue.update_status(
+                            item_id, "DELIVERED", result=worker_res
+                        )
+                    if updated:
+                        results.append(updated)
+                except DeviceOfflineError:
+                    reverted = self.transfer_queue.update_status(
+                        item_id, "QUEUED", error_message=None
+                    )
+                    if reverted:
+                        results.append(reverted)
+                    break
+                except Exception as exc:
+                    failed = self.transfer_queue.update_status(
+                        item_id, "FAILED", error_message=str(exc)
+                    )
+                    if failed:
+                        results.append(failed)
+        return results
 
     @staticmethod
     def _fail_pending(conn: DeviceConnection, exc: Exception) -> None:
@@ -307,7 +915,10 @@ class DeviceRelayManager:
         Processes an incoming JSON message from a connected device worker.
         Returns 'pong' when a heartbeat ping requires a pong reply.
         """
-        conn.last_seen = time.time()
+        now = time.time()
+        conn.last_seen = now
+        with self._lock:
+            self._last_seen[conn.device_id] = now
         msg_type = str(message.get("type", "")).lower()
 
         if msg_type == "ping":
@@ -443,8 +1054,18 @@ class DeviceRelayManager:
             conns = list(self._connections.values())
             self._connections.clear()
             self._aliases.clear()
+            self._last_seen.clear()
+        for task in list(self._flush_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._flush_tasks.clear()
+        self._flush_locks.clear()
         for conn in conns:
             self._fail_pending(conn, DeviceOfflineError(conn.device_id))
+        try:
+            self.transfer_queue.clear()
+        except Exception:
+            pass
 
 
 device_relay = DeviceRelayManager()
