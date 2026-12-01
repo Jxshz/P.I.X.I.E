@@ -1370,6 +1370,16 @@ body[data-state="SPEAKING"] .icon-stop {
     border-color: var(--text-muted);
 }
 
+.voice-speed-select {
+    flex: 0 0 auto;
+    width: auto;
+    min-width: 4.5rem;
+}
+
+body[data-state="SPEAKING"] #plasma-orb-container {
+    cursor: pointer;
+}
+
 .connection-action-btn {
     background-color: transparent;
     color: var(--text-muted);

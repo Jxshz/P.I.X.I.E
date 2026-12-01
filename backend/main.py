@@ -3,6 +3,7 @@ import base64
 import hmac
 import importlib.util
 import io
+import math
 import os
 import re
 import sqlite3
@@ -305,7 +306,9 @@ class StorageCancelRequest(BaseModel):
 
 
 DEFAULT_TTS_VOICE = "en-GB-RyanNeural"
-DEFAULT_TTS_RATE = "+12%"
+DEFAULT_TTS_RATE = "+0%"
+MIN_TTS_RATE_MULTIPLIER = 0.85
+MAX_TTS_RATE_MULTIPLIER = 1.25
 MAX_TTS_CHARS = 1200
 TTS_SYNTHESIS_MAX_ATTEMPTS = 3
 TTS_SYNTHESIS_TIMEOUT_SECONDS = 8.0
@@ -348,22 +351,40 @@ _tts_audio_cache: OrderedDict[tuple[int, str, str, str], bytes] = OrderedDict()
 _tts_cache_lock = threading.Lock()
 
 
-def _clamp_tts_rate(raw_rate: str | None, fallback: str = DEFAULT_TTS_RATE) -> str:
-    """Clamps Edge-TTS percentage rate strings to [+5%, +30%] so playback stays crisp."""
-    candidate = (raw_rate or "").strip()
+def _clamp_tts_rate(
+    raw_rate: str | float | None, fallback: str = DEFAULT_TTS_RATE
+) -> str:
+    """Clamps Edge-TTS numeric [0.85, 1.25] or percent [-15%, +25%] rates safely."""
+    if raw_rate is None or isinstance(raw_rate, bool):
+        return fallback
+    if isinstance(raw_rate, (int, float)):
+        val = float(raw_rate)
+        if not math.isfinite(val) or val <= 0:
+            return fallback
+        clamped = max(MIN_TTS_RATE_MULTIPLIER, min(MAX_TTS_RATE_MULTIPLIER, val))
+        return f"{round((clamped - 1.0) * 100):+d}%"
+    candidate = str(raw_rate).strip()
     if not candidate:
         return fallback
-    match = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)%", candidate)
-    if not match:
-        return fallback
-    pct = max(5.0, min(30.0, float(match.group(1))))
-    return f"+{round(pct)}%"
+    pct_match = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)%", candidate)
+    if pct_match:
+        min_pct = round((MIN_TTS_RATE_MULTIPLIER - 1.0) * 100)
+        max_pct = round((MAX_TTS_RATE_MULTIPLIER - 1.0) * 100)
+        pct = max(float(min_pct), min(float(max_pct), float(pct_match.group(1))))
+        return f"{round(pct):+d}%"
+    if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", candidate):
+        val = float(candidate)
+        if not math.isfinite(val) or val <= 0:
+            return fallback
+        clamped = max(MIN_TTS_RATE_MULTIPLIER, min(MAX_TTS_RATE_MULTIPLIER, val))
+        return f"{round((clamped - 1.0) * 100):+d}%"
+    return fallback
 
 
 class TTSRequest(BaseModel):
     text: str
     voice: str | None = None
-    rate: str | None = None
+    rate: str | float | None = None
     persist: bool = False
 
 
@@ -596,6 +617,8 @@ def _prepare_tts_text(raw_text: str) -> str:
     if not stripped:
         raise HTTPException(status_code=400, detail="Text must not be empty.")
     spoken = generate_spoken_response(stripped).strip()
+    spoken = re.sub(r"https?://\S+", "", spoken)
+    spoken = re.sub(r"\s{2,}", " ", spoken).strip()
     if not spoken:
         raise HTTPException(status_code=400, detail="Spoken text must not be empty.")
     capped = spoken[:MAX_TTS_CHARS].strip()
@@ -765,6 +788,7 @@ async def tts_endpoint(payload: TTSRequest):
             "Content-Length": str(len(audio_bytes)),
             "Cache-Control": "no-store",
             "X-Pixie-TTS-Voice": voice,
+            "X-Pixie-TTS-Rate": rate,
         },
     )
 

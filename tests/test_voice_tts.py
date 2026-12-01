@@ -89,9 +89,10 @@ def test_tts_strips_markdown_uses_defaults_and_streams_mp3(monkeypatch):
     assert res.headers["content-type"].startswith("audio/mpeg")
     assert res.headers["content-length"] == "7"
     assert res.headers["x-pixie-tts-voice"] == "en-GB-RyanNeural"
+    assert res.headers["x-pixie-tts-rate"] == "+0%"
     assert res.content == b"ID3\xff\xfb\x90\x00"
     assert captured["voice"] == "en-GB-RyanNeural"
-    assert captured["rate"] == "+12%"
+    assert captured["rate"] == "+0%"
     assert "Pixie" in captured["text"]
     assert "*" not in captured["text"]
     assert "#" not in captured["text"]
@@ -106,6 +107,8 @@ def test_tts_respects_env_defaults_and_explicit_overrides(monkeypatch):
         conn = main_module.session_manager.session_store._get_connection()
         conn.execute("DELETE FROM settings WHERE key = ?", (main_module.TTS_SETTING_KEY,))
         conn.commit()
+    with main_module._tts_cache_lock:
+        main_module._tts_audio_cache.clear()
     monkeypatch.setenv("PIXIE_TTS_VOICE", "en-US-AndrewNeural")
     monkeypatch.setenv("PIXIE_TTS_RATE", "+15%")
     monkeypatch.setattr(main_module, "edge_tts", _make_fake_edge_tts(captured))
@@ -123,13 +126,39 @@ def test_tts_respects_env_defaults_and_explicit_overrides(monkeypatch):
     assert captured["voice"] == "en-GB-SoniaNeural"
     assert captured["rate"] == "+5%"
 
-    # Sluggish or negative rates are clamped up to at least +5% (never 0.5x)
+    # Numeric multipliers [0.85, 1.25] convert cleanly and clamp safely
+    res_numeric = client.post(
+        "/api/tts",
+        json={"text": "Numeric neutral.", "rate": 1.0},
+    )
+    assert res_numeric.status_code == 200
+    assert captured["rate"] == "+0%"
+
     res_slow = client.post(
         "/voice/tts",
-        json={"text": "No sluggish speed.", "rate": "-50%"},
+        json={"text": "No sluggish speed.", "rate": 0.5},
     )
     assert res_slow.status_code == 200
-    assert captured["rate"] == "+5%"
+    assert captured["rate"] == "-15%"
+
+    res_fast = client.post(
+        "/voice/tts",
+        json={"text": "Capped speed.", "rate": 2.0},
+    )
+    assert res_fast.status_code == 200
+    assert captured["rate"] == "+25%"
+
+    # Cache keys isolate rate so 1.0x and 1.15x synthesize separately
+    calls_before = captured["calls"]
+    res_rate_a = client.post("/api/tts", json={"text": "Speed cache check.", "rate": 1.0})
+    assert res_rate_a.status_code == 200
+    assert captured["calls"] == calls_before + 1
+    assert captured["rate"] == "+0%"
+
+    res_rate_b = client.post("/api/tts", json={"text": "Speed cache check.", "rate": 1.15})
+    assert res_rate_b.status_code == 200
+    assert captured["calls"] == calls_before + 2
+    assert captured["rate"] == "+15%"
 
 
 def test_tts_rejects_invalid_voice_and_persists_global_voice_selection(monkeypatch):
@@ -317,16 +346,23 @@ def test_persona_render_defaults_and_frontend_config():
     assert "PIXIE_TTS_VOICE" in render_yaml
     assert "en-GB-RyanNeural" in render_yaml
     assert "PIXIE_TTS_RATE" in render_yaml
-    assert "+12%" in render_yaml
+    assert "+0%" in render_yaml
+
+    index_html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    assert 'id="voice-speed-select"' in index_html
 
     app_js = (ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
     assert "/api/tts" in app_js
     assert "/api/tts/voices" in app_js
     assert "new Audio(" in app_js
     assert "neuralVoice: 'en-GB-RyanNeural'" in app_js
-    assert "neuralRate: '+12%'" in app_js
-    assert "rate: 1.12" in app_js
-    assert "Math.max(1.0, Math.min(1.3," in app_js
+    assert "neuralRate: speedMultiplierToNeuralRate(initialSpeechRate)" in app_js
+    assert "audioPlaybackRate: 1.0" in app_js
+    assert "const DEFAULT_SPEECH_RATE = 1.0;" in app_js
+    assert "enqueueSpeech" in app_js
+    assert "clearSpeechQueue" in app_js
+    assert "interruptSpeech" in app_js
+    assert "formatTextForSpeech" in app_js
     assert "voiceschanged" in app_js
     assert "AltRight" in app_js
     assert "AudioVolumeDown" in app_js
@@ -334,6 +370,7 @@ def test_persona_render_defaults_and_frontend_config():
     assert "volumechange" in app_js
     assert "voice-toggle-btn" in app_js
     assert "voice-profile-select" in app_js
+    assert "voice-speed-select" in app_js
     for voice_name in (
         "Ryan",
         "Daniel",
@@ -595,22 +632,36 @@ vm.runInContext(src, context);
 
     const voiceCfg = vm.runInContext('VOICE_CONFIG', context);
     assert.equal(voiceCfg.neuralVoice, 'en-GB-RyanNeural');
-    assert.equal(voiceCfg.neuralRate, '+12%');
+    assert.equal(voiceCfg.neuralRate, '+0%');
+    assert.equal(voiceCfg.audioPlaybackRate, 1.0);
     assert.equal(voiceCfg.ttsTimeoutMs, 8000);
     assert.equal(voiceCfg.ttsRetryCount, 1);
-    assert.equal(voiceCfg.rate, 1.12);
-    assert.equal(context.clampSpeechRate(0.5), 1.0);
-    assert.equal(context.clampSpeechRate(1.12), 1.12);
-    assert.equal(context.clampSpeechRate(2.0), 1.3);
-    assert.equal(context.clampSpeechRate(NaN), 1.12);
+    assert.equal(voiceCfg.rate, 1.0);
+    assert.equal(context.clampSpeechRate(0.5), 0.85);
+    assert.equal(context.clampSpeechRate(1.0), 1.0);
+    assert.equal(context.clampSpeechRate(1.15), 1.15);
+    assert.equal(context.clampSpeechRate(2.0), 1.25);
+    assert.equal(context.clampSpeechRate(NaN), 1.0);
+
+    // Speech formatting strips markdown, URLs, and JSON blocks while preserving plain prose
+    const formattedSpeech = context.formatTextForSpeech(
+        '# Summary\\n**Hello** `code` from [Docs](https://docs.example.com) and https://raw.example.com/file\\n```json\\n{"status": "ok"}\\n```'
+    );
+    assert.ok(!formattedSpeech.includes('#'));
+    assert.ok(!formattedSpeech.includes('**'));
+    assert.ok(!formattedSpeech.includes('`'));
+    assert.ok(!formattedSpeech.includes('https://'));
+    assert.ok(!formattedSpeech.includes('{"status"'));
+    assert.ok(formattedSpeech.includes('Hello code from Docs'));
 
     // 1. AltRight while speaking prevents default and calls stopSpeaking()
     const play1 = context.speakText('Testing Right Option stop shortcut.');
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(elements['agent-status'].textContent, 'SPEAKING');
     assert.equal(ttsFetchBodies[0].voice, 'en-GB-RyanNeural');
-    assert.equal(ttsFetchBodies[0].rate, '+12%');
+    assert.equal(ttsFetchBodies[0].rate, 1.0);
     const audio1 = createdAudios[0];
+    assert.equal(audio1.playbackRate, 1.0);
     let prevented = false;
     context.document.dispatchEvent({
         type: 'keydown',
@@ -687,7 +738,7 @@ vm.runInContext(src, context);
     await context.speakText('Testing fallback voice and rate.');
     assert.equal(ttsAttemptCount - attemptsBeforeFallback, 1);
     assert.equal(spokenUtterances.length, 1);
-    assert.equal(spokenUtterances[0].rate, 1.12);
+    assert.equal(spokenUtterances[0].rate, 1.0);
     assert.equal(spokenUtterances[0].voice.name, 'Daniel');
 
     // Recovery back to neural TTS when backend is reachable again
@@ -699,13 +750,79 @@ vm.runInContext(src, context);
     createdAudios[createdAudios.length - 1].onended();
     await playRecover;
 
-    // Clamps any slow rate like 0.5x up to >= 1.0 in offline fallback
+    // Clamps any slow rate like 0.5x up to 0.85x in offline fallback, then restores 1.0x
     failTtsEndpoint = true;
     voiceCfg.rate = 0.5;
     await context.speakText('Testing slow rate clamp.');
     assert.equal(spokenUtterances.length, 2);
-    assert.equal(spokenUtterances[1].rate, 1.0);
-    voiceCfg.rate = 1.12;
+    assert.equal(spokenUtterances[1].rate, 0.85);
+    context.setSpeechSpeed(1.0);
+
+    // 5b. Speed selector persists selection to localStorage and updates /api/tts rate cleanly
+    failTtsEndpoint = false;
+    const speedSelectEl = elements['voice-speed-select'];
+    assert.ok(speedSelectEl);
+    speedSelectEl.value = '1.15';
+    speedSelectEl.listeners.change[0]({ target: { value: '1.15' } });
+    assert.equal(voiceCfg.rate, 1.15);
+    assert.equal(fakeStorage.getItem('pixie_voice_speed'), '1.15');
+    const playFast = context.speakText('Testing 1.15x speed.');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(ttsFetchBodies[ttsFetchBodies.length - 1].rate, 1.15);
+    createdAudios[createdAudios.length - 1].onended();
+    await playFast;
+    context.setSpeechSpeed(1.0);
+    assert.equal(voiceCfg.rate, 1.0);
+
+    // 5c. FIFO speech queue plays sequentially without overlapping and clearSpeechQueue cancels pending items
+    const audiosBeforeQueue = createdAudios.length;
+    const q1 = context.enqueueSpeech('First queued item.');
+    const q2 = context.enqueueSpeech('Second queued item.');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(createdAudios.length, audiosBeforeQueue + 1);
+    assert.equal(elements['agent-status'].textContent, 'SPEAKING');
+    createdAudios[createdAudios.length - 1].onended();
+    await q1;
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(createdAudios.length, audiosBeforeQueue + 2);
+    createdAudios[createdAudios.length - 1].onended();
+    await q2;
+    assert.equal(elements['agent-status'].textContent, 'IDLE');
+
+    // 5d. Barge-in interruption (orb tap, mic press, typing in #user-input) halts playback & clears queue
+    const audiosBeforeOrbTap = createdAudios.length;
+    const b1 = context.enqueueSpeech('Interrupted by orb tap.');
+    const b2 = context.enqueueSpeech('Should never play after orb tap.');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(createdAudios.length, audiosBeforeOrbTap + 1);
+    elements['plasma-orb-container'].listeners.click[0]();
+    await Promise.all([b1, b2]);
+    assert.equal(createdAudios.length, audiosBeforeOrbTap + 1);
+    assert.equal(elements['agent-status'].textContent, 'INTERRUPTED');
+
+    const bMic1 = context.enqueueSpeech('Interrupted by mic tap.');
+    const bMic2 = context.enqueueSpeech('Queued item cleared by mic tap.');
+    await new Promise((r) => setTimeout(r, 20));
+    elements['mic-btn'].listeners.click[0]();
+    await Promise.all([bMic1, bMic2]);
+    assert.equal(elements['agent-status'].textContent, 'LISTENING');
+
+    const bType = context.enqueueSpeech('Interrupted by typing.');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(elements['agent-status'].textContent, 'SPEAKING');
+    elements['user-input'].listeners.keydown[0]({ key: 'H' });
+    await bType;
+    assert.equal(elements['agent-status'].textContent, 'INTERRUPTED');
+
+    // clearSpeechQueue prevents pending queued items from leaking into later turns
+    const audiosBeforeClear = createdAudios.length;
+    const c1 = context.enqueueSpeech('Active clip before clear.');
+    const c2 = context.enqueueSpeech('Queued clip dropped on clear.');
+    await new Promise((r) => setTimeout(r, 20));
+    context.stopSpeaking('IDLE');
+    await Promise.all([c1, c2]);
+    assert.equal(createdAudios.length, audiosBeforeClear + 1);
+    assert.equal(elements['agent-status'].textContent, 'IDLE');
 
     // 6. Voice toggle button mutes/unmutes TTS cleanly
     const voiceToggleEl = elements['voice-toggle-btn'];

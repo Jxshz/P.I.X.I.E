@@ -33,4 +33,4 @@ services:
       - key: PIXIE_TTS_VOICE
         value: "en-GB-RyanNeural"
       - key: PIXIE_TTS_RATE
-        value: "+12%"
+        value: "+0%"
