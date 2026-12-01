@@ -4914,11 +4914,207 @@ function renderTaskCentreList(tasksData) {
     }
 }
 
+function formatAutomationTriggerLabel(defn) {
+    const trig = defn && defn.trigger_definition ? defn.trigger_definition : {};
+    const cfg = trig.configuration || {};
+    if (trig.type === 'state') {
+        const dev = cfg.device_id ? String(cfg.device_id).toUpperCase() : 'ANY DEVICE';
+        return `Event: ${dev} ${cfg.event || 'device_online'}`;
+    }
+    if (cfg.type === 'daily') {
+        return `Daily ${cfg.time || '08:00'} (${cfg.timezone || 'UTC'})`;
+    }
+    if (cfg.type === 'weekly') {
+        const days = Array.isArray(cfg.days) ? cfg.days.map((d) => d.slice(0, 3)).join(', ') : '';
+        return `Weekly ${days} ${cfg.time || '08:00'}`;
+    }
+    if (cfg.type === 'exact') {
+        return `Once @ ${cfg.timestamp || ''}`;
+    }
+    return String(trig.type || 'trigger');
+}
+
+function renderAutomationsList(data) {
+    const listEl = document.getElementById('automations-list');
+    const summaryEl = document.getElementById('automations-summary');
+    const automations = data && Array.isArray(data.automations) ? data.automations : [];
+    if (summaryEl) {
+        summaryEl.textContent = `${automations.length} RULE${automations.length === 1 ? '' : 'S'}`;
+    }
+    if (!listEl) return;
+    listEl.innerHTML = '';
+    if (!automations.length) {
+        const empty = document.createElement('div');
+        empty.className = 'history-empty';
+        empty.textContent = 'NO AUTOMATIONS CONFIGURED';
+        listEl.appendChild(empty);
+        return;
+    }
+
+    for (const rule of automations) {
+        const card = document.createElement('div');
+        card.className = 'task-item-card';
+
+        const header = document.createElement('div');
+        header.className = 'task-item-header';
+        const titleEl = document.createElement('span');
+        titleEl.className = 'task-item-title';
+        titleEl.textContent = String(rule.name || 'Automation');
+        const statusEl = document.createElement('span');
+        const isEnabled = Boolean(rule.enabled);
+        statusEl.className = `task-item-status${isEnabled ? ' is-active' : ''}`;
+        statusEl.textContent = isEnabled ? 'ENABLED' : 'DISABLED';
+        header.appendChild(titleEl);
+        header.appendChild(statusEl);
+        card.appendChild(header);
+
+        const metaEl = document.createElement('div');
+        metaEl.className = 'task-item-meta';
+        const latest = rule.latest_execution && rule.latest_execution.status
+            ? ` · Last: ${rule.latest_execution.status}`
+            : '';
+        metaEl.textContent = `${formatAutomationTriggerLabel(rule)}${latest}`;
+        card.appendChild(metaEl);
+
+        const actionsEl = document.createElement('div');
+        actionsEl.className = 'task-item-actions';
+
+        const toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.className = 'connection-action-btn';
+        toggleBtn.textContent = isEnabled ? 'Disable' : 'Enable';
+        toggleBtn.addEventListener('click', async () => {
+            toggleBtn.disabled = true;
+            try {
+                await apiFetch(
+                    `${API_BASE}/api/automations/${encodeURIComponent(rule.automation_id)}`,
+                    {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ enabled: !isEnabled })
+                    },
+                    false
+                );
+            } finally {
+                await updateAutomationsPanel();
+            }
+        });
+
+        const deleteBtn = document.createElement('button');
+        deleteBtn.type = 'button';
+        deleteBtn.className = 'connection-action-btn';
+        deleteBtn.textContent = 'Delete';
+        deleteBtn.addEventListener('click', async () => {
+            deleteBtn.disabled = true;
+            try {
+                await apiFetch(
+                    `${API_BASE}/api/automations/${encodeURIComponent(rule.automation_id)}`,
+                    { method: 'DELETE' },
+                    false
+                );
+            } finally {
+                await updateAutomationsPanel();
+            }
+        });
+
+        actionsEl.appendChild(toggleBtn);
+        actionsEl.appendChild(deleteBtn);
+        card.appendChild(actionsEl);
+        listEl.appendChild(card);
+    }
+}
+
+async function updateAutomationsPanel() {
+    try {
+        const res = await apiFetch(`${API_BASE}/api/automations`, {}, false);
+        if (res && res.ok) {
+            const data = await res.json();
+            renderAutomationsList(data);
+        }
+    } catch (_) {
+        // Ignore offline errors
+    }
+}
+
+async function createAutomationPreset(presetKind) {
+    let tz = 'UTC';
+    try {
+        tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    } catch (_) {
+        tz = 'UTC';
+    }
+    const payload =
+        presetKind === 'mac_online_briefing'
+            ? {
+                  name: 'On Mac Online → Daily Briefing',
+                  description: 'Runs safe daily briefing when Mac device worker comes online',
+                  trigger_definition: {
+                      type: 'state',
+                      configuration: {
+                          source: 'device_relay',
+                          event: 'device_online',
+                          device_id: 'mac',
+                          cooldown_seconds: 300
+                      }
+                  },
+                  workflow_definition: {
+                      steps: [
+                          {
+                              step_id: 'briefing',
+                              tool_name: 'daily_briefing',
+                              arguments: {},
+                              dependencies: []
+                          }
+                      ]
+                  },
+                  enabled: true
+              }
+            : {
+                  name: 'Morning Briefing (08:00)',
+                  description: 'Runs safe daily briefing every morning at 08:00',
+                  trigger_definition: {
+                      type: 'time',
+                      configuration: {
+                          type: 'daily',
+                          time: '08:00',
+                          timezone: tz
+                      }
+                  },
+                  workflow_definition: {
+                      steps: [
+                          {
+                              step_id: 'briefing',
+                              tool_name: 'daily_briefing',
+                              arguments: {},
+                              dependencies: []
+                          }
+                      ]
+                  },
+                  enabled: true
+              };
+
+    const res = await apiFetch(
+        `${API_BASE}/api/automations`,
+        {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        },
+        false
+    );
+    if (res && res.ok) {
+        await updateAutomationsPanel();
+        return true;
+    }
+    return false;
+}
+
 async function updateTaskCentre() {
     try {
-        const [tasksRes, devicesRes] = await Promise.all([
+        const [tasksRes, devicesRes, automationsRes] = await Promise.all([
             apiFetch(`${API_BASE}/api/tasks`, {}, false),
-            apiFetch(`${API_BASE}/api/devices/status`, {}, false)
+            apiFetch(`${API_BASE}/api/devices/status`, {}, false),
+            apiFetch(`${API_BASE}/api/automations`, {}, false)
         ]);
         if (tasksRes && tasksRes.ok) {
             const tasksData = await tasksRes.json();
@@ -4927,6 +5123,10 @@ async function updateTaskCentre() {
         if (devicesRes && devicesRes.ok) {
             const devicesData = await devicesRes.json();
             renderTaskCentreDevices(devicesData);
+        }
+        if (automationsRes && automationsRes.ok) {
+            const autoData = await automationsRes.json();
+            renderAutomationsList(autoData);
         }
     } catch (_) {
         // Ignore background refresh failures in offline environments
@@ -5297,6 +5497,8 @@ const dailyBriefingBtn = document.getElementById('daily-briefing-btn');
 const memorySearchInput = document.getElementById('memory-search-input');
 const memoryCategorySelect = document.getElementById('memory-category-select');
 const memoryAddBtn = document.getElementById('memory-add-btn');
+const presetMorningBriefingBtn = document.getElementById('preset-morning-briefing-btn');
+const presetMacOnlineBriefingBtn = document.getElementById('preset-mac-online-briefing-btn');
 
 if (drawerTelemetryTabBtn && typeof drawerTelemetryTabBtn.addEventListener === 'function') {
     drawerTelemetryTabBtn.addEventListener('click', () => setDrawerTab('telemetry'));
@@ -5321,6 +5523,12 @@ if (memoryCategorySelect && typeof memoryCategorySelect.addEventListener === 'fu
 }
 if (memoryAddBtn && typeof memoryAddBtn.addEventListener === 'function') {
     memoryAddBtn.addEventListener('click', () => addMemoryFactFromPanel());
+}
+if (presetMorningBriefingBtn && typeof presetMorningBriefingBtn.addEventListener === 'function') {
+    presetMorningBriefingBtn.addEventListener('click', () => createAutomationPreset('morning_briefing'));
+}
+if (presetMacOnlineBriefingBtn && typeof presetMacOnlineBriefingBtn.addEventListener === 'function') {
+    presetMacOnlineBriefingBtn.addEventListener('click', () => createAutomationPreset('mac_online_briefing'));
 }
 
 if (usageToggleBtn) {

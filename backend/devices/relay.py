@@ -652,6 +652,9 @@ class DeviceRelayManager:
         self._prompt_flush_handler: (
             Callable[[str, dict[str, Any], dict[str, Any]], Awaitable[Any]] | None
         ) = None
+        self._device_event_handler: (
+            Callable[[str, str], Awaitable[Any]] | None
+        ) = None
         self.transfer_queue = (
             transfer_queue if transfer_queue is not None else DeviceTransferQueue()
         )
@@ -662,6 +665,41 @@ class DeviceRelayManager:
         handler: Callable[[str, dict[str, Any], dict[str, Any]], Awaitable[Any]] | None,
     ) -> None:
         self._prompt_flush_handler = handler
+
+    def set_device_event_handler(
+        self,
+        handler: Callable[[str, str], Awaitable[Any]] | None,
+    ) -> None:
+        self._device_event_handler = handler
+
+    def _emit_device_event(
+        self,
+        event_name: str,
+        device_id: str,
+        preferred_loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        handler = self._device_event_handler
+        if handler is None:
+            return
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        target_loop = running_loop or preferred_loop
+        if target_loop is None or target_loop.is_closed():
+            return
+        if running_loop is target_loop:
+            target_loop.create_task(handler(event_name, device_id))
+        else:
+            try:
+                target_loop.call_soon_threadsafe(
+                    lambda: None
+                    if target_loop.is_closed()
+                    else target_loop.create_task(handler(event_name, device_id))
+                )
+            except RuntimeError:
+                pass
 
     def register_alias(self, alias: str, canonical_device_id: str) -> None:
         alias_norm = normalize_device_id(alias)
@@ -767,20 +805,27 @@ class DeviceRelayManager:
             if existing_task is None or existing_task.done():
                 task = loop.create_task(self.flush_queued_items(norm_id))
                 self._flush_tasks[norm_id] = task
+        self._emit_device_event("device_online", norm_id, preferred_loop=loop)
         return conn
 
     def unregister(self, conn: DeviceConnection) -> None:
         now = conn.last_seen or time.time()
+        removed_active = False
         with self._lock:
             current = self._connections.get(conn.device_id)
             if current is conn:
                 del self._connections[conn.device_id]
+                removed_active = True
             self._last_seen[conn.device_id] = now
         try:
             self.transfer_queue.record_last_seen(conn.device_id, now)
         except Exception:
             pass
         self._fail_pending(conn, DeviceOfflineError(conn.device_id))
+        if removed_active:
+            self._emit_device_event(
+                "device_offline", conn.device_id, preferred_loop=conn.loop
+            )
 
     async def _verify_remote_destination_exists(
         self, device_id: str, action: str, payload: dict[str, Any], worker_res: Any

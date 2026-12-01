@@ -1,7 +1,26 @@
+import json
+import zoneinfo
+
 from backend.agent.orchestration import ActionOrchestrator, ActionPlan, ActionStep
 from backend.automation.models import AutomationDefinition, TriggerType
 from backend.storage.automation_store import AutomationStore
+from backend.tools.permissions import PermissionLevel
 from backend.tools.registry import ToolRegistry
+
+SAFE_AUTOMATION_TEMPLATE_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "daily_briefing",
+        "list_events",
+        "list_reminders",
+        "read_emails",
+        "search_emails",
+        "summarize_schedule",
+        "combined_schedule_summary",
+        "summarize_reminders",
+        "recommend_task_priorities",
+        "system_diagnostics",
+    }
+)
 
 
 class AutomationValidationError(Exception):
@@ -47,8 +66,6 @@ class AutomationManager:
                     )
 
                 try:
-                    import zoneinfo
-
                     zoneinfo.ZoneInfo(config["timezone"])
                 except Exception:
                     raise AutomationValidationError(
@@ -83,10 +100,27 @@ class AutomationManager:
                     f"Unsupported TIME trigger type: '{t_type}'."
                 )
         elif trigger.type == TriggerType.STATE:
-            if "source" not in trigger.configuration:
+            config = trigger.configuration
+            source = str(config.get("source") or "").strip()
+            if not source:
                 raise AutomationValidationError(
                     "STATE trigger requires a 'source' configuration."
                 )
+            if source == "device_relay":
+                event_name = str(config.get("event") or "device_online").strip()
+                if event_name not in ("device_online", "device_offline"):
+                    raise AutomationValidationError(
+                        f"Unsupported device_relay event '{event_name}'. Allowed: device_online, device_offline."
+                    )
+            if "cooldown_seconds" in config:
+                try:
+                    cooldown = float(config["cooldown_seconds"])
+                    if cooldown < 0:
+                        raise ValueError("negative")
+                except (TypeError, ValueError) as exc:
+                    raise AutomationValidationError(
+                        "STATE trigger cooldown_seconds must be a non-negative number."
+                    ) from exc
         else:
             raise AutomationValidationError(f"Unknown trigger type: {trigger.type}")
 
@@ -115,14 +149,30 @@ class AutomationManager:
         except Exception as e:
             raise AutomationValidationError(f"Workflow validation failed: {e!s}")
 
+        is_preapproved = bool(
+            isinstance(definition.authorization_metadata, dict)
+            and definition.authorization_metadata.get("pre_approved") is True
+        )
+        for step in plan.steps:
+            tool = self.orchestrator.tool_registry.get_tool(step.tool_name)
+            if tool.permission == PermissionLevel.PROHIBITED:
+                raise AutomationValidationError(
+                    f"Automation step '{step.step_id}' uses prohibited tool '{step.tool_name}'."
+                )
+            if tool.permission != PermissionLevel.SAFE and not (
+                is_preapproved and step.tool_name in SAFE_AUTOMATION_TEMPLATE_ALLOWLIST
+            ):
+                raise AutomationValidationError(
+                    f"Automation step '{step.step_id}' uses non-SAFE tool '{step.tool_name}' "
+                    f"({tool.permission.value}) without pre-approved safe template authorization."
+                )
+
     def _validate_definition(self, definition: AutomationDefinition):
         # Validate data bounding
         if not definition.name:
             raise AutomationValidationError("Automation must have a name.")
 
         # Prevent oversized definitions
-        import json
-
         if len(json.dumps(definition.workflow_definition)) > 50000:
             raise AutomationValidationError("Workflow definition is too large.")
 

@@ -38,7 +38,14 @@ except ImportError:
 from backend.agent.core import RateLimitException, sanitize_assistant_response
 from backend.agent.personality import generate_spoken_response
 from backend.agent.session_manager import SessionManager
+from backend.automation.manager import AutomationManager, AutomationValidationError
+from backend.automation.models import (
+    AutomationDefinition,
+    TriggerDefinition,
+)
 from backend.automation.scheduler import TriggerScheduler
+from backend.automation.state_evaluator import StateTriggerEvaluator
+from backend.automation.worker import AutomationWorker
 from backend.devices.relay import (
     DEFAULT_HEARTBEAT_SECONDS,
     DEFAULT_TRANSFER_TIMEOUT_SECONDS,
@@ -89,9 +96,10 @@ from backend.tools.filesystem_read import is_sensitive_path
 db_path = os.getenv("DB_PATH")
 session_manager = SessionManager(db_path=db_path)
 
-# Phase 11.4 Automation Scheduler and Phase 11.5 Worker
+# Phase 6 Scheduled Tasks & Event-Triggered Automations
 scheduler = None
 automation_worker = None
+state_evaluator = None
 automation_store = None
 execution_store = None
 
@@ -104,28 +112,47 @@ def __getattr__(name: str):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global scheduler, automation_store, execution_store
+    global scheduler, automation_worker, state_evaluator, automation_store, execution_store
     if os.getenv("DISABLE_SCHEDULER") != "1":
         automation_store = AutomationStore()
         execution_store = ExecutionStore()
         scheduler = TriggerScheduler(
-            automation_store, execution_store, has_worker=False
+            automation_store, execution_store, has_worker=True
         )
+        default_agent = session_manager.get_or_create_session("default")
+        automation_worker = AutomationWorker(
+            automation_store=automation_store,
+            execution_store=execution_store,
+            queue=scheduler.queue,
+            tool_registry=default_agent.tool_registry,
+        )
+        state_evaluator = StateTriggerEvaluator(
+            automation_store=automation_store,
+            execution_store=execution_store,
+            queue=scheduler.queue,
+        )
+        if hasattr(device_relay, "set_device_event_handler"):
+            device_relay.set_device_event_handler(state_evaluator.handle_device_event)
+        automation_worker.start()
         scheduler.start()
-
-        # automation_worker = AutomationWorker(execution_store, scheduler.queue)
-        # automation_worker.start()  # removed (Phase 11.5 cleanup)
     yield
-    # if automation_worker:
-    # await automation_worker.stop()  # removed (Phase 11.5 cleanup)
+    if hasattr(device_relay, "set_device_event_handler"):
+        device_relay.set_device_event_handler(None)
+    if automation_worker:
+        await automation_worker.stop()
+        automation_worker = None
     if scheduler:
         await scheduler.stop()
+        scheduler = None
+    state_evaluator = None
     await device_relay.close_all()
     session_manager.close()
     if automation_store:
         automation_store.close()
+        automation_store = None
     if execution_store:
         execution_store.close()
+        execution_store = None
 
 
 ALWAYS_ALLOWED_TAURI_ORIGINS = (
@@ -2451,6 +2478,135 @@ def set_active_session_endpoint(payload: ActiveSessionSelectRequest):
         raise HTTPException(status_code=404, detail="Session not found.")
     _set_persisted_active_session_id(sid)
     return {"status": "ok", **_get_persisted_active_session_payload()}
+
+
+class AutomationCreateRequest(BaseModel):
+    automation_id: str | None = None
+    name: str
+    description: str = ""
+    trigger_definition: dict[str, Any]
+    workflow_definition: dict[str, Any]
+    enabled: bool = True
+    authorization_metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class AutomationToggleRequest(BaseModel):
+    enabled: bool
+
+
+def _resolve_automation_stores() -> tuple[AutomationStore, ExecutionStore]:
+    global automation_store, execution_store
+    session_db = getattr(getattr(session_manager, "session_store", None), "db_path", None)
+    expected_dir = (
+        Path(session_db).resolve().parent
+        if session_db and session_db != ":memory:" and "mode=memory" not in session_db
+        else None
+    )
+    if automation_store is not None and execution_store is not None:
+        if expected_dir is None:
+            return automation_store, execution_store
+        cur_auto = getattr(automation_store, "db_path", "")
+        if cur_auto and Path(cur_auto).resolve().parent == expected_dir:
+            return automation_store, execution_store
+
+    auto_path = (
+        str(expected_dir / "automations.db") if expected_dir is not None else None
+    )
+    exec_path = (
+        str(expected_dir / "automation_executions.db")
+        if expected_dir is not None
+        else None
+    )
+    automation_store = AutomationStore(db_path=auto_path)
+    execution_store = ExecutionStore(db_path=exec_path)
+    return automation_store, execution_store
+
+
+def _get_automation_manager() -> tuple[AutomationStore, ExecutionStore, AutomationManager]:
+    auto_store, exec_store = _resolve_automation_stores()
+    default_agent = session_manager.get_or_create_session("default")
+    return (
+        auto_store,
+        exec_store,
+        AutomationManager(auto_store, default_agent.tool_registry),
+    )
+
+
+@app.get("/api/automations")
+def list_automations_endpoint():
+    """Lists persisted automation rules alongside their latest execution record."""
+    _, exec_store, manager = _get_automation_manager()
+    items = []
+    for defn in manager.list_automations():
+        entry = defn.to_dict()
+        latest = exec_store.get_latest_execution(defn.automation_id)
+        entry["latest_execution"] = latest.to_dict() if latest is not None else None
+        items.append(entry)
+    return {"automations": items, "count": len(items)}
+
+
+@app.post("/api/automations", status_code=201)
+def create_automation_endpoint(payload: AutomationCreateRequest):
+    """Creates and validates a scheduled or device-event automation rule."""
+    _, _, manager = _get_automation_manager()
+    try:
+        trigger = TriggerDefinition.from_dict(payload.trigger_definition)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid trigger_definition: {exc!s}"
+        ) from exc
+
+    auto_id = (payload.automation_id or "").strip() or f"auto_{secrets.token_hex(6)}"
+    now = time.time()
+    definition = AutomationDefinition(
+        automation_id=auto_id,
+        name=payload.name.strip(),
+        description=payload.description.strip(),
+        trigger_definition=trigger,
+        workflow_definition=payload.workflow_definition,
+        enabled=payload.enabled,
+        authorization_metadata=payload.authorization_metadata,
+        created_at=now,
+        updated_at=now,
+    )
+    try:
+        created = manager.create_automation(definition)
+    except (AutomationValidationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"status": "ok", "automation": created.to_dict()}
+
+
+@app.patch("/api/automations/{automation_id}")
+def toggle_automation_endpoint(
+    automation_id: str, payload: AutomationToggleRequest
+):
+    """Enables or disables an existing automation rule."""
+    _, _, manager = _get_automation_manager()
+    existing = manager.get_automation(automation_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Automation not found.")
+    ok = (
+        manager.enable_automation(automation_id)
+        if payload.enabled
+        else manager.disable_automation(automation_id)
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail="Automation not found.")
+    updated = manager.get_automation(automation_id)
+    return {
+        "status": "ok",
+        "automation": updated.to_dict() if updated else None,
+    }
+
+
+@app.delete("/api/automations/{automation_id}")
+def delete_automation_endpoint(automation_id: str):
+    """Deletes an automation rule cleanly."""
+    _, _, manager = _get_automation_manager()
+    deleted = manager.delete_automation(automation_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Automation not found.")
+    return {"status": "deleted", "automation_id": automation_id}
 
 
 from fastapi.staticfiles import StaticFiles

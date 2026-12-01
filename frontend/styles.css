@@ -2097,3 +2097,10 @@ body[data-state="SPEAKING"] #plasma-orb-container {
     line-height: 1.4;
     word-break: break-word;
 }
+
+.automation-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin-bottom: 0.55rem;
+}
