@@ -134,6 +134,7 @@
                     <span id="governor-status-badge" class="governor-status-badge">LOADING...</span>
                 </div>
                 <div class="dashboard-header-actions">
+                    <button id="daily-briefing-btn" class="connection-action-btn" type="button" title="Run Daily Briefing">Daily Briefing</button>
                     <button id="lock-storage-btn" class="connection-action-btn lock-storage-btn hidden" type="button" title="Re-lock device storage">Lock Storage</button>
                     <button id="close-usage-btn" class="close-sidebar-btn" type="button" aria-label="Close Usage Panel" title="Close">×</button>
                 </div>
@@ -142,6 +143,7 @@
             <div class="drawer-tab-bar" role="tablist" aria-label="Operational Drawer Tabs">
                 <button id="drawer-tab-telemetry" class="drawer-tab-btn is-active" type="button" role="tab" data-drawer-tab="telemetry" aria-selected="true" aria-controls="drawer-telemetry-panel">Telemetry</button>
                 <button id="drawer-tab-tasks" class="drawer-tab-btn" type="button" role="tab" data-drawer-tab="tasks" aria-selected="false" aria-controls="drawer-tasks-panel">Tasks <span id="tasks-tab-badge" class="tasks-tab-badge hidden">0</span></button>
+                <button id="drawer-tab-memory" class="drawer-tab-btn" type="button" role="tab" data-drawer-tab="memory" aria-selected="false" aria-controls="drawer-memory-panel">Memory</button>
             </div>
 
             <div id="drawer-telemetry-panel" class="dashboard-content">
@@ -309,6 +311,35 @@
                     </div>
                     <div id="task-centre-list" class="task-centre-list">
                         <div class="history-empty">NO RECENT TASKS</div>
+                    </div>
+                </div>
+            </div>
+
+            <div id="drawer-memory-panel" class="dashboard-content hidden" aria-label="Persistent Memory">
+                <div class="dashboard-section">
+                    <div class="section-heading-row">
+                        <h3 class="section-heading">STORED MEMORY (PERSISTENT FACTS)</h3>
+                        <span id="memory-panel-count" class="usage-last-updated">0 FACTS</span>
+                    </div>
+                    <div class="memory-controls">
+                        <input id="memory-search-input" class="memory-search-input" type="search" placeholder="Search remembered facts..." aria-label="Search stored memories" autocomplete="off" />
+                        <select id="memory-category-select" class="voice-profile-select memory-category-select" aria-label="Filter memory category">
+                            <option value="all">All Categories</option>
+                            <option value="user_fact">Facts</option>
+                            <option value="user_preference">Preferences</option>
+                            <option value="user_profile">Profile</option>
+                            <option value="context_rule">Context Rules</option>
+                        </select>
+                    </div>
+                    <div class="memory-add-row">
+                        <input id="memory-add-key" class="memory-add-input" type="text" placeholder="Key (e.g. timezone)" aria-label="Memory key" autocomplete="off" />
+                        <input id="memory-add-value" class="memory-add-input" type="text" placeholder="Fact value" aria-label="Memory value" autocomplete="off" />
+                        <button id="memory-add-btn" class="connection-action-btn primary-action-btn" type="button">Add</button>
+                    </div>
+                </div>
+                <div class="dashboard-section">
+                    <div id="memory-list" class="memory-list">
+                        <div class="history-empty">NO STORED FACTS</div>
                     </div>
                 </div>
             </div>

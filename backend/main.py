@@ -49,6 +49,12 @@ from backend.devices.relay import (
     normalize_storage_device_id,
 )
 from backend.llm import resolve_tool_use_fallback_model
+from backend.memory.management import MemoryManagementAPI
+from backend.memory.models import (
+    MemoryCategory,
+    MemorySource,
+    MemoryValidationError,
+)
 from backend.security.kill_switch import (
     is_killed,
     reset_kill_switch,
@@ -68,6 +74,7 @@ from backend.security.passcode import (
 )
 from backend.storage.automation_store import AutomationStore
 from backend.storage.execution_store import ExecutionStore
+from backend.tools.daily_briefing import build_daily_briefing_payload
 from backend.tools.device_bridge import (
     CHUNK_SIZE_BYTES,
     MAX_CHUNKED_TRANSFER_BYTES,
@@ -492,6 +499,67 @@ if hasattr(device_relay, "set_prompt_flush_handler"):
     device_relay.set_prompt_flush_handler(_flush_queued_agent_prompt)
 
 
+class ActiveSessionSelectRequest(BaseModel):
+    session_id: str
+
+
+class MemoryCreateRequest(BaseModel):
+    category: str = "user_fact"
+    key: str
+    value: str
+
+
+class MemoryUpdateRequest(BaseModel):
+    value: str | None = None
+    category: str | None = None
+    is_active: bool | None = None
+
+
+ACTIVE_SESSION_SETTING_KEY = "active_session_id"
+
+
+def _set_persisted_active_session_id(session_id: str | None) -> None:
+    store = getattr(session_manager, "session_store", None)
+    if store is not None and hasattr(store, "set_setting"):
+        try:
+            store.set_setting(ACTIVE_SESSION_SETTING_KEY, (session_id or "").strip())
+        except Exception:
+            pass
+
+
+def _get_persisted_active_session_payload() -> dict[str, Any]:
+    store = getattr(session_manager, "session_store", None)
+    persisted_id = ""
+    if store is not None and hasattr(store, "get_setting"):
+        try:
+            persisted_id = (store.get_setting(ACTIVE_SESSION_SETTING_KEY) or "").strip()
+        except Exception:
+            persisted_id = ""
+
+    meta = store.get_session(persisted_id) if (store and persisted_id) else None
+    if meta is None:
+        sessions = session_manager.list_sessions(limit=1)
+        if sessions:
+            meta = sessions[0]
+            _set_persisted_active_session_id(meta["id"])
+
+    if meta is None:
+        return {"session_id": None, "session": None, "message_count": 0}
+
+    sid = meta["id"]
+    msg_count = 0
+    if store is not None and hasattr(store, "get_messages"):
+        try:
+            msg_count = len(store.get_messages(sid))
+        except Exception:
+            msg_count = 0
+    return {
+        "session_id": sid,
+        "session": SessionResponse(**meta).model_dump(),
+        "message_count": msg_count,
+    }
+
+
 def _build_chat_response(
     response_text: str,
     spoken_response: str | None,
@@ -911,6 +979,7 @@ async def chat_endpoint(request: ChatRequest, raw_request: Request):
             ) = await session_manager.process_intent(sid, request.message)
         result_status = "WAITING_APPROVAL" if action_required else "COMPLETED"
         _finish_tracked_task(task_id, result_status)
+        _set_persisted_active_session_id(sid)
         return _build_chat_response(
             response_text, spoken_response, action_required, sid
         )
@@ -949,6 +1018,7 @@ async def voice_endpoint(request: ChatRequest, raw_request: Request):
             ) = await session_manager.process_intent(sid, request.message)
         result_status = "WAITING_APPROVAL" if action_required else "COMPLETED"
         _finish_tracked_task(task_id, result_status)
+        _set_persisted_active_session_id(sid)
         return _build_chat_response(
             response_text, spoken_response, action_required, sid
         )
@@ -993,6 +1063,7 @@ async def confirm_endpoint(request: ConfirmRequest, raw_request: Request):
             )
         result_status = "WAITING_APPROVAL" if action_required else "COMPLETED"
         _finish_tracked_task(task_id, result_status)
+        _set_persisted_active_session_id(sid)
         return _build_chat_response(
             response_text, spoken_response, action_required, sid
         )
@@ -1273,6 +1344,7 @@ def create_session_endpoint(
         raise HTTPException(
             status_code=500, detail="Failed to retrieve created session metadata."
         )
+    _set_persisted_active_session_id(created_agent.session_id)
     return SessionResponse(**meta)
 
 
@@ -1321,6 +1393,11 @@ def delete_session_endpoint(session_id: str):
     if not meta:
         raise HTTPException(status_code=404, detail="Session not found")
     session_manager.remove_session(session_id)
+    store = getattr(session_manager, "session_store", None)
+    if store is not None and hasattr(store, "get_setting"):
+        if (store.get_setting(ACTIVE_SESSION_SETTING_KEY) or "").strip() == session_id:
+            remaining = session_manager.list_sessions(limit=1)
+            _set_persisted_active_session_id(remaining[0]["id"] if remaining else "")
     return {"status": "deleted", "session_id": session_id}
 
 
@@ -2204,6 +2281,176 @@ async def retry_task_endpoint(task_id: str):
             return {"status": "ok", "task": updated}
 
     raise HTTPException(status_code=404, detail="Retryable task not found.")
+
+
+def _get_memory_management_api() -> MemoryManagementAPI:
+    mem_service = getattr(session_manager, "memory_service", None)
+    if mem_service is None:
+        raise HTTPException(status_code=503, detail="Persistent memory service is unavailable.")
+    return MemoryManagementAPI(memory_service=mem_service)
+
+
+@app.get("/api/briefing")
+def daily_briefing_endpoint(
+    days_ahead: int = 1,
+    max_emails: int = 10,
+    include_emails: bool = True,
+):
+    """
+    Single-call Daily Briefing aggregator combining today's calendar events,
+    open reminders, recent unread Gmail messages, and queued device transfers.
+    """
+    return build_daily_briefing_payload(
+        include_emails=include_emails,
+        max_emails=max(1, min(25, int(max_emails))),
+        days_ahead=max(1, min(14, int(days_ahead))),
+    )
+
+
+@app.get("/api/memory")
+def list_memories_endpoint(
+    category: str | None = None,
+    query: str | None = None,
+    active_only: bool = True,
+    limit: int = 100,
+):
+    """Lists or searches persistent memory records independently from chat history."""
+    api = _get_memory_management_api()
+    cat_enum: MemoryCategory | None = None
+    if category and category.strip() and category.strip().lower() != "all":
+        try:
+            cat_enum = MemoryCategory(category.strip())
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Invalid memory category: '{category}'."
+            ) from exc
+
+    capped = max(1, min(200, int(limit)))
+    q_text = (query or "").strip()
+    if q_text and active_only:
+        records = api.search_memories(q_text, category=cat_enum, limit=capped)
+    elif q_text:
+        q_lower = q_text.lower()
+        all_recs = api.list_memories(category=cat_enum, active_only=False, limit=1000)
+        records = [
+            r
+            for r in all_recs
+            if q_lower in r.key.lower() or q_lower in r.value.lower()
+        ][:capped]
+    else:
+        records = api.list_memories(
+            category=cat_enum, active_only=active_only, limit=capped
+        )
+
+    return {
+        "memories": [rec.to_dict() for rec in records],
+        "categories": [c.value for c in MemoryCategory],
+        "count": len(records),
+        "privacy": api.get_privacy_settings(),
+    }
+
+
+@app.post("/api/memory", status_code=201)
+def create_memory_endpoint(payload: MemoryCreateRequest):
+    """Stores an explicit persistent memory fact after boundary validation."""
+    api = _get_memory_management_api()
+    try:
+        cat_enum = MemoryCategory((payload.category or "user_fact").strip())
+        rec = api.create_memory(
+            category=cat_enum,
+            key=payload.key.strip(),
+            value=payload.value.strip(),
+            source=MemorySource.EXPLICIT_USER_INPUT,
+            confidence=1.0,
+        )
+    except (MemoryValidationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"status": "ok", "memory": rec.to_dict()}
+
+
+@app.patch("/api/memory/{memory_id}")
+def update_memory_endpoint(memory_id: str, payload: MemoryUpdateRequest):
+    """Updates an existing memory record's value, category, or active flag."""
+    api = _get_memory_management_api()
+    existing = api.get_memory_by_id(memory_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Memory record not found.")
+
+    try:
+        if payload.category is not None and payload.category.strip():
+            next_cat = MemoryCategory(payload.category.strip())
+        else:
+            next_cat = existing.category
+
+        next_value = (
+            payload.value.strip()
+            if isinstance(payload.value, str)
+            else existing.value
+        )
+        next_active = (
+            bool(payload.is_active)
+            if payload.is_active is not None
+            else existing.is_active
+        )
+
+        if next_cat == existing.category:
+            updated = api.update_memory(
+                memory_id=memory_id,
+                value=next_value if payload.value is not None else None,
+                is_active=payload.is_active,
+            )
+        else:
+            existing.category = next_cat
+            existing.value = next_value
+            existing.is_active = next_active
+            existing.updated_at = time.time()
+            updated = api.memory_service.store.save_memory(existing)
+    except (MemoryValidationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Memory record not found.")
+    return {"status": "ok", "memory": updated.to_dict()}
+
+
+@app.delete("/api/memory/{memory_id}")
+def delete_memory_endpoint(memory_id: str, hard: bool = False):
+    """Forgets (soft-deactivates) or permanently deletes a stored memory record."""
+    api = _get_memory_management_api()
+    existing = api.get_memory_by_id(memory_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Memory record not found.")
+    ok = (
+        api.permanently_delete_memory(memory_id)
+        if hard
+        else api.forget_memory(memory_id)
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail="Memory record not found.")
+    return {
+        "status": "deleted" if hard else "forgotten",
+        "id": memory_id,
+        "hard": hard,
+    }
+
+
+@app.get("/api/sessions/active")
+def get_active_session_endpoint():
+    """Returns the globally active session pointer for cross-device continuity."""
+    return _get_persisted_active_session_payload()
+
+
+@app.put("/api/sessions/active")
+def set_active_session_endpoint(payload: ActiveSessionSelectRequest):
+    """Persists the globally active session ID across all connected devices."""
+    sid = (payload.session_id or "").strip()
+    if not sid:
+        raise HTTPException(status_code=400, detail="session_id is required.")
+    meta = session_manager.session_store.get_session(sid)
+    if meta is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    _set_persisted_active_session_id(sid)
+    return {"status": "ok", **_get_persisted_active_session_payload()}
 
 
 from fastapi.staticfiles import StaticFiles

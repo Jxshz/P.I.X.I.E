@@ -14,6 +14,7 @@ from backend.tools.calendar_mac import (
     ListEventsTool,
     UpdateEventTool,
 )
+from backend.tools.daily_briefing import DailyBriefingTool
 from backend.tools.filesystem_read import (
     GetFileMetadataTool,
     ListDirectoryTool,
@@ -54,6 +55,7 @@ __all__ = [
     "CreateDirectoryTool",
     "CreateEventTool",
     "CreateReminderTool",
+    "DailyBriefingTool",
     "DeleteEventTool",
     "DeleteFileTool",
     "DeleteReminderTool",

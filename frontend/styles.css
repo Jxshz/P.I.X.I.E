@@ -1955,3 +1955,145 @@ body[data-state="SPEAKING"] #plasma-orb-container {
     border-radius: 4px;
     background: var(--bg);
 }
+
+/* 17. Daily Briefing & Persistent Memory Drawer UI */
+.daily-briefing-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 1rem 1.15rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    max-width: 520px;
+}
+
+.briefing-summary-text {
+    font-size: 0.86rem;
+    color: var(--text);
+    line-height: 1.48;
+}
+
+.briefing-sections-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+}
+
+.briefing-section {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg);
+    padding: 0.55rem 0.7rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+}
+
+.briefing-section-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+}
+
+.briefing-section-title {
+    font-size: 0.68rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+}
+
+.briefing-section-meta {
+    font-size: 0.66rem;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+}
+
+.briefing-item-list {
+    margin: 0;
+    padding-left: 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.22rem;
+    font-size: 0.76rem;
+    color: var(--text);
+}
+
+.briefing-empty {
+    font-size: 0.74rem;
+    color: var(--text-muted);
+}
+
+.memory-controls,
+.memory-add-row,
+.memory-edit-row {
+    display: flex;
+    gap: 0.4rem;
+    align-items: center;
+}
+
+.memory-search-input,
+.memory-add-input,
+.memory-edit-input {
+    flex: 1 1 0;
+    min-width: 0;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0.38rem 0.55rem;
+    font-family: inherit;
+    font-size: 0.76rem;
+    outline: none;
+}
+
+.memory-search-input:focus,
+.memory-add-input:focus,
+.memory-edit-input:focus {
+    border-color: var(--text-muted);
+}
+
+.memory-category-select {
+    flex: 0 0 auto;
+    width: auto;
+    max-width: 132px;
+}
+
+.memory-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+}
+
+.memory-item-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.38rem;
+    padding: 0.58rem 0.68rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg);
+}
+
+.memory-item-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+}
+
+.memory-item-key {
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--text);
+    word-break: break-word;
+}
+
+.memory-item-value {
+    font-size: 0.78rem;
+    color: var(--text);
+    line-height: 1.4;
+    word-break: break-word;
+}

@@ -582,8 +582,10 @@ class AgentCore:
 
         # Calendar Planning Tool
         from backend.tools.calendar_planning import ProposeCalendarActionPlanTool
+        from backend.tools.daily_briefing import DailyBriefingTool
 
         self.tool_registry.register(ProposeCalendarActionPlanTool())
+        self.tool_registry.register(DailyBriefingTool())
 
         # Register Phase 9.4 Calendar tools
         from backend.tools.calendar_mac import (

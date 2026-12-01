@@ -41,6 +41,7 @@ class CapabilityRouter:
         "detect_schedule_conflicts": "calendar",
         "find_free_time": "calendar",
         "propose_calendar_action_plan": "calendar",
+        "daily_briefing": "calendar",
         "list_events": "calendar",
         "get_event": "calendar",
         "create_event": "calendar",
@@ -78,6 +79,9 @@ class CapabilityRouter:
             r"\bappointment(?:s)?\b",
             r"\bfree time\b",
             r"\bconflict(?:s)?\b",
+            r"\bbriefing\b",
+            r"\bmorning\s+brief(?:ing)?\b",
+            r"\bdaily\s+brief(?:ing)?\b",
         ],
         "reminders": [
             r"\breminder(?:s)?\b",

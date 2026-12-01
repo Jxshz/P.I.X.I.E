@@ -2785,7 +2785,21 @@ document.addEventListener('keydown', (e) => {
 
 window.addEventListener('focus', () => {
     fetchTokenTelemetry();
+    if (typeof syncActiveSessionOnResume === 'function') {
+        syncActiveSessionOnResume();
+    }
 });
+
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+            fetchTokenTelemetry();
+            if (typeof syncActiveSessionOnResume === 'function') {
+                syncActiveSessionOnResume();
+            }
+        }
+    });
+}
 
 function syncStorageStatusFromServer(statusData) {
     if (!statusData) return;
@@ -2840,6 +2854,34 @@ async function fetchSessions(limit = 50) {
     const res = await apiFetch(`${API_BASE}/sessions?limit=${limit}`);
     if (!res.ok) throw new Error(`Fetch sessions failed with status ${res.status}`);
     return await res.json();
+}
+
+async function fetchActiveSessionFromServer() {
+    try {
+        const res = await apiFetch(`${API_BASE}/api/sessions/active`, {}, false);
+        if (!res.ok) return null;
+        return await res.json();
+    } catch (_) {
+        return null;
+    }
+}
+
+async function syncActiveSessionPointerToServer(sessionId) {
+    if (!sessionId) return false;
+    try {
+        const res = await apiFetch(
+            `${API_BASE}/api/sessions/active`,
+            {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ session_id: sessionId })
+            },
+            false
+        );
+        return Boolean(res && res.ok);
+    } catch (_) {
+        return false;
+    }
 }
 
 async function createSession(title = 'New Chat', sessionId = null) {
@@ -3218,6 +3260,9 @@ function renderSingleGreeting(greetingText) {
     pendingGreetingText = null;
 }
 
+let isTurnInFlight = false;
+let lastSyncedMessageCount = 0;
+
 async function loadSessionHistory(sessionId) {
     if (!chatBox) return;
     const pendingNodes = getPendingUserNodes();
@@ -3226,6 +3271,7 @@ async function loadSessionHistory(sessionId) {
         const res = await apiFetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}/messages`);
         if (res.ok) {
             const messages = await res.json();
+            lastSyncedMessageCount = Array.isArray(messages) ? messages.length : 0;
             const renderableMessages = (Array.isArray(messages) ? messages : []).filter(msg => {
                 if (!msg || (msg.role !== 'user' && msg.role !== 'assistant')) return false;
                 if (msg.role === 'user') return Boolean(String(msg.content || '').trim());
@@ -3283,6 +3329,7 @@ async function handleSelectSession(sessionId) {
     if (currentSessionId === sessionId) return;
     currentSessionId = sessionId;
     setPersistedSessionId(currentSessionId);
+    syncActiveSessionPointerToServer(currentSessionId);
     await loadSessionHistory(sessionId);
     await refreshSessionSidebar();
 }
@@ -3421,6 +3468,25 @@ async function initializeSession(options = {}) {
 
     const loadHistory = options.loadHistory !== false;
     sessionInitPromise = (async () => {
+        const serverActive = await fetchActiveSessionFromServer();
+        const serverSid =
+            serverActive && typeof serverActive.session_id === 'string' && serverActive.session_id.trim()
+                ? serverActive.session_id.trim()
+                : null;
+        if (serverSid) {
+            currentSessionId = serverSid;
+            setPersistedSessionId(currentSessionId);
+            if (loadHistory) {
+                await loadSessionHistory(currentSessionId);
+            }
+            if (typeof serverActive.message_count === 'number') {
+                lastSyncedMessageCount = serverActive.message_count;
+            }
+            await refreshSessionSidebar();
+            fetchTokenTelemetry();
+            return currentSessionId;
+        }
+
         let targetSessionId = currentSessionId || getPersistedSessionId();
 
         if (targetSessionId) {
@@ -3429,6 +3495,7 @@ async function initializeSession(options = {}) {
                 if (meta && meta.id) {
                     currentSessionId = meta.id;
                     setPersistedSessionId(currentSessionId);
+                    syncActiveSessionPointerToServer(currentSessionId);
                     if (loadHistory) {
                         await loadSessionHistory(currentSessionId);
                     }
@@ -3447,6 +3514,7 @@ async function initializeSession(options = {}) {
             const sessions = await fetchSessions(50);
             if (sessions && sessions.length > 0) {
                 currentSessionId = sessions[0].id;
+                syncActiveSessionPointerToServer(currentSessionId);
             } else {
                 const newSession = await createSession('New Chat');
                 currentSessionId = newSession.id;
@@ -3502,6 +3570,48 @@ async function ensureActiveSession(options = {}) {
         }
     }
     return await initializeSession(options);
+}
+
+let sessionResumeSyncInFlight = false;
+
+async function syncActiveSessionOnResume() {
+    if (
+        sessionResumeSyncInFlight ||
+        sessionInitPromise ||
+        isTurnInFlight ||
+        isRecording ||
+        currentState === 'THINKING' ||
+        currentState === 'PROCESSING'
+    ) {
+        return false;
+    }
+    sessionResumeSyncInFlight = true;
+    try {
+        const serverActive = await fetchActiveSessionFromServer();
+        const remoteSid =
+            serverActive && typeof serverActive.session_id === 'string' && serverActive.session_id.trim()
+                ? serverActive.session_id.trim()
+                : null;
+        if (!remoteSid) return false;
+        const remoteMsgCount = Number(serverActive.message_count) || 0;
+        const sessionChanged = remoteSid !== currentSessionId;
+        const hasNewRemoteMessages =
+            !sessionChanged && remoteMsgCount > lastSyncedMessageCount;
+
+        if (sessionChanged || hasNewRemoteMessages) {
+            currentSessionId = remoteSid;
+            setPersistedSessionId(currentSessionId);
+            await loadSessionHistory(currentSessionId);
+            await refreshSessionSidebar();
+            lastSyncedMessageCount = remoteMsgCount;
+            return true;
+        }
+        return false;
+    } catch (_) {
+        return false;
+    } finally {
+        sessionResumeSyncInFlight = false;
+    }
 }
 
 // Event Listeners for Sidebar Controls & Header Controls
@@ -4369,6 +4479,7 @@ async function sendMessage(isVoice = false, retryOptions = null) {
     setStatus('THINKING');
 
     const endpoint = isVoice ? '/voice' : '/chat';
+    isTurnInFlight = true;
 
     try {
         authPromptDismissed = false;
@@ -4404,6 +4515,7 @@ async function sendMessage(isVoice = false, retryOptions = null) {
         }
 
         const data = await response.json();
+        lastSyncedMessageCount += 2;
         handleAssistantResponsePayload(data, currentSessionId); // This transitions to SPEAKING and then IDLE
     } catch (error) {
         console.error('Error connecting to backend:', error);
@@ -4411,6 +4523,7 @@ async function sendMessage(isVoice = false, retryOptions = null) {
         appendRetryableErrorMessage(text, isVoice, error, responseTurn);
         setTimeout(() => setStatus('IDLE'), 2000);
     } finally {
+        isTurnInFlight = false;
         if (userMsgDiv) {
             if (typeof userMsgDiv.removeAttribute === 'function') {
                 userMsgDiv.removeAttribute('data-local-pending');
@@ -4579,12 +4692,15 @@ let isDashboardVisible = false;
 let activeDrawerTab = 'telemetry';
 
 function setDrawerTab(tabName) {
-    const nextTab = tabName === 'tasks' ? 'tasks' : 'telemetry';
+    const nextTab =
+        tabName === 'tasks' ? 'tasks' : tabName === 'memory' ? 'memory' : 'telemetry';
     activeDrawerTab = nextTab;
     const telemetryTabBtn = document.getElementById('drawer-tab-telemetry');
     const tasksTabBtn = document.getElementById('drawer-tab-tasks');
+    const memoryTabBtn = document.getElementById('drawer-tab-memory');
     const telemetryPanel = document.getElementById('drawer-telemetry-panel');
     const tasksPanel = document.getElementById('drawer-tasks-panel');
+    const memoryPanel = document.getElementById('drawer-memory-panel');
 
     if (telemetryTabBtn) {
         telemetryTabBtn.classList.toggle('is-active', nextTab === 'telemetry');
@@ -4598,14 +4714,25 @@ function setDrawerTab(tabName) {
             tasksTabBtn.setAttribute('aria-selected', nextTab === 'tasks' ? 'true' : 'false');
         }
     }
+    if (memoryTabBtn) {
+        memoryTabBtn.classList.toggle('is-active', nextTab === 'memory');
+        if (typeof memoryTabBtn.setAttribute === 'function') {
+            memoryTabBtn.setAttribute('aria-selected', nextTab === 'memory' ? 'true' : 'false');
+        }
+    }
     if (telemetryPanel && telemetryPanel.classList) {
         telemetryPanel.classList.toggle('hidden', nextTab !== 'telemetry');
     }
     if (tasksPanel && tasksPanel.classList) {
         tasksPanel.classList.toggle('hidden', nextTab !== 'tasks');
     }
+    if (memoryPanel && memoryPanel.classList) {
+        memoryPanel.classList.toggle('hidden', nextTab !== 'memory');
+    }
     if (nextTab === 'tasks' && typeof updateTaskCentre === 'function') {
         updateTaskCentre();
+    } else if (nextTab === 'memory' && typeof updateMemoryPanel === 'function') {
+        updateMemoryPanel();
     }
 }
 
@@ -4625,6 +4752,9 @@ function setUsagePopoverVisible(visible) {
         fetchTtsVoices();
         if (typeof updateTaskCentre === 'function') {
             updateTaskCentre();
+        }
+        if (activeDrawerTab === 'memory' && typeof updateMemoryPanel === 'function') {
+            updateMemoryPanel();
         }
         if (dashboardInterval) clearInterval(dashboardInterval);
         dashboardInterval = setInterval(() => {
@@ -4803,17 +4933,394 @@ async function updateTaskCentre() {
     }
 }
 
+function appendDailyBriefingCard(briefing) {
+    if (!chatBox || !briefing || typeof briefing !== 'object') return null;
+    const msgDiv = document.createElement('div');
+    msgDiv.classList.add('message', 'system-msg');
+
+    const card = document.createElement('div');
+    card.classList.add('message-content', 'daily-briefing-card');
+
+    const header = document.createElement('div');
+    header.className = 'calendar-preview-header';
+    const titleEl = document.createElement('span');
+    titleEl.className = 'calendar-preview-title';
+    titleEl.textContent = 'Daily Briefing';
+    const badgeEl = document.createElement('span');
+    badgeEl.className = 'calendar-preview-status';
+    badgeEl.textContent = briefing.generated_at
+        ? String(briefing.generated_at).slice(11, 16)
+        : 'LIVE';
+    header.appendChild(titleEl);
+    header.appendChild(badgeEl);
+    card.appendChild(header);
+
+    const summaryEl = document.createElement('p');
+    summaryEl.className = 'briefing-summary-text';
+    summaryEl.textContent = String(briefing.spoken_summary || 'Daily briefing ready.');
+    card.appendChild(summaryEl);
+
+    const grid = document.createElement('div');
+    grid.className = 'briefing-sections-grid';
+
+    const addSection = (label, sec, rows, emptyText) => {
+        const box = document.createElement('div');
+        box.className = 'briefing-section';
+        const secHead = document.createElement('div');
+        secHead.className = 'briefing-section-header';
+        const secTitle = document.createElement('span');
+        secTitle.className = 'briefing-section-title';
+        secTitle.textContent = label;
+        const secMeta = document.createElement('span');
+        secMeta.className = 'briefing-section-meta';
+        if (!sec || sec.status !== 'available') {
+            secMeta.textContent = 'UNAVAILABLE';
+        } else {
+            const countVal =
+                sec.count !== undefined
+                    ? Number(sec.count) || 0
+                    : Number(sec.queued_count || 0);
+            secMeta.textContent = String(countVal);
+        }
+        secHead.appendChild(secTitle);
+        secHead.appendChild(secMeta);
+        box.appendChild(secHead);
+
+        if (!sec || sec.status !== 'available') {
+            const note = document.createElement('div');
+            note.className = 'briefing-empty';
+            note.textContent = emptyText || 'Source unavailable right now.';
+            box.appendChild(note);
+        } else if (!rows.length) {
+            const note = document.createElement('div');
+            note.className = 'briefing-empty';
+            note.textContent = emptyText || 'None';
+            box.appendChild(note);
+        } else {
+            const ul = document.createElement('ul');
+            ul.className = 'briefing-item-list';
+            rows.slice(0, 4).forEach((text) => {
+                const li = document.createElement('li');
+                li.textContent = text;
+                ul.appendChild(li);
+            });
+            box.appendChild(ul);
+        }
+        grid.appendChild(box);
+    };
+
+    const calEvents = (briefing.calendar && Array.isArray(briefing.calendar.events)
+        ? briefing.calendar.events
+        : []
+    ).map((ev) => `${ev.title || 'Event'}${ev.start_date ? ` (${String(ev.start_date).slice(11, 16) || ev.start_date})` : ''}`);
+    addSection(
+        'Calendar',
+        briefing.calendar,
+        calEvents,
+        briefing.calendar && briefing.calendar.status === 'available'
+            ? 'No events scheduled.'
+            : 'Calendar unavailable on this host.'
+    );
+
+    const rems = (briefing.reminders && Array.isArray(briefing.reminders.reminders)
+        ? briefing.reminders.reminders
+        : []
+    ).map((r) => `${r.title || 'Reminder'}${r.priority ? ` [${r.priority}]` : ''}`);
+    addSection(
+        'Reminders',
+        briefing.reminders,
+        rems,
+        briefing.reminders && briefing.reminders.status === 'available'
+            ? 'No open reminders.'
+            : 'Reminders unavailable on this host.'
+    );
+
+    const mails = (briefing.emails && Array.isArray(briefing.emails.messages)
+        ? briefing.emails.messages
+        : []
+    ).map((m) => `${m.subject || '(No subject)'}${m.from ? ` — ${m.from}` : ''}`);
+    addSection(
+        'Unread Gmail',
+        briefing.emails,
+        mails,
+        briefing.emails && briefing.emails.status === 'available'
+            ? 'Inbox clear.'
+            : 'Gmail not connected.'
+    );
+
+    const qItems = (briefing.tasks && Array.isArray(briefing.tasks.items)
+        ? briefing.tasks.items
+        : []
+    ).map((t) => `${t.summary || t.action || 'Task'} [${t.status || 'QUEUED'}]`);
+    addSection(
+        'Device Queue',
+        briefing.tasks,
+        qItems,
+        'No queued device transfers.'
+    );
+
+    card.appendChild(grid);
+    msgDiv.appendChild(card);
+
+    stageOutHero();
+    chatBox.appendChild(msgDiv);
+    scrollChatToBottom(true);
+    return msgDiv;
+}
+
+async function runDailyBriefing() {
+    const btn = document.getElementById('daily-briefing-btn');
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Loading...';
+    }
+    try {
+        const res = await apiFetch(`${API_BASE}/api/briefing`, {}, false);
+        if (!res.ok) throw new Error(`Briefing failed (${res.status})`);
+        const briefing = await res.json();
+        appendDailyBriefingCard(briefing);
+        if (typeof setUsagePopoverVisible === 'function' && isDashboardVisible) {
+            setUsagePopoverVisible(false);
+        }
+        const spoken = briefing && briefing.spoken_summary ? String(briefing.spoken_summary) : '';
+        if (spoken && VOICE_CONFIG.enabled !== false) {
+            speakText(spoken);
+        }
+        return briefing;
+    } catch (err) {
+        appendMessage(
+            `Daily Briefing failed: ${err && err.message ? err.message : 'Unable to reach server.'}`,
+            'system'
+        );
+        return null;
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = 'Daily Briefing';
+        }
+    }
+}
+
+function renderMemoryList(data) {
+    const listEl = document.getElementById('memory-list');
+    const countEl = document.getElementById('memory-panel-count');
+    const memories = data && Array.isArray(data.memories) ? data.memories : [];
+    if (countEl) {
+        countEl.textContent = `${memories.length} FACT${memories.length === 1 ? '' : 'S'}`;
+    }
+    if (!listEl) return;
+    listEl.innerHTML = '';
+    if (!memories.length) {
+        const empty = document.createElement('div');
+        empty.className = 'history-empty';
+        empty.textContent = 'NO STORED FACTS';
+        listEl.appendChild(empty);
+        return;
+    }
+
+    for (const mem of memories) {
+        const card = document.createElement('div');
+        card.className = 'memory-item-card';
+
+        const header = document.createElement('div');
+        header.className = 'memory-item-header';
+        const keyEl = document.createElement('span');
+        keyEl.className = 'memory-item-key';
+        keyEl.textContent = String(mem.key || 'fact');
+        const catEl = document.createElement('span');
+        catEl.className = 'task-item-status';
+        catEl.textContent = String(mem.category || 'user_fact').replace(/_/g, ' ');
+        header.appendChild(keyEl);
+        header.appendChild(catEl);
+        card.appendChild(header);
+
+        const valueEl = document.createElement('div');
+        valueEl.className = 'memory-item-value';
+        valueEl.textContent = String(mem.value || '');
+        card.appendChild(valueEl);
+
+        const editRow = document.createElement('div');
+        editRow.className = 'memory-edit-row hidden';
+        const editInput = document.createElement('input');
+        editInput.type = 'text';
+        editInput.className = 'memory-edit-input';
+        editInput.value = String(mem.value || '');
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'button';
+        saveBtn.className = 'connection-action-btn primary-action-btn';
+        saveBtn.textContent = 'Save';
+        const cancelEditBtn = document.createElement('button');
+        cancelEditBtn.type = 'button';
+        cancelEditBtn.className = 'connection-action-btn';
+        cancelEditBtn.textContent = 'Cancel';
+        editRow.appendChild(editInput);
+        editRow.appendChild(saveBtn);
+        editRow.appendChild(cancelEditBtn);
+        card.appendChild(editRow);
+
+        const actionsEl = document.createElement('div');
+        actionsEl.className = 'task-item-actions';
+
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'connection-action-btn';
+        editBtn.textContent = 'Edit';
+        editBtn.addEventListener('click', () => {
+            if (editRow.classList) editRow.classList.remove('hidden');
+            if (valueEl.classList) valueEl.classList.add('hidden');
+            editInput.value = String(mem.value || '');
+            editInput.focus();
+        });
+
+        cancelEditBtn.addEventListener('click', () => {
+            if (editRow.classList) editRow.classList.add('hidden');
+            if (valueEl.classList) valueEl.classList.remove('hidden');
+        });
+
+        saveBtn.addEventListener('click', async () => {
+            const nextVal = String(editInput.value || '').trim();
+            if (!nextVal) return;
+            saveBtn.disabled = true;
+            try {
+                const res = await apiFetch(
+                    `${API_BASE}/api/memory/${encodeURIComponent(mem.id)}`,
+                    {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ value: nextVal })
+                    },
+                    false
+                );
+                if (res && res.ok) {
+                    await updateMemoryPanel();
+                }
+            } finally {
+                saveBtn.disabled = false;
+            }
+        });
+
+        const forgetBtn = document.createElement('button');
+        forgetBtn.type = 'button';
+        forgetBtn.className = 'connection-action-btn';
+        forgetBtn.textContent = 'Forget';
+        forgetBtn.addEventListener('click', async () => {
+            forgetBtn.disabled = true;
+            try {
+                await apiFetch(
+                    `${API_BASE}/api/memory/${encodeURIComponent(mem.id)}?hard=false`,
+                    { method: 'DELETE' },
+                    false
+                );
+            } finally {
+                await updateMemoryPanel();
+            }
+        });
+
+        const deleteBtn = document.createElement('button');
+        deleteBtn.type = 'button';
+        deleteBtn.className = 'connection-action-btn';
+        deleteBtn.textContent = 'Delete';
+        deleteBtn.addEventListener('click', async () => {
+            deleteBtn.disabled = true;
+            try {
+                await apiFetch(
+                    `${API_BASE}/api/memory/${encodeURIComponent(mem.id)}?hard=true`,
+                    { method: 'DELETE' },
+                    false
+                );
+            } finally {
+                await updateMemoryPanel();
+            }
+        });
+
+        actionsEl.appendChild(editBtn);
+        actionsEl.appendChild(forgetBtn);
+        actionsEl.appendChild(deleteBtn);
+        card.appendChild(actionsEl);
+        listEl.appendChild(card);
+    }
+}
+
+async function updateMemoryPanel() {
+    try {
+        const searchEl = document.getElementById('memory-search-input');
+        const categoryEl = document.getElementById('memory-category-select');
+        const params = new URLSearchParams({ active_only: 'true' });
+        const q = searchEl ? String(searchEl.value || '').trim() : '';
+        const cat = categoryEl ? String(categoryEl.value || '').trim() : 'all';
+        if (q) params.set('query', q);
+        if (cat && cat !== 'all') params.set('category', cat);
+
+        const res = await apiFetch(`${API_BASE}/api/memory?${params.toString()}`, {}, false);
+        if (res && res.ok) {
+            const data = await res.json();
+            renderMemoryList(data);
+        }
+    } catch (_) {
+        // Ignore offline memory refresh errors
+    }
+}
+
+async function addMemoryFactFromPanel() {
+    const keyEl = document.getElementById('memory-add-key');
+    const valEl = document.getElementById('memory-add-value');
+    const categoryEl = document.getElementById('memory-category-select');
+    const key = keyEl ? String(keyEl.value || '').trim() : '';
+    const value = valEl ? String(valEl.value || '').trim() : '';
+    if (!key || !value) return false;
+    const rawCat = categoryEl ? String(categoryEl.value || '').trim() : 'all';
+    const category = rawCat && rawCat !== 'all' ? rawCat : 'user_fact';
+
+    const res = await apiFetch(
+        `${API_BASE}/api/memory`,
+        {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ category, key, value })
+        },
+        false
+    );
+    if (res && res.ok) {
+        if (keyEl) keyEl.value = '';
+        if (valEl) valEl.value = '';
+        await updateMemoryPanel();
+        return true;
+    }
+    return false;
+}
+
 const drawerTelemetryTabBtn = document.getElementById('drawer-tab-telemetry');
 const drawerTasksTabBtn = document.getElementById('drawer-tab-tasks');
+const drawerMemoryTabBtn = document.getElementById('drawer-tab-memory');
 const refreshTasksBtn = document.getElementById('refresh-tasks-btn');
+const dailyBriefingBtn = document.getElementById('daily-briefing-btn');
+const memorySearchInput = document.getElementById('memory-search-input');
+const memoryCategorySelect = document.getElementById('memory-category-select');
+const memoryAddBtn = document.getElementById('memory-add-btn');
+
 if (drawerTelemetryTabBtn && typeof drawerTelemetryTabBtn.addEventListener === 'function') {
     drawerTelemetryTabBtn.addEventListener('click', () => setDrawerTab('telemetry'));
 }
 if (drawerTasksTabBtn && typeof drawerTasksTabBtn.addEventListener === 'function') {
     drawerTasksTabBtn.addEventListener('click', () => setDrawerTab('tasks'));
 }
+if (drawerMemoryTabBtn && typeof drawerMemoryTabBtn.addEventListener === 'function') {
+    drawerMemoryTabBtn.addEventListener('click', () => setDrawerTab('memory'));
+}
 if (refreshTasksBtn && typeof refreshTasksBtn.addEventListener === 'function') {
     refreshTasksBtn.addEventListener('click', () => updateTaskCentre());
+}
+if (dailyBriefingBtn && typeof dailyBriefingBtn.addEventListener === 'function') {
+    dailyBriefingBtn.addEventListener('click', () => runDailyBriefing());
+}
+if (memorySearchInput && typeof memorySearchInput.addEventListener === 'function') {
+    memorySearchInput.addEventListener('input', () => updateMemoryPanel());
+}
+if (memoryCategorySelect && typeof memoryCategorySelect.addEventListener === 'function') {
+    memoryCategorySelect.addEventListener('change', () => updateMemoryPanel());
+}
+if (memoryAddBtn && typeof memoryAddBtn.addEventListener === 'function') {
+    memoryAddBtn.addEventListener('click', () => addMemoryFactFromPanel());
 }
 
 if (usageToggleBtn) {
