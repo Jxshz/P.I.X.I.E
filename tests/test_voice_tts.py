@@ -85,7 +85,7 @@ def test_tts_strips_markdown_uses_defaults_and_streams_mp3(monkeypatch):
     assert res.headers["content-type"].startswith("audio/mpeg")
     assert res.headers["content-length"] == "7"
     assert res.content == b"ID3\xff\xfb\x90\x00"
-    assert captured["voice"] == "en-GB-RyanNeural"
+    assert captured["voice"] == "en-GB-SoniaNeural"
     assert captured["rate"] == "+12%"
     assert "Pixie" in captured["text"]
     assert "*" not in captured["text"]
@@ -253,14 +253,15 @@ def test_persona_render_defaults_and_frontend_config():
 
     render_yaml = (ROOT / "render.yaml").read_text(encoding="utf-8")
     assert "PIXIE_TTS_VOICE" in render_yaml
-    assert "en-GB-RyanNeural" in render_yaml
+    assert "en-GB-SoniaNeural" in render_yaml
     assert "PIXIE_TTS_RATE" in render_yaml
     assert "+12%" in render_yaml
 
     app_js = (ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
     assert "/api/tts" in app_js
     assert "new Audio(" in app_js
-    assert "neuralVoice: 'en-GB-RyanNeural'" in app_js
+    assert "neuralVoice: 'en-GB-SoniaNeural'" in app_js
+    assert "secondaryNeuralVoice: 'en-US-JennyNeural'" in app_js
     assert "neuralRate: '+12%'" in app_js
     assert "rate: 1.12" in app_js
     assert "Math.max(1.0, Math.min(1.3," in app_js
@@ -271,8 +272,13 @@ def test_persona_render_defaults_and_frontend_config():
     assert "volumechange" in app_js
     assert "voice-toggle-btn" in app_js
     for voice_name in (
-        "Google UK English Male",
-        "Daniel",
+        "Google UK English Female",
+        "Sonia",
+        "Libby",
+        "Samantha",
+        "Victoria",
+        "Jenny",
+        "Aria",
         "en-gb",
         "en-us",
     ):
@@ -495,25 +501,34 @@ vm.runInContext(src, context);
     assert.equal(
         context.selectPreferredWebSpeechVoice([
             { name: 'Google US English', lang: 'en-US' },
-            { name: 'Google UK English Female', lang: 'en-GB' },
             { name: 'Google UK English Male', lang: 'en-GB' },
+            { name: 'Google UK English Female', lang: 'en-GB' },
         ]).name,
-        'Google UK English Male'
+        'Google UK English Female'
     );
     assert.equal(
         context.selectPreferredWebSpeechVoice([
-            { name: 'Samantha', lang: 'en-US' },
-            { name: 'Daniel', lang: 'en-GB' },
             { name: 'Daniel (Enhanced)', lang: 'en-GB' },
+            { name: 'Ryan', lang: 'en-GB' },
+            { name: 'Samantha', lang: 'en-US' },
         ]).name,
-        'Daniel (Enhanced)'
+        'Samantha'
     );
     assert.equal(
         context.selectPreferredWebSpeechVoice([
-            { name: 'fr-FR', lang: 'fr-FR' },
-            { name: 'Daniel', lang: 'en-GB' },
+            { name: 'Andrew', lang: 'en-US' },
+            { name: 'Guy', lang: 'en-US' },
+            { name: 'Libby', lang: 'en-GB' },
         ]).name,
-        'Daniel'
+        'Libby'
+    );
+    assert.equal(
+        context.selectPreferredWebSpeechVoice([
+            { name: 'Ryan', lang: 'en-GB' },
+            { name: 'Daniel', lang: 'en-GB' },
+            { name: 'Male Voice', lang: 'en-US' },
+        ]),
+        null
     );
     assert.equal(
         context.selectPreferredWebSpeechVoice([
@@ -525,10 +540,10 @@ vm.runInContext(src, context);
     );
     assert.equal(
         context.selectPreferredWebSpeechVoice([
-            { name: 'Bad News', lang: 'en-US' },
-            { name: 'Alex', lang: 'en-US' },
+            { name: 'Robotic', lang: 'en-US' },
+            { name: 'Victoria', lang: 'en-US' },
         ]).name,
-        'Alex'
+        'Victoria'
     );
     assert.equal(
         context.selectPreferredWebSpeechVoice([
@@ -539,7 +554,8 @@ vm.runInContext(src, context);
     );
 
     const voiceCfg = vm.runInContext('VOICE_CONFIG', context);
-    assert.equal(voiceCfg.neuralVoice, 'en-GB-RyanNeural');
+    assert.equal(voiceCfg.neuralVoice, 'en-GB-SoniaNeural');
+    assert.equal(voiceCfg.secondaryNeuralVoice, 'en-US-JennyNeural');
     assert.equal(voiceCfg.neuralRate, '+12%');
     assert.equal(voiceCfg.ttsTimeoutMs, 1500);
     assert.equal(voiceCfg.ttsRetryCount, 0);
@@ -553,7 +569,7 @@ vm.runInContext(src, context);
     const play1 = context.speakText('Testing Right Option stop shortcut.');
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(elements['agent-status'].textContent, 'SPEAKING');
-    assert.equal(ttsFetchBodies[0].voice, 'en-GB-RyanNeural');
+    assert.equal(ttsFetchBodies[0].voice, 'en-GB-SoniaNeural');
     assert.equal(ttsFetchBodies[0].rate, '+12%');
     const audio1 = createdAudios[0];
     let prevented = false;
@@ -616,11 +632,11 @@ vm.runInContext(src, context);
     assert.equal(spokenUtterances.length, 0);
     voiceCfg.ttsRetryCount = 0;
 
-    // 5. Persistent fallback from /api/tts fails fast (0 retries), then locks cached voice across turns
+    // 5. Persistent fallback from /api/tts fails fast (0 retries), then locks cached female voice across turns
     failTtsEndpoint = true;
     synthVoices = [
-        { name: 'Albert', lang: 'en-US', voiceURI: 'albert-uri' },
-        { name: 'Google UK English Male', lang: 'en_GB', voiceURI: 'g-uk-male' },
+        { name: 'Daniel', lang: 'en-GB', voiceURI: 'daniel-uri' },
+        { name: 'Google UK English Female', lang: 'en_GB', voiceURI: 'g-uk-female' },
     ];
     context.loadVoices(true);
     const attemptsBeforeFallback = ttsAttemptCount;
@@ -628,17 +644,17 @@ vm.runInContext(src, context);
     assert.equal(ttsAttemptCount - attemptsBeforeFallback, 1);
     assert.equal(spokenUtterances.length, 1);
     assert.equal(spokenUtterances[0].rate, 1.12);
-    assert.equal(spokenUtterances[0].voice.name, 'Google UK English Male');
+    assert.equal(spokenUtterances[0].voice.name, 'Google UK English Female');
 
-    // Even if voice list gains higher-priority voices or voiceschanged fires, cached voice stays locked
+    // Even if voice list gains other voices or voiceschanged fires, cached voice stays locked
     synthVoices = [
-        { name: 'Daniel (Enhanced)', lang: 'en-GB', voiceURI: 'daniel-enh' },
-        { name: 'Google UK English Male', lang: 'en_GB', voiceURI: 'g-uk-male' },
+        { name: 'Sonia', lang: 'en-GB', voiceURI: 'sonia-enh' },
+        { name: 'Google UK English Female', lang: 'en_GB', voiceURI: 'g-uk-female' },
     ];
     context.window.speechSynthesis.dispatchVoicesChanged();
     await context.speakText('Second fallback turn keeps cached voice.');
     assert.equal(spokenUtterances.length, 2);
-    assert.equal(spokenUtterances[1].voice.name, 'Google UK English Male');
+    assert.equal(spokenUtterances[1].voice.name, 'Google UK English Female');
 
     // Clamps any slow rate like 0.5x up to >= 1.0
     voiceCfg.rate = 0.5;

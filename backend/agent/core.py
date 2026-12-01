@@ -57,6 +57,59 @@ load_dotenv(dotenv_path=env_path)
 
 logger = logging.getLogger(__name__)
 
+MAX_VERBATIM_TURNS = 12
+MAX_ROLLING_SUMMARY_CHARS = 700
+MAX_EXTRACTED_FACTS = 12
+
+_FACT_EXTRACTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "name",
+        re.compile(
+            r"\b(?:my name is|call me)\s+([A-Za-z][A-Za-z0-9 .'-]{1,40})",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "preference",
+        re.compile(
+            r"\b(?:i (?:really )?(?:prefer|like|love|hate|dislike|always use))\s+([^.!?\n]{3,80})",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "profile",
+        re.compile(
+            r"\b(?:i (?:live|work|study|am based) (?:in|at|on)|my (?:timezone|role|job|project|goal|deadline|email|device) is)\s+([^.!?\n]{2,80})",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "note",
+        re.compile(
+            r"\b(?:remember that|please remember|don't forget)\s+([^.!?\n]{4,100})",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def _extract_facts_from_text(text: str) -> list[str]:
+    """Extracts concise user facts and preferences deterministically without extra LLM calls."""
+    cleaned = " ".join((text or "").split()).strip()
+    if not cleaned:
+        return []
+    found: list[str] = []
+    for label, pattern in _FACT_EXTRACTION_RULES:
+        for match in pattern.finditer(cleaned):
+            val = match.group(1).strip(" ,.;:!?\"'")
+            if not val or len(val) < 2:
+                continue
+            entry = f"{label}: {val[:90]}"
+            if entry.lower() not in {f.lower() for f in found}:
+                found.append(entry)
+    return found
+
+
 _TOOL_USE_RETRY_INSTRUCTION = (
     "Your previous tool call failed JSON schema validation (tool_use_failed). "
     "Retry using strictly valid JSON arguments matching the tool schema "
@@ -563,6 +616,10 @@ class AgentCore:
         self.tool_registry.register(SendReplyTool())
         self.tool_registry.register(SendForwardTool())
 
+        # Rolling context compression state
+        self._rolling_summary: str = ""
+        self._extracted_facts: list[str] = []
+
         # Load context from SessionStore or initialize default
         self._load_history_from_session_store()
 
@@ -583,10 +640,25 @@ class AgentCore:
     def _load_history_from_session_store(self):
         """Loads persisted messages from session_store for session_id."""
         self.conversation_history = [{"role": "system", "content": SYSTEM_PROMPT}]
+        self._rolling_summary = ""
+        self._extracted_facts = []
         if not self.session_store or not self.session_id:
             return
 
         try:
+            if hasattr(self.session_store, "get_session_memory"):
+                raw_mem = self.session_store.get_session_memory(self.session_id)
+                if (
+                    isinstance(raw_mem, tuple)
+                    and len(raw_mem) == 2
+                    and isinstance(raw_mem[0], str)
+                    and isinstance(raw_mem[1], list)
+                ):
+                    self._rolling_summary = raw_mem[0]
+                    self._extracted_facts = [
+                        str(f) for f in raw_mem[1] if isinstance(f, str) and f.strip()
+                    ][:MAX_EXTRACTED_FACTS]
+
             stored_msgs = self.session_store.get_messages(self.session_id)
             for msg in stored_msgs:
                 try:
@@ -628,6 +700,15 @@ class AgentCore:
         except Exception:
             # Fallback cleanly to system prompt if session loading encounters errors
             self.conversation_history = [{"role": "system", "content": SYSTEM_PROMPT}]
+            self._rolling_summary = ""
+            self._extracted_facts = []
+
+        # Compact loaded history beyond latest 12 turns into rolling summary
+        user_turns = sum(
+            1 for m in self.conversation_history[1:] if m.get("role") == "user"
+        )
+        if user_turns > MAX_VERBATIM_TURNS:
+            self._trim_context()
 
     def _persist_message(
         self, role: str, content: str, tool_calls_json: str | None = None
@@ -667,11 +748,72 @@ class AgentCore:
             self._context_lock = asyncio.Lock()
         return self._context_lock
 
+    def _compact_evicted_messages(self, evicted: list[dict[str, Any]]) -> None:
+        """Folds evicted older turns into a compact rolling summary and extracted user facts."""
+        if not evicted:
+            return
+
+        new_snippets: list[str] = []
+        pending_user: str | None = None
+        for msg in evicted:
+            role = msg.get("role")
+            raw_content = " ".join(str(msg.get("content") or "").split()).strip()
+            if not raw_content:
+                continue
+            if role == "user":
+                for fact in _extract_facts_from_text(raw_content):
+                    if fact.lower() not in {f.lower() for f in self._extracted_facts}:
+                        self._extracted_facts.append(fact)
+                if len(self._extracted_facts) > MAX_EXTRACTED_FACTS:
+                    self._extracted_facts = self._extracted_facts[-MAX_EXTRACTED_FACTS:]
+                if pending_user is not None:
+                    new_snippets.append(f"U: {pending_user}")
+                pending_user = raw_content[:90]
+            elif role == "assistant":
+                safe_asst = sanitize_assistant_response(raw_content)
+                if not safe_asst:
+                    continue
+                asst_short = safe_asst[:90]
+                if pending_user is not None:
+                    new_snippets.append(f"U: {pending_user} -> A: {asst_short}")
+                    pending_user = None
+                else:
+                    new_snippets.append(f"A: {asst_short}")
+
+        if pending_user is not None:
+            new_snippets.append(f"U: {pending_user}")
+
+        if new_snippets:
+            existing_lines = [
+                ln.strip()
+                for ln in (self._rolling_summary or "").splitlines()
+                if ln.strip()
+            ]
+            for snip in new_snippets:
+                if snip not in existing_lines:
+                    existing_lines.append(snip)
+            while (
+                existing_lines
+                and len("\n".join(existing_lines)) > MAX_ROLLING_SUMMARY_CHARS
+            ):
+                existing_lines.pop(0)
+            self._rolling_summary = "\n".join(existing_lines)
+
+        if self.session_store and self.session_id and hasattr(
+            self.session_store, "update_session_memory"
+        ):
+            try:
+                self.session_store.update_session_memory(
+                    self.session_id, self._rolling_summary, self._extracted_facts
+                )
+            except Exception:
+                pass
+
     def _trim_context(self):
         """
-        Trims the conversation history to stay within a safe token budget.
-        Preserves the system message (index 0) and the most recent turns.
-        Safely handles tool call/response pairs.
+        Trims the conversation history to keep the latest 12 turns verbatim within
+        a safe token budget, compacting earlier turns into a rolling summary and
+        extracted user facts. Safely handles tool call/response pairs.
         """
         # Sweep expired pending confirmations and storage passcode challenges
         now = time.time()
@@ -702,17 +844,16 @@ class AgentCore:
                 for sid in active_storage_ids
             )
 
-        max_context_tokens = 3000
-        while (
-            len(self.conversation_history) > 2
-            and self.governor.estimate_tokens(self.conversation_history)
-            > max_context_tokens
-        ):
-            # Check if the message at index 1 is an active pending placeholder
+        evicted: list[dict[str, Any]] = []
+
+        def _pop_oldest_unit() -> bool:
+            if len(self.conversation_history) <= 2:
+                return False
             if _is_protected_placeholder(self.conversation_history[1]):
-                break
+                return False
 
             popped = self.conversation_history.pop(1)
+            evicted.append(popped)
             # If we pop an assistant message with tool calls, we must also pop the corresponding tool responses
             if popped.get("role") == "assistant" and "tool_calls" in popped:
                 num_calls = len(popped["tool_calls"])
@@ -722,7 +863,7 @@ class AgentCore:
                         and self.conversation_history[1].get("role") == "tool"
                     ):
                         if not _is_protected_placeholder(self.conversation_history[1]):
-                            self.conversation_history.pop(1)
+                            evicted.append(self.conversation_history.pop(1))
             # If we hit a dangling non-pending tool message, pop it too
             while (
                 len(self.conversation_history) > 1
@@ -730,7 +871,36 @@ class AgentCore:
             ):
                 if _is_protected_placeholder(self.conversation_history[1]):
                     break
-                self.conversation_history.pop(1)
+                evicted.append(self.conversation_history.pop(1))
+            return True
+
+        # 1. Keep at most the latest MAX_VERBATIM_TURNS (12) user turns verbatim
+        while len(self.conversation_history) > 2:
+            user_indices = [
+                idx
+                for idx in range(1, len(self.conversation_history))
+                if self.conversation_history[idx].get("role") == "user"
+            ]
+            if len(user_indices) <= MAX_VERBATIM_TURNS:
+                break
+            cutoff_idx = user_indices[len(user_indices) - MAX_VERBATIM_TURNS]
+            if cutoff_idx <= 1:
+                break
+            if not _pop_oldest_unit():
+                break
+
+        # 2. Enforce tight token budget so Groq payload stays lean (~50% reduction on long chats)
+        max_context_tokens = 2400
+        while (
+            len(self.conversation_history) > 2
+            and self.governor.estimate_tokens(self.conversation_history)
+            > max_context_tokens
+        ):
+            if not _pop_oldest_unit():
+                break
+
+        if evicted:
+            self._compact_evicted_messages(evicted)
 
     def _replace_or_append_tool_placeholder(
         self, placeholder: str, tool_call_id: str, tool_name: str, result_str: str
@@ -1140,14 +1310,53 @@ class AgentCore:
     def _get_llm_messages(self) -> list[dict[str, Any]]:
         """
         Constructs the message payload for LLM inference.
-        Injects retrieved untrusted memory context if available,
-        without mutating self.conversation_history or SessionStore.
+        Injects compact rolling summary, extracted user facts, and retrieved untrusted
+        memory context, while compacting stale tool payloads from older turns without
+        mutating self.conversation_history or SessionStore.
         """
+        last_user_idx = -1
+        for idx in range(len(self.conversation_history) - 1, -1, -1):
+            if self.conversation_history[idx].get("role") == "user":
+                last_user_idx = idx
+                break
+
+        llm_msgs: list[dict[str, Any]] = []
+        for idx, msg in enumerate(self.conversation_history):
+            if (
+                msg.get("role") == "tool"
+                and idx < last_user_idx
+                and isinstance(msg.get("content"), str)
+                and len(msg["content"]) > 240
+                and not msg["content"].startswith("[PENDING_")
+            ):
+                compacted = dict(msg)
+                compacted["content"] = f"{msg['content'][:200]}... [compacted]"
+                llm_msgs.append(compacted)
+            else:
+                llm_msgs.append(msg)
+
+        rolling_parts: list[str] = []
+        if self._extracted_facts:
+            rolling_parts.append(
+                "User Facts & Preferences: " + "; ".join(self._extracted_facts)
+            )
+        if self._rolling_summary:
+            rolling_parts.append(
+                "Earlier Turns Summary:\n" + self._rolling_summary
+            )
+        if rolling_parts and llm_msgs:
+            rolling_msg = {
+                "role": "system",
+                "content": "[Rolling Conversation Memory]\n" + "\n".join(rolling_parts),
+            }
+            insert_pos = 1 if llm_msgs[0].get("role") == "system" else 0
+            llm_msgs.insert(insert_pos, rolling_msg)
+
         if (
             not hasattr(self, "memory_context_builder")
             or not self.memory_context_builder
         ):
-            return list(self.conversation_history)
+            return llm_msgs
 
         user_query = ""
         for msg in reversed(self.conversation_history):
@@ -1156,15 +1365,14 @@ class AgentCore:
                 break
 
         if not user_query:
-            return list(self.conversation_history)
+            return llm_msgs
 
         memory_context = self.memory_context_builder.build_memory_context(
             query=user_query
         )
         if not memory_context:
-            return list(self.conversation_history)
+            return llm_msgs
 
-        llm_msgs = list(self.conversation_history)
         if len(llm_msgs) >= 2 and llm_msgs[-1].get("role") == "user":
             memory_msg = {"role": "system", "content": memory_context}
             llm_msgs.insert(len(llm_msgs) - 1, memory_msg)
@@ -1520,6 +1728,8 @@ class AgentCore:
 
             except groq.RateLimitError as exc:
                 self.governor.record_usage(reservation, failed=True)
+                if hasattr(self.governor, "mark_throttled"):
+                    self.governor.mark_throttled()
                 self.usage_store.record_rate_limit(self.model)
                 if iteration == 0:
                     self._rollback_pending_user_turn(pending_user_msg_id)
@@ -1528,6 +1738,8 @@ class AgentCore:
                     retry_after=extract_retry_after_seconds(exc),
                 ) from exc
             except ProviderRateLimitError as exc:
+                if hasattr(self.governor, "mark_throttled"):
+                    self.governor.mark_throttled()
                 if iteration == 0:
                     self._rollback_pending_user_turn(pending_user_msg_id)
                 raise RateLimitException(
@@ -1620,6 +1832,8 @@ class AgentCore:
                 self.pending_confirmations.clear()
                 self.pending_storage_challenges.clear()
         self.conversation_history = [{"role": "system", "content": SYSTEM_PROMPT}]
+        self._rolling_summary = ""
+        self._extracted_facts = []
         if self.session_store and self.session_id:
             try:
                 self.session_store.delete_session(self.session_id)

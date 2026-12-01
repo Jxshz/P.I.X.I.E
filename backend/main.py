@@ -44,6 +44,7 @@ from backend.devices.relay import (
     normalize_remote_storage_path,
     normalize_storage_device_id,
 )
+from backend.llm import resolve_tool_use_fallback_model
 from backend.security.kill_switch import (
     is_killed,
     reset_kill_switch,
@@ -287,7 +288,8 @@ class StorageCancelRequest(BaseModel):
     session_id: str | None = None
 
 
-DEFAULT_TTS_VOICE = "en-GB-RyanNeural"
+DEFAULT_TTS_VOICE = "en-GB-SoniaNeural"
+SECONDARY_TTS_VOICE = "en-US-JennyNeural"
 DEFAULT_TTS_RATE = "+12%"
 MAX_TTS_CHARS = 1200
 TTS_SYNTHESIS_MAX_ATTEMPTS = 2
@@ -525,15 +527,21 @@ async def _synthesize_edge_tts_audio(
     voice: str,
     rate: str,
     max_attempts: int = TTS_SYNTHESIS_MAX_ATTEMPTS,
+    fallback_voice: str | None = None,
 ) -> bytes:
     """Runs Edge-TTS synthesis with a bounded retry for transient upstream errors."""
     last_exc: Exception | None = None
     for attempt in range(max_attempts):
+        attempt_voice = (
+            fallback_voice
+            if attempt > 0 and fallback_voice and fallback_voice != voice
+            else voice
+        )
         audio_buffer = io.BytesIO()
         try:
             communicate = edge_tts.Communicate(
                 text=spoken_text,
-                voice=voice,
+                voice=attempt_voice,
                 rate=rate,
             )
             async for chunk in communicate.stream():
@@ -577,19 +585,25 @@ async def tts_endpoint(payload: TTSRequest):
             detail="Neural TTS backend (edge-tts) is not installed.",
         )
 
-    default_voice = (
-        os.getenv("PIXIE_TTS_VOICE", DEFAULT_TTS_VOICE).strip() or DEFAULT_TTS_VOICE
-    )
+    env_voice = os.getenv("PIXIE_TTS_VOICE", "").strip()
+    default_voice = env_voice or DEFAULT_TTS_VOICE
     default_rate = _clamp_tts_rate(
         os.getenv("PIXIE_TTS_RATE", DEFAULT_TTS_RATE), DEFAULT_TTS_RATE
     )
-    voice = (payload.voice or "").strip() or default_voice
+    explicit_voice = (payload.voice or "").strip()
+    voice = explicit_voice or default_voice
     rate = _clamp_tts_rate(payload.rate, default_rate)
+    fallback_voice = (
+        SECONDARY_TTS_VOICE
+        if not explicit_voice and not env_voice and voice == DEFAULT_TTS_VOICE
+        else None
+    )
 
     audio_bytes = await _synthesize_edge_tts_audio(
         spoken_text=spoken_text,
         voice=voice,
         rate=rate,
+        fallback_voice=fallback_voice,
     )
     audio_buffer = io.BytesIO(audio_bytes)
     return StreamingResponse(
@@ -709,29 +723,96 @@ async def confirm_endpoint(request: ConfirmRequest, raw_request: Request):
         return _rate_limit_json_response(e)
 
 
-@app.get("/status")
-def status_endpoint(raw_request: Request):
-    """
-    Exposes PIXIE's global Token Telemetry status safely via SessionManager.
-    """
+def _format_storage_bytes(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.2f} MB"
+
+
+def _compute_storage_footprint() -> dict[str, Any]:
+    """Calculates on-disk SQLite storage footprint and session/message counts safely."""
+    total_bytes = 0
+    seen_paths: set[str] = set()
+    stores = (
+        getattr(session_manager, "session_store", None),
+        getattr(session_manager, "usage_store", None),
+        getattr(session_manager, "memory_store", None),
+        getattr(session_manager, "memory_audit_store", None),
+    )
+    for store in stores:
+        db_path_raw = getattr(store, "db_path", None)
+        if not db_path_raw or db_path_raw == ":memory:" or "mode=memory" in db_path_raw:
+            continue
+        for suffix in ("", "-wal", "-shm"):
+            candidate = Path(f"{db_path_raw}{suffix}")
+            resolved = str(candidate)
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            try:
+                if candidate.is_file():
+                    total_bytes += candidate.stat().st_size
+            except OSError:
+                continue
+
+    stats = {}
+    session_store = getattr(session_manager, "session_store", None)
+    if session_store is not None and hasattr(session_store, "get_storage_stats"):
+        try:
+            stats = session_store.get_storage_stats()
+        except Exception:
+            stats = {}
+
+    return {
+        "storage_bytes": total_bytes,
+        "storage_footprint": _format_storage_bytes(total_bytes),
+        "sessions_count": stats.get("sessions_count", 0),
+        "messages_count": stats.get("messages_count", 0),
+    }
+
+
+def _build_usage_status_payload(raw_request: Request) -> dict[str, Any]:
+    """Builds unified live TokenGovernor telemetry and storage footprint payload."""
     gov_status = session_manager.governor.get_status()
 
-    rpm_limit = gov_status["rpm_limit"]
-    tpm_limit = gov_status["tpm_limit"]
-    rpd_limit = gov_status["rpd_limit"]
-    tpd_limit = gov_status["tpd_limit"]
+    rpm_limit = int(gov_status.get("rpm_limit", 30))
+    tpm_limit = int(gov_status.get("tpm_limit", 8000))
+    rpd_limit = int(gov_status.get("rpd_limit", 1000))
+    tpd_limit = int(gov_status.get("tpd_limit", 200000))
 
-    req_min = gov_status["requests_minute"]
-    tok_min = gov_status["tokens_minute"]
-    req_day = gov_status["requests_day"]
-    tok_day = gov_status["tokens_day"]
+    req_min = int(gov_status.get("requests_minute", 0))
+    tok_min = int(gov_status.get("tokens_minute", 0))
+    req_day = int(gov_status.get("requests_today", gov_status.get("requests_day", 0)))
+    tok_day = int(gov_status.get("tokens_used_today", gov_status.get("tokens_day", 0)))
+    remaining_tokens = int(
+        gov_status.get("remaining_tokens", max(0, tpd_limit - tok_day))
+    )
 
     halted = is_killed()
+    raw_gov_state = gov_status.get("governor_status")
+    if halted:
+        governor_status = "HALTED"
+    elif raw_gov_state in ("OPTIMAL", "THROTTLED", "HALTED"):
+        governor_status = raw_gov_state
+    elif req_day >= rpd_limit or tok_day >= tpd_limit:
+        governor_status = "HALTED"
+    elif req_min >= rpm_limit or tok_min >= tpm_limit:
+        governor_status = "THROTTLED"
+    else:
+        governor_status = "OPTIMAL"
+
+    active_model = getattr(session_manager, "model", "llama-3.3-70b-versatile")
+    fallback_model = resolve_tool_use_fallback_model(active_model)
+
     storage_enabled = is_passcode_configured()
     storage_token = (
         raw_request.headers.get(STORAGE_UNLOCK_HEADER_NAME, "").strip() or None
     )
     storage_unlocked = storage_enabled and verify_unlock_token(storage_token)
+    storage_info = _compute_storage_footprint()
+
     return {
         "status": "online",
         "system_status": "HALTED" if halted else "ACTIVE",
@@ -739,7 +820,14 @@ def status_endpoint(raw_request: Request):
         "storage_passcode_enabled": storage_enabled,
         "storage_unlocked": storage_unlocked,
         "connected_devices": device_relay.list_connected_devices(),
-        "model": session_manager.model,
+        "model": active_model,
+        "active_model": active_model,
+        "fallback_model": fallback_model,
+        "governor_status": governor_status,
+        "tokens_used_today": tok_day,
+        "daily_token_limit": tpd_limit,
+        "remaining_tokens": remaining_tokens,
+        "requests_today": req_day,
         "requests_minute": req_min,
         "tokens_minute": tok_min,
         "requests_day": req_day,
@@ -751,8 +839,30 @@ def status_endpoint(raw_request: Request):
         "rpm_remaining": max(0, rpm_limit - req_min),
         "tpm_remaining": max(0, tpm_limit - tok_min),
         "rpd_remaining": max(0, rpd_limit - req_day),
-        "tpd_remaining": max(0, tpd_limit - tok_day),
+        "tpd_remaining": remaining_tokens,
+        **storage_info,
     }
+
+
+@app.get("/status")
+@app.get("/api/status")
+def status_endpoint(raw_request: Request):
+    """
+    Exposes PIXIE's global Token Telemetry status safely via SessionManager.
+    """
+    return _build_usage_status_payload(raw_request)
+
+
+@app.get("/api/usage")
+def usage_endpoint(raw_request: Request):
+    """
+    Returns live TokenGovernor telemetry, model routing info, storage footprint,
+    and historical daily usage.
+    """
+    payload = _build_usage_status_payload(raw_request)
+    history = session_manager.usage_store.get_daily_history(days=30)
+    payload["days"] = history.get("days", [])
+    return payload
 
 
 @app.get("/usage/history")

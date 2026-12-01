@@ -1,3 +1,4 @@
+import json
 import threading
 import time
 import uuid
@@ -54,10 +55,26 @@ class SessionStore:
                     id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
                     created_at REAL NOT NULL,
-                    updated_at REAL NOT NULL
+                    updated_at REAL NOT NULL,
+                    rolling_summary TEXT NOT NULL DEFAULT '',
+                    extracted_facts_json TEXT NOT NULL DEFAULT '[]'
                 )
                 """
             )
+
+            # Migrate existing sessions tables smoothly
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
+            }
+            if "rolling_summary" not in cols:
+                conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN rolling_summary TEXT NOT NULL DEFAULT ''"
+                )
+            if "extracted_facts_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN extracted_facts_json TEXT NOT NULL DEFAULT '[]'"
+                )
 
             conn.execute(
                 """
@@ -77,9 +94,16 @@ class SessionStore:
                 "CREATE INDEX IF NOT EXISTS idx_messages_session_timestamp ON messages(session_id, timestamp)"
             )
             conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_session_role ON messages(session_id, role)"
+            )
+            conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC)"
             )
             conn.commit()
+            try:
+                self.prune_empty_sessions(min_age_seconds=300.0)
+            except Exception:
+                pass
 
     def create_session(
         self, title: str = "New Chat", session_id: str | None = None
@@ -117,9 +141,16 @@ class SessionStore:
                 return None
             return dict(row)
 
-    def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_sessions(
+        self, limit: int = 50, prune_stale_empty: bool = True
+    ) -> list[dict[str, Any]]:
         """Lists sessions ordered by newest updated_at timestamp."""
         with self._lock:
+            if prune_stale_empty:
+                try:
+                    self.prune_empty_sessions(min_age_seconds=300.0)
+                except Exception:
+                    pass
             conn = self._get_connection()
             cursor = conn.execute(
                 """
@@ -131,6 +162,121 @@ class SessionStore:
                 (limit,),
             )
             return [dict(row) for row in cursor.fetchall()]
+
+    def prune_empty_sessions(
+        self,
+        min_age_seconds: float = 300.0,
+        exclude_session_id: str | None = None,
+    ) -> int:
+        """Removes empty 0-message sessions older than min_age_seconds."""
+        with self._lock:
+            conn = self._get_connection()
+            cutoff = time.time() - max(0.0, float(min_age_seconds))
+            if exclude_session_id:
+                cursor = conn.execute(
+                    """
+                    DELETE FROM sessions
+                    WHERE id != ?
+                      AND updated_at <= ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM messages m WHERE m.session_id = sessions.id
+                      )
+                    """,
+                    (exclude_session_id, cutoff),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    DELETE FROM sessions
+                    WHERE updated_at <= ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM messages m WHERE m.session_id = sessions.id
+                      )
+                    """,
+                    (cutoff,),
+                )
+            conn.commit()
+            return int(cursor.rowcount or 0)
+
+    def vacuum(self) -> bool:
+        """Compacts the SQLite database file to reclaim unused space."""
+        if self._is_memory or is_turso_enabled():
+            return False
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                conn.commit()
+                conn.execute("VACUUM")
+                return True
+            except Exception:
+                return False
+
+    def compact_storage(
+        self,
+        min_age_seconds: float = 300.0,
+        exclude_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Prunes empty 0-message sessions and compacts the SQLite file."""
+        pruned = self.prune_empty_sessions(
+            min_age_seconds=min_age_seconds,
+            exclude_session_id=exclude_session_id,
+        )
+        vacuumed = self.vacuum()
+        return {"pruned_sessions": pruned, "vacuumed": vacuumed}
+
+    def get_session_memory(self, session_id: str) -> tuple[str, list[str]]:
+        """Returns persisted (rolling_summary, extracted_facts) for a session."""
+        with self._lock:
+            conn = self._get_connection()
+            row = conn.execute(
+                "SELECT rolling_summary, extracted_facts_json FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if not row:
+                return "", []
+            summary = str(row["rolling_summary"] or "")
+            raw_facts = row["extracted_facts_json"] or "[]"
+            try:
+                parsed = json.loads(raw_facts)
+                facts = [str(f) for f in parsed if str(f).strip()] if isinstance(parsed, list) else []
+            except Exception:
+                facts = []
+            return summary, facts
+
+    def update_session_memory(
+        self,
+        session_id: str,
+        rolling_summary: str,
+        extracted_facts: list[str],
+    ) -> bool:
+        """Persists compact rolling summary and extracted facts for a session."""
+        with self._lock:
+            conn = self._get_connection()
+            cursor = conn.execute(
+                """
+                UPDATE sessions
+                SET rolling_summary = ?, extracted_facts_json = ?
+                WHERE id = ?
+                """,
+                (
+                    rolling_summary,
+                    json.dumps(extracted_facts, ensure_ascii=False),
+                    session_id,
+                ),
+            )
+            conn.commit()
+            return (cursor.rowcount or 0) > 0
+
+    def get_storage_stats(self) -> dict[str, int]:
+        """Returns indexed row counts for sessions and messages."""
+        with self._lock:
+            conn = self._get_connection()
+            sess_row = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()
+            msg_row = conn.execute("SELECT COUNT(*) FROM messages").fetchone()
+            return {
+                "sessions_count": int(sess_row[0]) if sess_row else 0,
+                "messages_count": int(msg_row[0]) if msg_row else 0,
+            }
 
     def update_session_title(
         self, session_id: str, title: str

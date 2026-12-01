@@ -34,6 +34,8 @@ class TokenGovernor:
         # Each entry is a Reservation object
         self._minute_window: list[Reservation] = []
         self._day_window: list[Reservation] = []
+        self._last_throttled_at: float = 0.0
+        self._throttled_window_seconds: float = 60.0
         self._lock = threading.Lock()
 
     def _clean_windows(self, now: float) -> None:
@@ -107,6 +109,7 @@ class TokenGovernor:
 
             # Check minute limits
             if (tok_min + total_estimate) > self.tpm_limit:
+                self._last_throttled_at = now
                 return (
                     False,
                     "Sir, I've reached my short-term processing limit. Please give me a moment before we continue.",
@@ -114,6 +117,7 @@ class TokenGovernor:
                 )
 
             if req_min >= self.rpm_limit:
+                self._last_throttled_at = now
                 return (
                     False,
                     "Sir, I'm processing requests a little too quickly. Give me a moment.",
@@ -174,16 +178,43 @@ class TokenGovernor:
             self._minute_window.append(finalized_reservation)
             self._day_window.append(finalized_reservation)
 
+    def mark_throttled(self) -> None:
+        """Marks the governor as recently throttled by an upstream or rolling limit."""
+        with self._lock:
+            self._last_throttled_at = time.time()
+
     def get_status(self) -> dict[str, Any]:
-        """Returns the current limit consumption status."""
+        """Returns the current limit consumption status and governor state."""
         with self._lock:
             now = time.time()
             req_min, tok_min, req_day, tok_day = self._get_current_usage(now)
+            remaining_tokens = max(0, self.tpd_limit - tok_day)
+            recently_throttled = (
+                self._last_throttled_at > 0
+                and (now - self._last_throttled_at) < self._throttled_window_seconds
+            )
+            if req_day >= self.rpd_limit or tok_day >= self.tpd_limit:
+                governor_status = "HALTED"
+            elif (
+                req_min >= self.rpm_limit
+                or tok_min >= self.tpm_limit
+                or recently_throttled
+                or (self.tpd_limit > 0 and (tok_day / self.tpd_limit) >= 0.85)
+            ):
+                governor_status = "THROTTLED"
+            else:
+                governor_status = "OPTIMAL"
+
             return {
                 "requests_minute": req_min,
                 "tokens_minute": tok_min,
                 "requests_day": req_day,
                 "tokens_day": tok_day,
+                "tokens_used_today": tok_day,
+                "daily_token_limit": self.tpd_limit,
+                "remaining_tokens": remaining_tokens,
+                "requests_today": req_day,
+                "governor_status": governor_status,
                 "rpm_limit": self.rpm_limit,
                 "tpm_limit": self.tpm_limit,
                 "rpd_limit": self.rpd_limit,

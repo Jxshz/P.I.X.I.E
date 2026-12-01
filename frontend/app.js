@@ -348,23 +348,43 @@ const VOICE_CONFIG = {
     lang: 'en-GB',
     pitch: 1.0,
     rate: 1.12,
-    neuralVoice: 'en-GB-RyanNeural',
+    neuralVoice: 'en-GB-SoniaNeural',
+    secondaryNeuralVoice: 'en-US-JennyNeural',
     neuralRate: '+12%',
     audioPlaybackRate: 1.0,
     ttsTimeoutMs: 1500,
     ttsRetryCount: 0,
     voiceWaitTimeoutMs: 300,
     preferredVoices: [
-        'Google UK English Male',
-        'Daniel',
-        'Ryan',
+        'Google UK English Female',
+        'Sonia',
+        'Libby',
+        'Samantha',
+        'Victoria',
+        'Jenny',
+        'Aria',
         'Google UK English',
-        'Google US English',
-        'Alex',
-        'Samantha'
+        'Google US English'
     ],
     qualityKeywords: ['Natural', 'Neural', 'Enhanced', 'Premium']
 };
+
+const FEMALE_PRIORITY_VOICES = [
+    'Google UK English Female',
+    'Sonia',
+    'Libby',
+    'Samantha',
+    'Victoria',
+    'Jenny',
+    'Aria'
+];
+
+const EXCLUDED_MALE_VOICE_PATTERN = /\b(?:ryan|daniel|andrew|guy|male)\b/i;
+
+function isExcludedMaleVoice(voice) {
+    if (!voice || !voice.name) return false;
+    return EXCLUDED_MALE_VOICE_PATTERN.test(String(voice.name));
+}
 
 function clampSpeechRate(rate, fallback = 1.12) {
     const numeric = Number(rate);
@@ -436,7 +456,10 @@ function matchPreferredInPool(pool, names) {
 
 function selectPreferredWebSpeechVoice(voices) {
     if (!voices || !voices.length) return null;
-    const englishVoices = voices.filter(v => {
+    const femaleSafeVoices = voices.filter(v => !isExcludedMaleVoice(v));
+    if (!femaleSafeVoices.length) return null;
+
+    const englishVoices = femaleSafeVoices.filter(v => {
         const normLang = normalizeVoiceLang(v.lang);
         return (
             normLang.startsWith('en') ||
@@ -446,44 +469,44 @@ function selectPreferredWebSpeechVoice(voices) {
                 ))
         );
     });
-    const pool = englishVoices.length ? englishVoices : voices;
+    const pool = englishVoices.length ? englishVoices : femaleSafeVoices;
 
-    // 1. Primary consistent voices across Android/iOS/macOS
-    const primaryMatch = matchPreferredInPool(pool, ['Google UK English Male', 'Daniel', 'Ryan']);
+    // 1. Strictly prioritize female voices across Android/iOS/macOS
+    const primaryMatch = matchPreferredInPool(pool, FEMALE_PRIORITY_VOICES);
     if (primaryMatch) return primaryMatch;
 
-    // 2. en-GB locale voices
+    // 2. en-GB female-safe locale voices
     const enGbVoices = pool.filter(v => {
         const normLang = normalizeVoiceLang(v.lang);
         return normLang === 'en-gb' || normLang.startsWith('en-gb-');
     });
     if (enGbVoices.length) {
         return (
-            matchPreferredInPool(enGbVoices, ['Google UK English']) ||
+            matchPreferredInPool(enGbVoices, ['Google UK English Female', 'Sonia', 'Libby', 'Google UK English']) ||
             pickQualityOrFirst(enGbVoices)
         );
     }
 
-    // 3. en-US locale voices
+    // 3. en-US female-safe locale voices
     const enUsVoices = pool.filter(v => {
         const normLang = normalizeVoiceLang(v.lang);
         return normLang === 'en-us' || normLang.startsWith('en-us-');
     });
     if (enUsVoices.length) {
         return (
-            matchPreferredInPool(enUsVoices, ['Google US English', 'Alex', 'Samantha']) ||
+            matchPreferredInPool(enUsVoices, ['Samantha', 'Victoria', 'Jenny', 'Aria', 'Google US English']) ||
             pickQualityOrFirst(enUsVoices)
         );
     }
 
-    // 4. Remaining named/natural English voices
+    // 4. Remaining named/natural female-safe English voices
     const namedFallback = matchPreferredInPool(pool, VOICE_CONFIG.preferredVoices);
     if (namedFallback) return namedFallback;
 
     const neuralOrEnhanced = pickQualityOrFirst(pool);
     if (neuralOrEnhanced) return neuralOrEnhanced;
 
-    return englishVoices[0] || voices[0];
+    return englishVoices[0] || femaleSafeVoices[0];
 }
 
 function loadVoices(forceReselect = false) {
@@ -550,6 +573,123 @@ let plasmaAnimId = null;
 let plasmaTime = 0;
 let plasmaState = 'IDLE';
 
+// Cached dimensions & offscreen radial buffers (never re-created inside rAF loop)
+let orbCachedWidth = 220;
+let orbCachedHeight = 220;
+let orbCachedDpr = 1;
+const ORB_SAMPLE_STEPS = 32;
+const ORB_POINT_COUNT = ORB_SAMPLE_STEPS + 1;
+const orbSpineX = new Float32Array(ORB_POINT_COUNT);
+const orbSpineY = new Float32Array(ORB_POINT_COUNT);
+const orbSpineW = new Float32Array(ORB_POINT_COUNT);
+const orbUpperX = new Float32Array(ORB_POINT_COUNT);
+const orbUpperY = new Float32Array(ORB_POINT_COUNT);
+const orbLowerX = new Float32Array(ORB_POINT_COUNT);
+const orbLowerY = new Float32Array(ORB_POINT_COUNT);
+
+const orbOffscreenCache = {
+    size: 0,
+    dpr: 0,
+    backdropCanvas: null,
+    coreCanvas: null,
+    haloCanvas: null,
+    maskCanvas: null
+};
+
+function createCachedOffscreenCanvas(pixelSize, dpr, drawFn) {
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+        return null;
+    }
+    const off = document.createElement('canvas');
+    if (!off || typeof off.getContext !== 'function') return null;
+    off.width = Math.max(1, Math.round(pixelSize * dpr));
+    off.height = Math.max(1, Math.round(pixelSize * dpr));
+    const ctx = off.getContext('2d');
+    if (!ctx) return null;
+    if (typeof ctx.setTransform === 'function') {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    drawFn(ctx, pixelSize);
+    return off;
+}
+
+function ensureOrbOffscreenBuffers(logicalSize, dpr) {
+    const quantized = Math.max(44, Math.round(logicalSize));
+    if (
+        orbOffscreenCache.size === quantized &&
+        orbOffscreenCache.dpr === dpr &&
+        orbOffscreenCache.backdropCanvas &&
+        orbOffscreenCache.coreCanvas &&
+        orbOffscreenCache.haloCanvas &&
+        orbOffscreenCache.maskCanvas
+    ) {
+        return orbOffscreenCache;
+    }
+
+    const half = quantized / 2;
+    const sphereR = half * 0.88;
+
+    const backdropCanvas = createCachedOffscreenCanvas(quantized, dpr, (ctx) => {
+        const grad = ctx.createRadialGradient(half, half, 0, half, half, sphereR);
+        grad.addColorStop(0, '#000000');
+        grad.addColorStop(0.72, 'rgba(6, 6, 6, 0.96)');
+        grad.addColorStop(1, 'rgba(28, 28, 28, 0.90)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(half, half, sphereR, 0, Math.PI * 2);
+        ctx.fill();
+    });
+
+    const coreCanvas = createCachedOffscreenCanvas(quantized, dpr, (ctx) => {
+        const coreR = sphereR * 0.44;
+        const grad = ctx.createRadialGradient(half, half, 0, half, half, coreR);
+        grad.addColorStop(0, '#000000');
+        grad.addColorStop(0.40, '#000000');
+        grad.addColorStop(0.75, 'rgba(0, 0, 0, 0.85)');
+        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(half, half, coreR, 0, Math.PI * 2);
+        ctx.fill();
+    });
+
+    const haloCanvas = createCachedOffscreenCanvas(quantized, dpr, (ctx) => {
+        const haloR = sphereR * 1.15;
+        const grad = ctx.createRadialGradient(half, half, sphereR * 0.94, half, half, haloR);
+        grad.addColorStop(0, 'rgba(255, 255, 255, 0.12)');
+        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(half, half, haloR, 0, Math.PI * 2);
+        ctx.fill();
+    });
+
+    const maskCanvas = createCachedOffscreenCanvas(quantized, dpr, (ctx) => {
+        const maxR = sphereR * 1.15;
+        const grad = ctx.createRadialGradient(half, half, 0, half, half, maxR);
+        grad.addColorStop(0, 'rgba(0, 0, 0, 1)');
+        grad.addColorStop(0.78, 'rgba(0, 0, 0, 1)');
+        grad.addColorStop(0.96, 'rgba(0, 0, 0, 0)');
+        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(half, half, maxR, 0, Math.PI * 2);
+        ctx.fill();
+    });
+
+    if (!backdropCanvas || !coreCanvas || !haloCanvas || !maskCanvas) {
+        return null;
+    }
+
+    orbOffscreenCache.size = quantized;
+    orbOffscreenCache.dpr = dpr;
+    orbOffscreenCache.backdropCanvas = backdropCanvas;
+    orbOffscreenCache.coreCanvas = coreCanvas;
+    orbOffscreenCache.haloCanvas = haloCanvas;
+    orbOffscreenCache.maskCanvas = maskCanvas;
+    return orbOffscreenCache;
+}
+
 // Smooth dynamics state tracking
 let currentOrbSpeed = 0.45;
 let currentSwirlSpeed = 0.25;
@@ -565,14 +705,26 @@ function updatePlasmaOrbState(state) {
 function resizePlasmaCanvas() {
     if (!plasmaCanvas) return;
     const rect = plasmaCanvas.getBoundingClientRect ? plasmaCanvas.getBoundingClientRect() : null;
-    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
-    const w = (rect && rect.width) || plasmaCanvas.width || 220;
-    const h = (rect && rect.height) || plasmaCanvas.height || 220;
-    plasmaCanvas.width = Math.round(w * dpr);
-    plasmaCanvas.height = Math.round(h * dpr);
-    if (plasmaCtx && plasmaCtx.setTransform) {
+    const dpr = Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, 2);
+    const w = (rect && rect.width > 0 ? rect.width : orbCachedWidth) || 220;
+    const h = (rect && rect.height > 0 ? rect.height : orbCachedHeight) || 220;
+    orbCachedWidth = w;
+    orbCachedHeight = h;
+    orbCachedDpr = dpr;
+
+    const targetW = Math.round(w * dpr);
+    const targetH = Math.round(h * dpr);
+    if (plasmaCanvas.width !== targetW || plasmaCanvas.height !== targetH) {
+        plasmaCanvas.width = targetW;
+        plasmaCanvas.height = targetH;
+        if (plasmaCtx && plasmaCtx.setTransform) {
+            plasmaCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }
+    } else if (plasmaCtx && plasmaCtx.setTransform) {
         plasmaCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
+
+    ensureOrbOffscreenBuffers(Math.min(w, h), dpr);
 }
 
 function initPlasmaOrb() {
@@ -596,9 +748,16 @@ function initPlasmaOrb() {
         const dt = Math.min((timestamp - lastTimestamp) / 1000, 0.1);
         lastTimestamp = timestamp;
 
-        const rect = plasmaCanvas.getBoundingClientRect ? plasmaCanvas.getBoundingClientRect() : null;
-        const width = (rect && rect.width) || plasmaCanvas.width || 220;
-        const height = (rect && rect.height) || plasmaCanvas.height || 220;
+        if (typeof document !== 'undefined' && document.hidden) {
+            lastTimestamp = 0;
+            if (typeof requestAnimationFrame === 'function') {
+                plasmaAnimId = requestAnimationFrame(renderPlasma);
+            }
+            return;
+        }
+
+        const width = orbCachedWidth || 220;
+        const height = orbCachedHeight || 220;
 
         // Target dynamics by state
         let targetSpeed = 0.45;
@@ -665,6 +824,15 @@ function initPlasmaOrb() {
             return;
         }
 
+        const cachedBuffers = orbOffscreenCache.backdropCanvas
+            ? orbOffscreenCache
+            : ensureOrbOffscreenBuffers(Math.min(width, height), orbCachedDpr);
+
+        // Compute draw box scaled smoothly from canonical sphereR (0.44 * size) to live baseRadius
+        const drawScale = baseRadius / 0.44;
+        const drawX = cx - drawScale * 0.5;
+        const drawY = cy - drawScale * 0.5;
+
         // 1. Clean spherical clipping edge
         plasmaCtx.save();
         plasmaCtx.beginPath();
@@ -675,28 +843,27 @@ function initPlasmaOrb() {
         plasmaCtx.fillStyle = '#000000';
         plasmaCtx.fillRect(0, 0, width, height);
 
-        const sphereBackdrop = plasmaCtx.createRadialGradient(cx, cy, 0, cx, cy, baseRadius);
-        sphereBackdrop.addColorStop(0, '#000000');
-        sphereBackdrop.addColorStop(0.72, 'rgba(6, 6, 6, 0.96)');
-        sphereBackdrop.addColorStop(1, 'rgba(28, 28, 28, 0.90)');
-        plasmaCtx.fillStyle = sphereBackdrop;
-        plasmaCtx.beginPath();
-        plasmaCtx.arc(cx, cy, baseRadius, 0, Math.PI * 2);
-        plasmaCtx.fill();
+        if (cachedBuffers && cachedBuffers.backdropCanvas) {
+            plasmaCtx.drawImage(cachedBuffers.backdropCanvas, drawX, drawY, drawScale, drawScale);
+        }
 
         // 3. Volumetric folded liquid-silk wave ribbons (globalCompositeOperation = 'lighter')
         plasmaCtx.globalCompositeOperation = 'lighter';
 
         const ribbonCount = 7;
+        const fillAlpha = Math.min(0.14, 0.045 * currentLuminance);
+        const striationAlpha = 0.11 * currentLuminance;
+        const crestAlpha = Math.min(0.75, 0.65 * currentLuminance);
+        const fillStyleStr = `rgba(255, 255, 255, ${fillAlpha.toFixed(3)})`;
+        const striationStyleStr = `rgba(255, 255, 255, ${striationAlpha.toFixed(3)})`;
+        const crestStyleStr = `rgba(255, 255, 255, ${crestAlpha.toFixed(3)})`;
+
         for (let b = 0; b < ribbonCount; b++) {
             const ribbonProg = b / ribbonCount;
             const rotBase = ribbonProg * Math.PI * 2 + (plasmaTime * currentSwirlSpeed * 0.4);
 
-            // Compute parametric 3D spine and folded ribbon vertices
-            const spinePoints = [];
-            const sampleSteps = 32;
-            for (let s = 0; s <= sampleSteps; s++) {
-                const u = (s / sampleSteps) * 2 - 1; // -1 to +1
+            for (let s = 0; s < ORB_POINT_COUNT; s++) {
+                const u = (s / ORB_SAMPLE_STEPS) * 2 - 1; // -1 to +1
                 const ang = u * Math.PI * 0.88 + rotBase;
 
                 // Harmonics simulating folded silk folds
@@ -705,98 +872,73 @@ function initPlasmaOrb() {
                 const rip = currentRippleAmp > 0.05 ? Math.sin(u * 14.0 + plasmaTime * 8.0) * currentRippleAmp : 0;
 
                 const r = (0.32 + 0.54 * Math.cos(u * Math.PI * 0.48)) * baseRadius + harm1 + harm2 + rip;
-                const px = cx + Math.cos(ang) * r;
-                const py = cy + Math.sin(ang) * r;
+                orbSpineX[s] = cx + Math.cos(ang) * r;
+                orbSpineY[s] = cy + Math.sin(ang) * r;
 
                 // Envelope width: tapered at ends, swollen in belly
                 const env = (1 - u * u);
-                const widthAtStep = Math.max(2, env * baseRadius * 0.20 * (0.75 + 0.25 * Math.sin(u * 3.0 + plasmaTime + b)));
-                spinePoints.push({ x: px, y: py, w: widthAtStep, u });
+                orbSpineW[s] = Math.max(2, env * baseRadius * 0.20 * (0.75 + 0.25 * Math.sin(u * 3.0 + plasmaTime + b)));
             }
 
-            // Generate upper and lower boundaries via normals
-            const upperEdge = [];
-            const lowerEdge = [];
-            for (let i = 0; i < spinePoints.length; i++) {
-                const pt = spinePoints[i];
-                const prev = spinePoints[Math.max(0, i - 1)];
-                const next = spinePoints[Math.min(spinePoints.length - 1, i + 1)];
-                let dx = next.x - prev.x;
-                let dy = next.y - prev.y;
+            for (let i = 0; i < ORB_POINT_COUNT; i++) {
+                const prevIdx = i > 0 ? i - 1 : 0;
+                const nextIdx = i < ORB_POINT_COUNT - 1 ? i + 1 : ORB_POINT_COUNT - 1;
+                const dx = orbSpineX[nextIdx] - orbSpineX[prevIdx];
+                const dy = orbSpineY[nextIdx] - orbSpineY[prevIdx];
                 const len = Math.hypot(dx, dy) || 1;
                 const nx = -dy / len;
                 const ny = dx / len;
-                const halfW = pt.w * 0.5;
+                const halfW = orbSpineW[i] * 0.5;
 
-                upperEdge.push({ x: pt.x + nx * halfW, y: pt.y + ny * halfW });
-                lowerEdge.push({ x: pt.x - nx * halfW, y: pt.y - ny * halfW });
+                orbUpperX[i] = orbSpineX[i] + nx * halfW;
+                orbUpperY[i] = orbSpineY[i] + ny * halfW;
+                orbLowerX[i] = orbSpineX[i] - nx * halfW;
+                orbLowerY[i] = orbSpineY[i] - ny * halfW;
             }
 
             // Draw filled sweeping ribbon volume
             plasmaCtx.beginPath();
-            if (upperEdge.length > 0) {
-                plasmaCtx.moveTo(upperEdge[0].x, upperEdge[0].y);
-                for (let i = 1; i < upperEdge.length; i++) {
-                    plasmaCtx.lineTo(upperEdge[i].x, upperEdge[i].y);
-                }
-                for (let i = lowerEdge.length - 1; i >= 0; i--) {
-                    plasmaCtx.lineTo(lowerEdge[i].x, lowerEdge[i].y);
-                }
+            plasmaCtx.moveTo(orbUpperX[0], orbUpperY[0]);
+            for (let i = 1; i < ORB_POINT_COUNT; i++) {
+                plasmaCtx.lineTo(orbUpperX[i], orbUpperY[i]);
+            }
+            for (let i = ORB_POINT_COUNT - 1; i >= 0; i--) {
+                plasmaCtx.lineTo(orbLowerX[i], orbLowerY[i]);
             }
             plasmaCtx.closePath();
-
-            const fillAlpha = Math.min(0.14, 0.045 * currentLuminance);
-            plasmaCtx.fillStyle = `rgba(255, 255, 255, ${fillAlpha})`;
+            plasmaCtx.fillStyle = fillStyleStr;
             plasmaCtx.fill();
 
-            // Fine mesh-ribbon striations (longitudinal silk threads)
-            const striationOffsets = [-0.35, 0.0, 0.35];
-            for (const off of striationOffsets) {
+            // Fine mesh-ribbon striations (center spine + offset silk threads)
+            plasmaCtx.strokeStyle = striationStyleStr;
+            plasmaCtx.lineWidth = 0.85;
+            for (const frac of [0.15, 0.5, 0.85]) {
                 plasmaCtx.beginPath();
-                for (let i = 0; i < spinePoints.length; i++) {
-                    const pt = spinePoints[i];
-                    const prev = spinePoints[Math.max(0, i - 1)];
-                    const next = spinePoints[Math.min(spinePoints.length - 1, i + 1)];
-                    const dx = next.x - prev.x;
-                    const dy = next.y - prev.y;
-                    const len = Math.hypot(dx, dy) || 1;
-                    const nx = -dy / len;
-                    const ny = dx / len;
-                    const sx = pt.x + nx * pt.w * off;
-                    const sy = pt.y + ny * pt.w * off;
-
+                for (let i = 0; i < ORB_POINT_COUNT; i++) {
+                    const sx = orbLowerX[i] + (orbUpperX[i] - orbLowerX[i]) * frac;
+                    const sy = orbLowerY[i] + (orbUpperY[i] - orbLowerY[i]) * frac;
                     if (i === 0) plasmaCtx.moveTo(sx, sy);
                     else plasmaCtx.lineTo(sx, sy);
                 }
-                plasmaCtx.strokeStyle = `rgba(255, 255, 255, ${0.11 * currentLuminance})`;
-                plasmaCtx.lineWidth = 0.85;
                 plasmaCtx.stroke();
             }
 
             // Bright specular fold crest highlights
             plasmaCtx.beginPath();
-            for (let i = 0; i < upperEdge.length; i++) {
-                if (i === 0) plasmaCtx.moveTo(upperEdge[i].x, upperEdge[i].y);
-                else plasmaCtx.lineTo(upperEdge[i].x, upperEdge[i].y);
+            for (let i = 0; i < ORB_POINT_COUNT; i++) {
+                if (i === 0) plasmaCtx.moveTo(orbUpperX[i], orbUpperY[i]);
+                else plasmaCtx.lineTo(orbUpperX[i], orbUpperY[i]);
             }
-            const crestAlpha = Math.min(0.75, 0.65 * currentLuminance);
-            plasmaCtx.strokeStyle = `rgba(255, 255, 255, ${crestAlpha})`;
+            plasmaCtx.strokeStyle = crestStyleStr;
             plasmaCtx.lineWidth = 1.25;
             plasmaCtx.stroke();
         }
 
-        // 4. Deep hollow black core (#000000)
+        // 4. Deep hollow black core (#000000) via cached offscreen buffer
         plasmaCtx.globalCompositeOperation = 'source-over';
-        const coreRadius = baseRadius * 0.44;
-        const coreGrad = plasmaCtx.createRadialGradient(cx, cy, 0, cx, cy, coreRadius);
-        coreGrad.addColorStop(0, '#000000');
-        coreGrad.addColorStop(0.40, '#000000');
-        coreGrad.addColorStop(0.75, 'rgba(0, 0, 0, 0.85)');
-        coreGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-        plasmaCtx.fillStyle = coreGrad;
-        plasmaCtx.beginPath();
-        plasmaCtx.arc(cx, cy, coreRadius, 0, Math.PI * 2);
-        plasmaCtx.fill();
+        if (cachedBuffers && cachedBuffers.coreCanvas) {
+            plasmaCtx.drawImage(cachedBuffers.coreCanvas, drawX, drawY, drawScale, drawScale);
+        }
 
         // 5. Restore clipping & Draw subtle outer spherical edge + specular rim highlight
         plasmaCtx.restore();
@@ -815,29 +957,20 @@ function initPlasmaOrb() {
         plasmaCtx.arc(cx, cy, baseRadius, -Math.PI * 0.88, -Math.PI * 0.32);
         plasmaCtx.stroke();
 
-        // Delicate outer luminous halo
-        const haloRadius = baseRadius * 1.15;
-        const haloGrad = plasmaCtx.createRadialGradient(cx, cy, baseRadius * 0.94, cx, cy, haloRadius);
-        haloGrad.addColorStop(0, `rgba(255, 255, 255, ${0.07 * currentLuminance})`);
-        haloGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-        plasmaCtx.fillStyle = haloGrad;
-        plasmaCtx.beginPath();
-        plasmaCtx.arc(cx, cy, haloRadius, 0, Math.PI * 2);
-        plasmaCtx.fill();
+        // Delicate outer luminous halo via cached offscreen buffer
+        if (cachedBuffers && cachedBuffers.haloCanvas) {
+            plasmaCtx.save();
+            plasmaCtx.globalAlpha = Math.min(1.0, (0.07 * currentLuminance) / 0.12);
+            plasmaCtx.drawImage(cachedBuffers.haloCanvas, drawX, drawY, drawScale, drawScale);
+            plasmaCtx.restore();
+        }
 
-        // 6. Smooth radial alpha falloff to eliminate any square box clipping on #000000
-        const maxRadius = Math.max(haloRadius, baseRadius * 1.05);
-        plasmaCtx.globalCompositeOperation = 'destination-in';
-        const maskGrad = plasmaCtx.createRadialGradient(cx, cy, 0, cx, cy, maxRadius);
-        maskGrad.addColorStop(0, 'rgba(0, 0, 0, 1)');
-        maskGrad.addColorStop(0.78, 'rgba(0, 0, 0, 1)');
-        maskGrad.addColorStop(0.96, 'rgba(0, 0, 0, 0)');
-        maskGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-        plasmaCtx.fillStyle = maskGrad;
-        plasmaCtx.beginPath();
-        plasmaCtx.arc(cx, cy, maxRadius, 0, Math.PI * 2);
-        plasmaCtx.fill();
-        plasmaCtx.globalCompositeOperation = 'source-over';
+        // 6. Smooth radial alpha falloff via cached offscreen mask
+        if (cachedBuffers && cachedBuffers.maskCanvas) {
+            plasmaCtx.globalCompositeOperation = 'destination-in';
+            plasmaCtx.drawImage(cachedBuffers.maskCanvas, drawX, drawY, drawScale, drawScale);
+            plasmaCtx.globalCompositeOperation = 'source-over';
+        }
 
         if (typeof requestAnimationFrame === 'function') {
             plasmaAnimId = requestAnimationFrame(renderPlasma);
@@ -1284,21 +1417,28 @@ function demoteAssistantTurn(turn) {
     addAssistantEmblem(turn);
 }
 
+let isOrbDockedLeft = false;
+
 function moveLiveOrbToAssistantTurn(turn) {
     if (!turn) return;
     const orb = document.getElementById('plasma-orb-container');
     const statusPill = document.getElementById('agent-status-pill');
     const priorTurn = activeAssistantTurn;
 
-    if (orb && turn._assistantOrbColumn) {
+    const orbNeedsMove = Boolean(orb && turn._assistantOrbColumn && orb.parentNode !== turn._assistantOrbColumn);
+    const pillNeedsMove = Boolean(statusPill && turn._assistantStatusSlot && statusPill.parentNode !== turn._assistantStatusSlot);
+
+    if (orbNeedsMove) {
         reparentWithFlip(orb, turn._assistantOrbColumn);
     }
-    if (statusPill && turn._assistantStatusSlot) {
+    if (pillNeedsMove) {
         reparentWithFlip(statusPill, turn._assistantStatusSlot);
     }
     if (priorTurn && priorTurn !== turn) demoteAssistantTurn(priorTurn);
     activeAssistantTurn = turn;
-    if (typeof resizePlasmaCanvas === 'function') {
+    isOrbDockedLeft = true;
+
+    if ((orbNeedsMove || priorTurn !== turn) && typeof resizePlasmaCanvas === 'function') {
         resizePlasmaCanvas();
         setTimeout(resizePlasmaCanvas, 550);
     }
@@ -1330,11 +1470,19 @@ function prepareAssistantTurn(nextState = 'LISTENING') {
     if (!chatBox || isSystemHalted) return null;
     let turn = activeAssistantTurn;
     const activeContent = getAssistantContent(turn);
-    if (
+    const needsNewTurn =
         !turn ||
         !turn.parentNode ||
-        (activeContent && String(activeContent.textContent || '').trim())
-    ) {
+        Boolean(activeContent && String(activeContent.textContent || '').trim());
+
+    if (!needsNewTurn && isOrbDockedLeft) {
+        if (currentState !== nextState) {
+            setStatus(nextState);
+        }
+        return turn;
+    }
+
+    if (needsNewTurn) {
         turn = createAssistantTurn('', { active: true });
         chatBox.appendChild(turn);
     }
@@ -1496,6 +1644,9 @@ async function speakWithWebSpeech(text, requestId, options = {}) {
             }, 2000);
         }
     };
+    if (options && typeof options.onPlaybackStart === 'function') {
+        options.onPlaybackStart();
+    }
     window.speechSynthesis.speak(utterance);
 }
 
@@ -1607,8 +1758,17 @@ async function prewarmNeuralTts() {
     }
 }
 
-async function speakText(text) {
+async function speakText(text, options = {}) {
+    const notifyPlaybackStart = () => {
+        if (options && typeof options.onPlaybackStart === 'function') {
+            const cb = options.onPlaybackStart;
+            options.onPlaybackStart = null;
+            cb();
+        }
+    };
+
     if (VOICE_CONFIG.enabled === false || !text || !text.trim()) {
+        notifyPlaybackStart();
         setStatus('IDLE');
         return;
     }
@@ -1623,7 +1783,7 @@ async function speakText(text) {
 
     // If session has already locked into webspeech, bypass neural endpoint directly
     if (sessionTtsMode === 'webspeech') {
-        await speakWithWebSpeech(text, requestId);
+        await speakWithWebSpeech(text, requestId, { onPlaybackStart: notifyPlaybackStart });
         return;
     }
 
@@ -1703,6 +1863,7 @@ async function speakText(text) {
             if (playPromise && typeof playPromise.then === 'function') {
                 playPromise
                     .then(() => {
+                        notifyPlaybackStart();
                         if (currentTtsAudio === audio) {
                             audio.playbackRate = clampSpeechRate(
                                 VOICE_CONFIG.audioPlaybackRate,
@@ -1715,6 +1876,8 @@ async function speakText(text) {
                         cleanupActiveAudio();
                         reject(playErr);
                     });
+            } else {
+                notifyPlaybackStart();
             }
         });
     } catch (err) {
@@ -1723,7 +1886,7 @@ async function speakText(text) {
         }
         console.warn('Edge-TTS playback failed, falling back to browser speech:', err);
         sessionTtsMode = 'webspeech';
-        await speakWithWebSpeech(text, requestId);
+        await speakWithWebSpeech(text, requestId, { onPlaybackStart: notifyPlaybackStart });
     }
 }
 
@@ -1799,6 +1962,19 @@ for (const evtName of AUDIO_UNLOCK_EVENTS) {
 }
 
 let currentSessionId = null;
+let sessionsCache = [];
+const pendingSessionCreations = new Map();
+
+function generateClientSessionId() {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return crypto.randomUUID();
+    }
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+        const r = Math.random() * 16 | 0;
+        const v = c === 'x' ? r : (r & 0x3) | 0x8;
+        return v.toString(16);
+    });
+}
 
 const sidebarToggleBtn = document.getElementById('sidebar-toggle-btn');
 const chatHistoryBtn = document.getElementById('chat-history-btn');
@@ -1961,14 +2137,17 @@ function syncStorageStatusFromServer(statusData) {
 async function fetchTokenTelemetry() {
     const tokenValElem = document.getElementById('header-token-val');
     try {
-        const res = await apiFetch(`${API_BASE}/status`, {}, false);
+        let res = await apiFetch(`${API_BASE}/api/usage`, {}, false);
+        if (!res.ok) {
+            res = await apiFetch(`${API_BASE}/status`, {}, false);
+        }
         if (res.ok) {
             const data = await res.json();
             applyKillSwitchState(data.system_status === 'HALTED' || Boolean(data.killed));
             syncStorageStatusFromServer(data);
             if (tokenValElem) {
-                const used = data.tokens_day || 0;
-                const limit = data.tpd_limit || 0;
+                const used = data.tokens_used_today ?? data.tokens_day ?? 0;
+                const limit = data.daily_token_limit ?? data.tpd_limit ?? 0;
                 const formattedUsed = used >= 1000 ? (used / 1000).toFixed(1) + 'K' : used;
                 const formattedLimit = limit >= 1000 ? (limit / 1000).toFixed(0) + 'K' : limit;
                 tokenValElem.textContent = `${formattedUsed} / ${formattedLimit}`;
@@ -1985,11 +2164,12 @@ async function fetchSessions(limit = 50) {
     return await res.json();
 }
 
-async function createSession(title = 'New Chat') {
+async function createSession(title = 'New Chat', sessionId = null) {
+    const payload = sessionId ? { title, session_id: sessionId } : { title };
     const res = await apiFetch(`${API_BASE}/sessions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title })
+        body: JSON.stringify(payload)
     });
     if (!res.ok) throw new Error(`Create session failed with status ${res.status}`);
     return await res.json();
@@ -2013,6 +2193,10 @@ async function deleteSession(sessionId) {
 }
 
 function updateSessionTitleInSidebar(sessionId, newTitle) {
+    if (sessionId && newTitle && Array.isArray(sessionsCache)) {
+        const cached = sessionsCache.find(s => s && s.id === sessionId);
+        if (cached) cached.title = newTitle;
+    }
     if (!sessionList || !sessionId || !newTitle) return false;
     const items = Array.from(sessionList.children || []);
     for (const item of items) {
@@ -2038,13 +2222,17 @@ function updateSessionTitleInSidebar(sessionId, newTitle) {
 async function refreshSessionSidebar() {
     try {
         const sessions = await fetchSessions(50);
-        renderSessionList(sessions);
+        sessionsCache = Array.isArray(sessions) ? sessions : [];
+        renderSessionList(sessionsCache);
     } catch (err) {
         console.error('Error refreshing session sidebar:', err);
     }
 }
 
 function renderSessionList(sessions) {
+    if (Array.isArray(sessions)) {
+        sessionsCache = sessions;
+    }
     if (!sessionList) return;
     sessionList.innerHTML = '';
 
@@ -2079,9 +2267,9 @@ function renderSessionList(sessions) {
         delBtn.setAttribute('title', 'Delete Chat');
         delBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>`;
 
-        delBtn.addEventListener('click', async (e) => {
+        delBtn.addEventListener('click', (e) => {
             e.stopPropagation();
-            await handleDeleteSession(s.id);
+            handleDeleteSession(s.id);
         });
 
         item.addEventListener('click', () => {
@@ -2183,12 +2371,26 @@ function playStartupGreetingSequence() {
         heroGreeting.classList.remove('fade-in');
     }
 
-    // 0ms–1000ms: the center orb wakes before any copy or speech appears.
+    // 0ms–1200ms: the center orb awakens before any copy or speech appears.
     if (!userSentMessageInSession && !isSpeechActive() && currentState !== 'SPEAKING' && !isSystemHalted) {
         setStatus('IDLE');
     }
 
     const isNode = typeof process !== 'undefined' && process.versions && process.versions.node;
+
+    const revealHeroGreetingNow = () => {
+        if (
+            userSentMessageInSession ||
+            !isChatConversationEmpty() ||
+            (heroStage && heroStage.classList && heroStage.classList.contains('leaving'))
+        ) {
+            return;
+        }
+        if (heroGreeting && heroGreeting.classList) {
+            heroGreeting.classList.remove('intro-pending');
+            heroGreeting.classList.add('fade-in');
+        }
+    };
 
     setTimeout(() => {
         if (
@@ -2199,11 +2401,6 @@ function playStartupGreetingSequence() {
             return;
         }
 
-        if (heroGreeting && heroGreeting.classList) {
-            heroGreeting.classList.remove('intro-pending');
-            heroGreeting.classList.add('fade-in');
-        }
-
         if (
             !isNode &&
             VOICE_CONFIG.enabled !== false &&
@@ -2211,9 +2408,17 @@ function playStartupGreetingSequence() {
             !userSentMessageInSession &&
             !isSpeechActive()
         ) {
-            speakText(greetingText);
+            const safetyRevealTimer = setTimeout(revealHeroGreetingNow, 250);
+            speakText(greetingText, {
+                onPlaybackStart: () => {
+                    clearTimeout(safetyRevealTimer);
+                    revealHeroGreetingNow();
+                }
+            });
+        } else {
+            revealHeroGreetingNow();
         }
-    }, 1000);
+    }, 1200);
 }
 
 function isChatConversationEmpty() {
@@ -2228,8 +2433,18 @@ function isChatConversationEmpty() {
     });
 }
 
+function ensureHeroStageOrder() {
+    const heroStage = document.getElementById('hero-stage');
+    if (!heroStage || typeof heroStage.appendChild !== 'function') return;
+    const heroGreeting = document.getElementById('hero-greeting');
+    if (heroGreeting && heroGreeting.parentNode === heroStage) {
+        heroStage.appendChild(heroGreeting);
+    }
+}
+
 function showHeroStage(greetingText = null, options = {}) {
     userSentMessageInSession = false;
+    isOrbDockedLeft = false;
     const heroStage = document.getElementById('hero-stage');
     if (heroHideTimer !== null) {
         clearTimeout(heroHideTimer);
@@ -2254,6 +2469,7 @@ function showHeroStage(greetingText = null, options = {}) {
             heroGreeting.classList.add('intro-pending');
         }
     }
+    ensureHeroStageOrder();
     if (chatBox && chatBox.classList && typeof chatBox.classList.add === 'function') {
         chatBox.classList.add('hidden');
     }
@@ -2270,9 +2486,11 @@ function returnLiveOrbToCenter() {
     const statusPill = document.getElementById('agent-status-pill');
     const greetingTextEl = document.getElementById('initial-greeting');
 
+    isOrbDockedLeft = false;
     if (heroStage) {
-        if (statusPill) reparentWithFlip(statusPill, heroStage);
         if (orb) reparentWithFlip(orb, heroStage);
+        if (statusPill) reparentWithFlip(statusPill, heroStage);
+        ensureHeroStageOrder();
     }
     if (activeAssistantTurn) {
         removeFromParent(activeAssistantTurn);
@@ -2286,11 +2504,13 @@ function returnLiveOrbToCenter() {
 
 function parkLiveOrbAtHeroStage() {
     const heroStage = document.getElementById('hero-stage');
+    isOrbDockedLeft = false;
     if (!heroStage) return;
     const orb = document.getElementById('plasma-orb-container');
     const statusPill = document.getElementById('agent-status-pill');
-    if (statusPill) reparentWithFlip(statusPill, heroStage);
     if (orb) reparentWithFlip(orb, heroStage);
+    if (statusPill) reparentWithFlip(statusPill, heroStage);
+    ensureHeroStageOrder();
     activeAssistantTurn = null;
 }
 
@@ -2359,64 +2579,129 @@ async function handleSelectSession(sessionId) {
     await refreshSessionSidebar();
 }
 
-async function handleCreateNewSession() {
-    try {
-        // If current session is already empty and active, avoid creating duplicate empty sessions
-        if (currentSessionId && isChatConversationEmpty() && !userSentMessageInSession) {
-            try {
-                const res = await apiFetch(`${API_BASE}/sessions/${encodeURIComponent(currentSessionId)}/messages`);
-                if (res.ok) {
-                    const msgs = await res.json();
-                    if (!Array.isArray(msgs) || msgs.length === 0) {
-                        showHeroStage(getGreeting());
-                        startupSequenceFired = false;
-                        playStartupGreetingSequence();
-                        await refreshSessionSidebar();
-                        return;
-                    }
-                }
-            } catch (_) {
-                // If checking messages fails, continue with normal session creation
-            }
-        }
-
-        const newSession = await createSession('New Chat');
-        currentSessionId = newSession.id;
-        setPersistedSessionId(currentSessionId);
+function handleCreateNewSession() {
+    // If current session is already empty and active, avoid creating duplicate empty sessions
+    if (currentSessionId && isChatConversationEmpty() && !userSentMessageInSession) {
+        if (chatBox) chatBox.innerHTML = '';
+        parkLiveOrbAtHeroStage();
         showHeroStage(getGreeting());
         startupSequenceFired = false;
         playStartupGreetingSequence();
-        await loadSessionHistory(newSession.id);
-        await refreshSessionSidebar();
-    } catch (err) {
-        console.error('Error creating new session:', err);
+        return;
     }
+
+    const optimisticId = generateClientSessionId();
+    const nowSec = Date.now() / 1000;
+    const optimisticSession = {
+        id: optimisticId,
+        title: 'New Chat',
+        created_at: nowSec,
+        updated_at: nowSec
+    };
+
+    // Optimistic immediate UI & local state update (0ms perceived delay)
+    currentSessionId = optimisticId;
+    setPersistedSessionId(optimisticId);
+    sessionsCache = [
+        optimisticSession,
+        ...(Array.isArray(sessionsCache) ? sessionsCache.filter(s => s && s.id !== optimisticId) : [])
+    ];
+    renderSessionList(sessionsCache);
+
+    if (chatBox) chatBox.innerHTML = '';
+    parkLiveOrbAtHeroStage();
+    showHeroStage(getGreeting());
+    startupSequenceFired = false;
+    playStartupGreetingSequence();
+    scrollChatToBottom();
+
+    // Persist asynchronously in background
+    const createPromise = createSession('New Chat', optimisticId)
+        .then(created => {
+            if (created && created.id) {
+                sessionsCache = (Array.isArray(sessionsCache) ? sessionsCache : []).map(s =>
+                    s && s.id === optimisticId ? created : s
+                );
+                renderSessionList(sessionsCache);
+            }
+            return created;
+        })
+        .catch(err => {
+            console.error('Error creating new session:', err);
+        })
+        .finally(() => {
+            pendingSessionCreations.delete(optimisticId);
+        });
+    pendingSessionCreations.set(optimisticId, createPromise);
 }
 
-async function handleDeleteSession(targetSessionId) {
-    try {
-        await deleteSession(targetSessionId);
-        const sessions = await fetchSessions(50);
+function handleDeleteSession(targetSessionId) {
+    if (!targetSessionId) return;
+    const wasActive = currentSessionId === targetSessionId;
 
-        if (currentSessionId === targetSessionId) {
-            if (sessions && sessions.length > 0) {
-                currentSessionId = sessions[0].id;
-                setPersistedSessionId(currentSessionId);
-                await loadSessionHistory(currentSessionId);
-            } else {
-                const newSession = await createSession('New Chat');
-                currentSessionId = newSession.id;
-                setPersistedSessionId(currentSessionId);
-                await loadSessionHistory(newSession.id);
-                const updatedSessions = await fetchSessions(50);
-                renderSessionList(updatedSessions);
-                return;
-            }
+    // Optimistic immediate UI & local state removal (0ms perceived delay)
+    sessionsCache = (Array.isArray(sessionsCache) ? sessionsCache : []).filter(
+        s => s && s.id !== targetSessionId
+    );
+
+    if (wasActive) {
+        if (sessionsCache.length > 0) {
+            currentSessionId = sessionsCache[0].id;
+            setPersistedSessionId(currentSessionId);
+            renderSessionList(sessionsCache);
+            loadSessionHistory(currentSessionId);
+        } else {
+            const replacementId = generateClientSessionId();
+            const nowSec = Date.now() / 1000;
+            const replacementSession = {
+                id: replacementId,
+                title: 'New Chat',
+                created_at: nowSec,
+                updated_at: nowSec
+            };
+            currentSessionId = replacementId;
+            setPersistedSessionId(replacementId);
+            sessionsCache = [replacementSession];
+            renderSessionList(sessionsCache);
+
+            if (chatBox) chatBox.innerHTML = '';
+            parkLiveOrbAtHeroStage();
+            showHeroStage(getGreeting());
+            startupSequenceFired = false;
+            playStartupGreetingSequence();
+            scrollChatToBottom();
+
+            const createPromise = createSession('New Chat', replacementId)
+                .then(created => {
+                    if (created && created.id) {
+                        sessionsCache = sessionsCache.map(s =>
+                            s && s.id === replacementId ? created : s
+                        );
+                        renderSessionList(sessionsCache);
+                    }
+                    return created;
+                })
+                .catch(err => {
+                    console.error('Error creating replacement session:', err);
+                })
+                .finally(() => {
+                    pendingSessionCreations.delete(replacementId);
+                });
+            pendingSessionCreations.set(replacementId, createPromise);
         }
-        renderSessionList(sessions);
-    } catch (err) {
-        console.error('Error deleting session:', err);
+    } else {
+        renderSessionList(sessionsCache);
     }
+
+    // Fire DELETE asynchronously in background (wait for pending creation only if same ID)
+    const pendingCreate = pendingSessionCreations.get(targetSessionId);
+    const deletePromise = pendingCreate
+        ? pendingCreate.catch(() => null).then(() => deleteSession(targetSessionId))
+        : deleteSession(targetSessionId);
+    deletePromise.catch(err => {
+        console.error('Error deleting session:', err);
+        refreshSessionSidebar();
+    });
 }
 
 let sessionInitPromise = null;
@@ -2492,6 +2777,14 @@ async function initializeSession(options = {}) {
 
 async function ensureActiveSession(options = {}) {
     if (currentSessionId) {
+        const pendingCreate = pendingSessionCreations.get(currentSessionId);
+        if (pendingCreate) {
+            try {
+                await pendingCreate;
+            } catch (_) {
+                // Fall through to verification
+            }
+        }
         try {
             const meta = await getSession(currentSessionId);
             if (meta && meta.id) return currentSessionId;
@@ -2508,11 +2801,13 @@ const closeSidebarBtn = document.getElementById('close-sidebar-btn');
 
 if (sidebarToggleBtn && sessionSidebar) {
     sidebarToggleBtn.addEventListener('click', () => {
+        if (typeof setUsagePopoverVisible === 'function') setUsagePopoverVisible(false);
         sessionSidebar.classList.toggle('hidden');
     });
 }
 if (chatHistoryBtn && sessionSidebar) {
     chatHistoryBtn.addEventListener('click', () => {
+        if (typeof setUsagePopoverVisible === 'function') setUsagePopoverVisible(false);
         sessionSidebar.classList.toggle('hidden');
     });
 }
@@ -3004,8 +3299,16 @@ userInput.addEventListener('input', () => {
     if (isSystemHalted) return;
     if (String(userInput.value || '').trim()) {
         if (currentState === 'SPEAKING') stopSpeaking(null);
-        prepareAssistantTurn('LISTENING');
-    } else if (isChatConversationEmpty() && !isRecording) {
+        if (!isOrbDockedLeft) {
+            prepareAssistantTurn('LISTENING');
+        } else if (
+            currentState !== 'LISTENING' &&
+            currentState !== 'THINKING' &&
+            currentState !== 'PROCESSING'
+        ) {
+            setStatus('LISTENING');
+        }
+    } else if (isChatConversationEmpty() && !isRecording && isOrbDockedLeft) {
         returnLiveOrbToCenter();
     }
 });
@@ -3084,38 +3387,54 @@ if (attachFileBtn && fileUploadInput) {
 }
 
 // --------------------------------------------------
-// Usage Dashboard Logic
+// Usage & Token Governor Popover Logic
 // --------------------------------------------------
 
 const usageToggleBtn = document.getElementById('usage-toggle-btn');
 const usageDashboard = document.getElementById('usage-dashboard');
-const inputContainer = document.querySelector('.input-container');
+const closeUsageBtn = document.getElementById('close-usage-btn');
 
 let dashboardInterval = null;
 let isDashboardVisible = false;
 
-usageToggleBtn.addEventListener('click', () => {
-    isDashboardVisible = !isDashboardVisible;
+function setUsagePopoverVisible(visible) {
+    isDashboardVisible = Boolean(visible);
+    if (usageToggleBtn && typeof usageToggleBtn.setAttribute === 'function') {
+        usageToggleBtn.setAttribute('aria-expanded', isDashboardVisible ? 'true' : 'false');
+    }
+    if (!usageDashboard || !usageDashboard.classList) return;
 
     if (isDashboardVisible) {
-        chatBox.classList.add('hidden');
-        inputContainer.classList.add('hidden');
+        if (sessionSidebar && sessionSidebar.classList) {
+            sessionSidebar.classList.add('hidden');
+        }
         usageDashboard.classList.remove('hidden');
         updateDashboard();
+        if (dashboardInterval) clearInterval(dashboardInterval);
         dashboardInterval = setInterval(updateDashboard, 5000);
     } else {
-        chatBox.classList.remove('hidden');
-        inputContainer.classList.remove('hidden');
         usageDashboard.classList.add('hidden');
         if (dashboardInterval) {
             clearInterval(dashboardInterval);
             dashboardInterval = null;
         }
     }
-});
+}
+
+if (usageToggleBtn) {
+    usageToggleBtn.addEventListener('click', () => {
+        setUsagePopoverVisible(!isDashboardVisible);
+    });
+}
+
+if (closeUsageBtn) {
+    closeUsageBtn.addEventListener('click', () => {
+        setUsagePopoverVisible(false);
+    });
+}
 
 function formatNumber(num) {
-    return new Intl.NumberFormat('en-US').format(num);
+    return new Intl.NumberFormat('en-US').format(Number(num) || 0);
 }
 
 function formatDate(dateStr) {
@@ -3136,23 +3455,68 @@ async function updateDashboard() {
     if (!isDashboardVisible) return;
 
     try {
-        // Fetch live telemetry
-        const statusRes = await apiFetch(`${API_BASE}/status`, {}, false);
-        if (!statusRes.ok) throw new Error('Status fetch failed');
+        // Fetch live TokenGovernor + storage telemetry from /api/usage (with /status fallback)
+        let statusRes = await apiFetch(`${API_BASE}/api/usage`, {}, false);
+        if (!statusRes.ok) {
+            statusRes = await apiFetch(`${API_BASE}/status`, {}, false);
+        }
+        if (!statusRes.ok) throw new Error('Usage fetch failed');
         const statusData = await statusRes.json();
 
         // Update model, connection target, storage lock UI, and kill-switch state
         updateConnectionUI();
         applyKillSwitchState(statusData.system_status === 'HALTED' || Boolean(statusData.killed));
         syncStorageStatusFromServer(statusData);
-        document.getElementById('active-model').textContent = statusData.model.toUpperCase();
 
-        // Update LIVE metrics
-        document.getElementById('tokens-today').textContent = formatNumber(statusData.tokens_day);
+        const activeModel = String(statusData.active_model || statusData.model || 'UNKNOWN');
+        const fallbackModel = String(statusData.fallback_model || activeModel);
+        const governorStatus = String(statusData.governor_status || (statusData.killed ? 'HALTED' : 'OPTIMAL')).toUpperCase();
+        const usedToday = Number(statusData.tokens_used_today ?? statusData.tokens_day ?? 0);
+        const dailyLimit = Number(statusData.daily_token_limit ?? statusData.tpd_limit ?? 0);
+        const remainingToday = Number(
+            statusData.remaining_tokens ?? statusData.tpd_remaining ?? Math.max(0, dailyLimit - usedToday)
+        );
+        const requestsToday = Number(statusData.requests_today ?? statusData.requests_day ?? 0);
+        const rpdLimit = Number(statusData.rpd_limit ?? 0);
+        const reqMin = Number(statusData.requests_minute ?? 0);
+        const rpmLimit = Number(statusData.rpm_limit ?? 0);
+        const tokMin = Number(statusData.tokens_minute ?? 0);
+        const tpmLimit = Number(statusData.tpm_limit ?? 0);
+
+        const govBadgeEl = document.getElementById('governor-status-badge');
+        if (govBadgeEl) {
+            govBadgeEl.textContent = governorStatus;
+            govBadgeEl.classList.remove('throttled', 'halted');
+            if (governorStatus === 'THROTTLED') govBadgeEl.classList.add('throttled');
+            else if (governorStatus === 'HALTED') govBadgeEl.classList.add('halted');
+        }
+
+        const activeModelEl = document.getElementById('active-model');
+        if (activeModelEl) activeModelEl.textContent = activeModel.toUpperCase();
+
+        const fallbackModelEl = document.getElementById('fallback-model');
+        if (fallbackModelEl) fallbackModelEl.textContent = fallbackModel.toUpperCase();
+
+        const storageFootprintEl = document.getElementById('storage-footprint');
+        if (storageFootprintEl) {
+            const fp = statusData.storage_footprint || '0 B';
+            const sessCount = statusData.sessions_count;
+            storageFootprintEl.textContent =
+                typeof sessCount === 'number' ? `${fp} (${sessCount} chats)` : fp;
+        }
+
+        // Update LIVE metrics & monochrome token usage bar
+        const tokensTodayEl = document.getElementById('tokens-today');
+        if (tokensTodayEl) tokensTodayEl.textContent = formatNumber(usedToday);
 
         let percentUsed = 0;
-        if (statusData.tpd_limit > 0) {
-            percentUsed = (statusData.tokens_day / statusData.tpd_limit) * 100;
+        if (dailyLimit > 0) {
+            percentUsed = Math.min(100, (usedToday / dailyLimit) * 100);
+        }
+
+        const progressFillEl = document.getElementById('usage-progress-fill');
+        if (progressFillEl && progressFillEl.style) {
+            progressFillEl.style.width = `${percentUsed.toFixed(1)}%`;
         }
 
         let percentStr = percentUsed.toFixed(2);
@@ -3162,73 +3526,96 @@ async function updateDashboard() {
 
         const barLength = 20;
         const filledLength = Math.min(barLength, Math.ceil((percentUsed / 100) * barLength));
-        const emptyLength = barLength - filledLength;
+        const emptyLength = Math.max(0, barLength - filledLength);
         const bar = '[' + '-'.repeat(filledLength) + ' '.repeat(emptyLength) + ']';
 
-        document.getElementById('tokens-percent').innerHTML = `<span style="font-family: monospace; white-space: pre;">${bar}</span> ${percentStr}%`;
-
-        document.getElementById('req-today').textContent = `${formatNumber(statusData.requests_day)} / ${formatNumber(statusData.rpd_limit)}`;
-        document.getElementById('tok-today').textContent = `${formatNumber(statusData.tokens_day)} / ${formatNumber(statusData.tpd_limit)}`;
-
-        document.getElementById('req-min').textContent = `${formatNumber(statusData.requests_minute)} / ${formatNumber(statusData.rpm_limit)}`;
-        document.getElementById('tok-min').textContent = `${formatNumber(statusData.tokens_minute)} / ${formatNumber(statusData.tpm_limit)}`;
-
-        document.getElementById('rem-req-min').textContent = formatNumber(statusData.rpm_remaining);
-        document.getElementById('rem-tok-min').textContent = formatNumber(statusData.tpm_remaining);
-        document.getElementById('rem-req-day').textContent = formatNumber(statusData.rpd_remaining);
-        document.getElementById('rem-tok-day').textContent = formatNumber(statusData.tpd_remaining);
-
-        // Fetch historical usage
-        const historyRes = await apiFetch(`${API_BASE}/usage/history`, {}, false);
-        if (!historyRes.ok) throw new Error('History fetch failed');
-        const historyData = await historyRes.json();
-
-        const historyList = document.getElementById('history-list');
-        historyList.innerHTML = '';
-
-        let totalBlocks = 0;
-
-        if (historyData.days && historyData.days.length > 0) {
-            // Header
-            const headerItem = document.createElement('div');
-            headerItem.className = 'history-header';
-            headerItem.innerHTML = `
-                <span>DATE</span>
-                <span>REQUESTS</span>
-                <span>TOKENS</span>
-                <span>BLOCKS</span>
-            `;
-            historyList.appendChild(headerItem);
-
-            historyData.days.slice(0, 7).forEach(day => {
-                totalBlocks += day.rate_limit_blocks;
-
-                const item = document.createElement('div');
-                item.className = 'history-row';
-
-                item.innerHTML = `
-                    <span data-label="DATE">${formatDate(day.date)}</span>
-                    <span data-label="REQUESTS">${formatNumber(day.requests)}</span>
-                    <span data-label="TOKENS">${formatNumber(day.tokens)}</span>
-                    <span data-label="BLOCKS">${formatNumber(day.rate_limit_blocks)}</span>
-                `;
-
-                historyList.appendChild(item);
-            });
-        } else {
-            const empty = document.createElement('div');
-            empty.className = 'error-state';
-            empty.textContent = 'No usage history available yet.';
-            historyList.appendChild(empty);
+        const tokensPercentEl = document.getElementById('tokens-percent');
+        if (tokensPercentEl) {
+            tokensPercentEl.innerHTML = `<span style="font-family: monospace; white-space: pre;">${bar}</span> ${percentStr}%`;
         }
 
-        // Update PROTECTION
-        document.getElementById('protection-blocks').textContent = `${formatNumber(totalBlocks)} RATE-LIMIT BLOCKS`;
+        const reqTodayEl = document.getElementById('req-today');
+        if (reqTodayEl) reqTodayEl.textContent = `${formatNumber(requestsToday)} / ${formatNumber(rpdLimit)}`;
+
+        const tokTodayEl = document.getElementById('tok-today');
+        if (tokTodayEl) tokTodayEl.textContent = `${formatNumber(usedToday)} / ${formatNumber(dailyLimit)}`;
+
+        const reqMinEl = document.getElementById('req-min');
+        if (reqMinEl) reqMinEl.textContent = `${formatNumber(reqMin)} / ${formatNumber(rpmLimit)}`;
+
+        const tokMinEl = document.getElementById('tok-min');
+        if (tokMinEl) tokMinEl.textContent = `${formatNumber(tokMin)} / ${formatNumber(tpmLimit)}`;
+
+        const remReqMinEl = document.getElementById('rem-req-min');
+        if (remReqMinEl) remReqMinEl.textContent = formatNumber(statusData.rpm_remaining ?? Math.max(0, rpmLimit - reqMin));
+
+        const remTokMinEl = document.getElementById('rem-tok-min');
+        if (remTokMinEl) remTokMinEl.textContent = formatNumber(statusData.tpm_remaining ?? Math.max(0, tpmLimit - tokMin));
+
+        const remReqDayEl = document.getElementById('rem-req-day');
+        if (remReqDayEl) remReqDayEl.textContent = formatNumber(statusData.rpd_remaining ?? Math.max(0, rpdLimit - requestsToday));
+
+        const remTokDayEl = document.getElementById('rem-tok-day');
+        if (remTokDayEl) remTokDayEl.textContent = formatNumber(remainingToday);
+
+        // Historical usage (prefer embedded days from /api/usage, fallback to /usage/history)
+        let historyDays = Array.isArray(statusData.days) ? statusData.days : null;
+        if (!historyDays) {
+            const historyRes = await apiFetch(`${API_BASE}/usage/history`, {}, false);
+            if (!historyRes.ok) throw new Error('History fetch failed');
+            const historyData = await historyRes.json();
+            historyDays = Array.isArray(historyData.days) ? historyData.days : [];
+        }
+
+        const historyList = document.getElementById('history-list');
+        if (historyList) {
+            historyList.innerHTML = '';
+
+            let totalBlocks = 0;
+
+            if (historyDays.length > 0) {
+                const headerItem = document.createElement('div');
+                headerItem.className = 'history-header';
+                headerItem.innerHTML = `
+                    <span>DATE</span>
+                    <span>REQUESTS</span>
+                    <span>TOKENS</span>
+                    <span>BLOCKS</span>
+                `;
+                historyList.appendChild(headerItem);
+
+                historyDays.slice(0, 7).forEach(day => {
+                    totalBlocks += day.rate_limit_blocks;
+
+                    const item = document.createElement('div');
+                    item.className = 'history-row';
+
+                    item.innerHTML = `
+                        <span data-label="DATE">${formatDate(day.date)}</span>
+                        <span data-label="REQUESTS">${formatNumber(day.requests)}</span>
+                        <span data-label="TOKENS">${formatNumber(day.tokens)}</span>
+                        <span data-label="BLOCKS">${formatNumber(day.rate_limit_blocks)}</span>
+                    `;
+
+                    historyList.appendChild(item);
+                });
+            } else {
+                const empty = document.createElement('div');
+                empty.className = 'error-state';
+                empty.textContent = 'No usage history available yet.';
+                historyList.appendChild(empty);
+            }
+
+            const protectionBlocksEl = document.getElementById('protection-blocks');
+            if (protectionBlocksEl) {
+                protectionBlocksEl.textContent = `${formatNumber(totalBlocks)} RATE-LIMIT BLOCKS`;
+            }
+        }
 
     } catch (e) {
         console.error('Error updating dashboard:', e);
         const historyList = document.getElementById('history-list');
-        if (historyList.children.length === 0 || historyList.querySelector('.error-state')) {
+        if (historyList && (historyList.children.length === 0 || historyList.querySelector('.error-state'))) {
             historyList.innerHTML = '<div class="error-state">USAGE HISTORY UNAVAILABLE</div>';
         }
     }

@@ -35,6 +35,7 @@ body {
 }
 
 .app-container {
+    position: relative;
     width: 100%;
     max-width: 1100px;
     height: 100vh;
@@ -59,24 +60,28 @@ body {
     flex-direction: column;
     flex: 1 1 auto;
     min-height: 0;
+    min-width: 0;
     width: 100%;
     overflow: hidden;
 }
 
 .session-sidebar {
     position: absolute;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    width: 340px;
-    max-width: 100%;
+    top: 64px;
+    right: 16px;
+    bottom: auto;
+    width: min(340px, calc(100vw - 32px));
+    max-width: calc(100% - 32px);
+    max-height: 58vh;
+    border-radius: 12px;
     background-color: var(--surface);
-    border-left: 1px solid var(--border);
+    border: 1px solid var(--border);
     display: flex;
     flex-direction: column;
     z-index: 1000;
-    box-shadow: -4px 0 20px rgba(0, 0, 0, 0.4);
-    transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+    overflow: hidden;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65);
+    transition: opacity 0.2s ease, transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .session-sidebar.hidden {
@@ -144,8 +149,10 @@ body {
 }
 
 .session-list {
-    flex-grow: 1;
+    flex: 1 1 auto;
     overflow-y: auto;
+    max-height: calc(58vh - 110px);
+    -webkit-overflow-scrolling: touch;
     padding: 0.75rem 1.25rem;
     display: flex;
     flex-direction: column;
@@ -386,10 +393,10 @@ body {
     display: flex;
     justify-content: center;
     align-items: center;
-    margin: 0;
+    margin: 0.25rem 0 0 0;
     padding: 0;
     border-left: none !important;
-    transition: opacity 0.42s cubic-bezier(0.16, 1, 0.3, 1), transform 0.42s cubic-bezier(0.16, 1, 0.3, 1);
+    transition: opacity 1.1s cubic-bezier(0.22, 1, 0.36, 1), transform 1.1s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .hero-stage #hero-greeting.hidden {
@@ -398,7 +405,7 @@ body {
 
 .hero-stage #hero-greeting.intro-pending {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateY(14px);
 }
 
 .hero-stage #hero-greeting.fade-in {
@@ -424,6 +431,15 @@ body {
     letter-spacing: -0.01em;
     line-height: 1.25;
     color: var(--text);
+    transition: letter-spacing 1.1s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.hero-stage #hero-greeting.intro-pending .hero-greeting-text {
+    letter-spacing: 0.05em;
+}
+
+.hero-stage #hero-greeting.fade-in .hero-greeting-text {
+    letter-spacing: -0.01em;
 }
 
 .hero-status-pill {
@@ -446,6 +462,8 @@ body {
     border: none !important;
     border-radius: 50% !important;
     box-shadow: none !important;
+    contain: layout style;
+    transform: translateZ(0);
     will-change: transform, width, height;
     transition: width 0.52s cubic-bezier(0.16, 1, 0.3, 1), height 0.52s cubic-bezier(0.16, 1, 0.3, 1), transform 0.52s cubic-bezier(0.16, 1, 0.3, 1), filter 0.35s ease;
 }
@@ -474,6 +492,7 @@ body {
     border: none !important;
     border-radius: 50% !important;
     box-shadow: none !important;
+    transform: translateZ(0);
 }
 
 /* 5. Conversation */
@@ -482,6 +501,10 @@ body {
 #chat-messages {
     flex: 1 1 auto;
     min-height: 0;
+    min-width: 0;
+    width: 100%;
+    max-width: 100%;
+    overflow-x: hidden;
     overflow-y: auto;
     -webkit-overflow-scrolling: touch;
     overscroll-behavior-y: contain;
@@ -495,12 +518,15 @@ body {
 .message {
     display: flex;
     width: 100%;
+    max-width: 100%;
+    min-width: 0;
     flex-shrink: 0;
     animation: fadeIn 0.25s ease forwards;
 }
 
 .message-content {
-    max-width: 88%;
+    max-width: 100%;
+    min-width: 0;
     font-size: 15px;
     line-height: 1.55;
     overflow-wrap: break-word;
@@ -909,30 +935,97 @@ body[data-state="SPEAKING"] .icon-stop {
     display: none !important;
 }
 
-/* 13. Usage Dashboard */
+/* 13. Usage Dashboard (Floating Monochrome Popover / Drawer) */
 .usage-dashboard {
-    flex-grow: 1;
+    position: absolute;
+    top: 64px;
+    right: 16px;
+    width: min(370px, calc(100vw - 32px));
+    max-height: 70vh;
     overflow-y: auto;
-    padding: 2rem;
+    -webkit-overflow-scrolling: touch;
+    padding: 1.15rem 1.25rem;
     display: flex;
     flex-direction: column;
-    gap: 2rem;
+    gap: 1.25rem;
+    background-color: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    z-index: 1001;
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.72);
 }
 
 .dashboard-header {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    gap: 1rem;
+    gap: 0.75rem;
     border-bottom: 1px solid var(--border);
-    padding-bottom: 1rem;
+    padding-bottom: 0.75rem;
+}
+
+.dashboard-title-row {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    min-width: 0;
 }
 
 .dashboard-header h2 {
-    font-size: 1.1rem;
+    font-size: 0.78rem;
     font-weight: 600;
-    letter-spacing: 0.05em;
+    letter-spacing: 0.08em;
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+
+.dashboard-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+}
+
+.governor-status-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.16rem 0.48rem;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background-color: var(--surface-soft);
     color: var(--text);
+    font-size: 0.62rem;
+    font-weight: 600;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+}
+
+.governor-status-badge.throttled {
+    border-color: var(--text-muted);
+    color: var(--text);
+}
+
+.governor-status-badge.halted {
+    border-color: var(--text-dim);
+    color: var(--text-muted);
+    background-color: var(--bg);
+}
+
+.usage-progress-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background-color: var(--bg);
+    border: 1px solid var(--border);
+    overflow: hidden;
+    margin-top: 0.35rem;
+}
+
+.usage-progress-fill {
+    height: 100%;
+    width: 0%;
+    background-color: var(--text);
+    border-radius: 999px;
+    transition: width 0.3s ease;
 }
 
 .lock-storage-btn {
@@ -948,56 +1041,58 @@ body[data-state="SPEAKING"] .icon-stop {
 .dashboard-content {
     display: flex;
     flex-direction: column;
-    gap: 2rem;
-    max-width: 600px;
+    gap: 1.15rem;
+    max-width: 100%;
 }
 
 .metric-card {
     display: flex;
     flex-direction: column;
-    gap: 0.25rem;
+    gap: 0.2rem;
 }
 
 .primary-metric .metric-value {
-    font-size: 3rem;
+    font-size: 2rem;
     font-weight: 600;
     color: var(--text);
     line-height: 1.1;
 }
 
 .metric-label {
-    font-size: 0.75rem;
+    font-size: 0.7rem;
     font-weight: 500;
     color: var(--text-muted);
     letter-spacing: 0.1em;
 }
 
 .metric-subtext {
-    font-size: 0.85rem;
+    font-size: 0.78rem;
     color: var(--text-muted);
-    margin-top: 0.5rem;
+    margin-top: 0.35rem;
 }
 
 .metric-group {
     display: flex;
     flex-direction: column;
-    gap: 0.75rem;
-    padding-top: 1.5rem;
+    gap: 0.5rem;
+    padding-top: 0.85rem;
     border-top: 1px solid var(--border);
 }
 
 .group-title {
-    font-size: 0.75rem;
+    font-size: 0.68rem;
     font-weight: 600;
     color: var(--text-muted);
     letter-spacing: 0.1em;
-    margin-bottom: 0.5rem;
+    margin-bottom: 0.25rem;
 }
 
 .metric-row {
     display: flex;
     justify-content: space-between;
-    font-size: 0.95rem;
+    align-items: center;
+    gap: 0.75rem;
+    font-size: 0.82rem;
     color: var(--text);
 }
 
@@ -1042,8 +1137,8 @@ body[data-state="SPEAKING"] .icon-stop {
 .dashboard-section {
     display: flex;
     flex-direction: column;
-    gap: 2rem;
-    padding-bottom: 2rem;
+    gap: 1rem;
+    padding-bottom: 1rem;
     border-bottom: 1px solid var(--border);
 }
 
@@ -1053,11 +1148,11 @@ body[data-state="SPEAKING"] .icon-stop {
 }
 
 .section-heading {
-    font-size: 0.85rem;
+    font-size: 0.72rem;
     font-weight: 600;
     color: var(--text);
     letter-spacing: 0.1em;
-    margin-bottom: -1rem; /* tighten gap */
+    margin-bottom: -0.35rem; /* tighten gap */
 }
 
 /* History table grid layout */
