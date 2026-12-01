@@ -517,6 +517,8 @@ class AgentCore:
         self.pending_confirmations: dict[str, PendingConfirmation] = {}
         self.pending_storage_challenges: dict[str, PendingStorageChallenge] = {}
         self._pending_turn_attachments: list[dict[str, Any]] = []
+        self._pending_turn_device_offline: dict[str, Any] | None = None
+        self._pending_turn_calendar_preview: dict[str, Any] | None = None
         self.confirmation_lock = threading.Lock()
 
         # Register core tools
@@ -1038,11 +1040,22 @@ class AgentCore:
                 "raw_arguments": pending_conf.arguments_json,
             }
 
-        action_required = {
+        action_required: dict[str, Any] = {
             "confirmation_id": pending_conf.confirmation_id,
             "tool_name": pending_conf.tool_name,
             "arguments": parsed_args,
         }
+        if pending_conf.tool_name in ("create_event", "update_event", "delete_event"):
+            from backend.tools.calendar_planning import build_calendar_preview
+
+            preview = build_calendar_preview(
+                parsed_args,
+                status="PENDING_CONFIRMATION",
+                tool_name=pending_conf.tool_name,
+            )
+            action_required["calendar_preview"] = preview
+            with self.confirmation_lock:
+                self._pending_turn_calendar_preview = preview
         msg = (
             f"I need your confirmation to execute the tool '{pending_conf.tool_name}'."
         )
@@ -1131,6 +1144,8 @@ class AgentCore:
         async with self.context_lock:
             with self.confirmation_lock:
                 self._pending_turn_attachments.clear()
+                self._pending_turn_device_offline = None
+                self._pending_turn_calendar_preview = None
                 pending = self.pending_confirmations.get(confirmation_id)
                 if (
                     pending
@@ -1199,6 +1214,8 @@ class AgentCore:
                 )
 
             self._collect_attachment_from_tool_result(tool_result_str)
+            self._collect_device_offline_from_tool_result(tool_result_str)
+            self._collect_calendar_preview_from_tool_result(tool_result_str)
             self._replace_or_append_tool_placeholder(
                 placeholder, pending.tool_call_id, pending.tool_name, tool_result_str
             )
@@ -1216,6 +1233,8 @@ class AgentCore:
         async with self.context_lock:
             with self.confirmation_lock:
                 self._pending_turn_attachments.clear()
+                self._pending_turn_device_offline = None
+                self._pending_turn_calendar_preview = None
                 pending = self.pending_storage_challenges.get(challenge_id)
                 if (
                     pending
@@ -1278,6 +1297,8 @@ class AgentCore:
                     return self._format_storage_challenge_action(requeued)
 
             self._collect_attachment_from_tool_result(tool_result_str)
+            self._collect_device_offline_from_tool_result(tool_result_str)
+            self._collect_calendar_preview_from_tool_result(tool_result_str)
             self._replace_or_append_tool_placeholder(
                 placeholder, pending.tool_call_id, pending.tool_name, tool_result_str
             )
@@ -1359,6 +1380,8 @@ class AgentCore:
         async with self.context_lock:
             with self.confirmation_lock:
                 self._pending_turn_attachments.clear()
+                self._pending_turn_device_offline = None
+                self._pending_turn_calendar_preview = None
             # Phase 8.3/8.4: Memory Command Detection & UX Formatting (Application Control Path)
             if self.memory_command_parser and self.memory_command_executor:
                 cmd = self.memory_command_parser.parse(user_input)
@@ -1815,6 +1838,8 @@ class AgentCore:
                         )
                         seen_tool_calls[dedup_key] = tool_result_str
                         self._collect_attachment_from_tool_result(tool_result_str)
+                        self._collect_device_offline_from_tool_result(tool_result_str)
+                        self._collect_calendar_preview_from_tool_result(tool_result_str)
                         if pending_gmail_auth_msg is None:
                             pending_gmail_auth_msg = _extract_gmail_auth_status_message(
                                 tool_result_str
@@ -1911,6 +1936,57 @@ class AgentCore:
             items = list(self._pending_turn_attachments)
             self._pending_turn_attachments.clear()
             return items
+
+    def pop_turn_device_offline(self) -> dict[str, Any] | None:
+        """Returns and clears offline-device metadata captured during the latest turn."""
+        with self.confirmation_lock:
+            payload = self._pending_turn_device_offline
+            self._pending_turn_device_offline = None
+            return payload
+
+    def pop_turn_calendar_preview(self) -> dict[str, Any] | None:
+        """Returns and clears calendar preview metadata captured during the latest turn."""
+        with self.confirmation_lock:
+            payload = self._pending_turn_calendar_preview
+            self._pending_turn_calendar_preview = None
+            return payload
+
+    def _collect_device_offline_from_tool_result(self, tool_result_str: str) -> None:
+        try:
+            parsed = json.loads(tool_result_str)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(parsed, dict):
+            return
+        if parsed.get("status") == "success":
+            with self.confirmation_lock:
+                self._pending_turn_device_offline = None
+            return
+        if parsed.get("status") != "error" or parsed.get("error") != "device_offline":
+            return
+        msg = str(parsed.get("message") or "")
+        match = re.search(r"Device '([^']+)' is currently offline", msg)
+        device_id = match.group(1) if match else str(parsed.get("device_id") or "mac")
+        from backend.devices.relay import device_relay
+
+        with self.confirmation_lock:
+            self._pending_turn_device_offline = {
+                "device_id": device_id,
+                "connected_devices": device_relay.list_connected_devices(),
+                "message": msg,
+            }
+
+    def _collect_calendar_preview_from_tool_result(self, tool_result_str: str) -> None:
+        try:
+            parsed = json.loads(tool_result_str)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(parsed, dict) or parsed.get("status") != "success":
+            return
+        data = parsed.get("data")
+        if isinstance(data, dict) and isinstance(data.get("calendar_preview"), dict):
+            with self.confirmation_lock:
+                self._pending_turn_calendar_preview = dict(data["calendar_preview"])
 
     def _collect_attachment_from_tool_result(self, tool_result_str: str) -> None:
         try:

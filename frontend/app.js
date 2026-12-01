@@ -1344,16 +1344,69 @@ micBtn.addEventListener('click', () => {
     }
 });
 
-function scrollChatToBottom() {
+const newMessagePill = document.getElementById('new-message-pill');
+
+function isCoarsePointerDevice() {
+    try {
+        return (
+            typeof window !== 'undefined' &&
+            typeof window.matchMedia === 'function' &&
+            window.matchMedia('(pointer: coarse)').matches
+        );
+    } catch (_) {
+        return false;
+    }
+}
+
+function focusComposerIfDesktop() {
+    if (!isCoarsePointerDevice() && userInput && typeof userInput.focus === 'function') {
+        userInput.focus();
+    }
+}
+
+function isChatNearBottom(threshold = 120) {
+    if (!chatBox) return true;
+    const scrollHeight = Number(chatBox.scrollHeight) || 0;
+    const scrollTop = Number(chatBox.scrollTop) || 0;
+    const clientHeight = Number(chatBox.clientHeight) || 0;
+    return scrollHeight - scrollTop - clientHeight < threshold;
+}
+
+function setNewMessagePillVisible(visible) {
+    if (!newMessagePill || !newMessagePill.classList) return;
+    newMessagePill.classList.toggle('hidden', !visible);
+}
+
+function scrollChatToBottom(force = false) {
     if (!chatBox) return;
+    if (!force && !isChatNearBottom()) {
+        setNewMessagePillVisible(true);
+        return;
+    }
+    setNewMessagePillVisible(false);
     chatBox.scrollTop = chatBox.scrollHeight;
     if (typeof requestAnimationFrame === 'function') {
         requestAnimationFrame(() => {
-            if (chatBox) {
+            if (chatBox && (force || isChatNearBottom())) {
                 chatBox.scrollTop = chatBox.scrollHeight;
+                setNewMessagePillVisible(false);
             }
         });
     }
+}
+
+if (chatBox && typeof chatBox.addEventListener === 'function') {
+    chatBox.addEventListener('scroll', () => {
+        if (isChatNearBottom()) {
+            setNewMessagePillVisible(false);
+        }
+    });
+}
+
+if (newMessagePill && typeof newMessagePill.addEventListener === 'function') {
+    newMessagePill.addEventListener('click', () => {
+        scrollChatToBottom(true);
+    });
 }
 
 function parseRawToolPayload(text) {
@@ -2436,6 +2489,9 @@ async function fetchTokenTelemetry() {
             const data = await res.json();
             applyKillSwitchState(data.system_status === 'HALTED' || Boolean(data.killed));
             syncStorageStatusFromServer(data);
+            if (typeof applyUsageTelemetryToDom === 'function') {
+                applyUsageTelemetryToDom(data);
+            }
             if (tokenValElem) {
                 const used = data.tokens_used_today ?? data.tokens_day ?? 0;
                 const limit = data.daily_token_limit ?? data.tpd_limit ?? 0;
@@ -2443,9 +2499,14 @@ async function fetchTokenTelemetry() {
                 const formattedLimit = limit >= 1000 ? (limit / 1000).toFixed(0) + 'K' : limit;
                 tokenValElem.textContent = `${formattedUsed} / ${formattedLimit}`;
             }
+        } else if (!hasHydratedUsageTelemetry && typeof setDashboardTelemetryState === 'function') {
+            setDashboardTelemetryState('UNAVAILABLE');
         }
     } catch (e) {
         console.warn('Failed to fetch token telemetry:', e);
+        if (!hasHydratedUsageTelemetry && typeof setDashboardTelemetryState === 'function') {
+            setDashboardTelemetryState('UNAVAILABLE');
+        }
     }
 }
 
@@ -3156,6 +3217,160 @@ if (document.readyState === 'loading') {
     prewarmNeuralTts();
 }
 
+let lastSubmittedPromptText = '';
+let lastSubmittedIsVoice = false;
+
+function extractOfflineDeviceInfo(data, fallbackText = '') {
+    if (data && typeof data === 'object' && data.device_offline && typeof data.device_offline === 'object') {
+        return {
+            device_id: String(data.device_offline.device_id || 'mac'),
+            connected_devices: Array.isArray(data.device_offline.connected_devices)
+                ? data.device_offline.connected_devices
+                : [],
+            message: String(data.device_offline.message || fallbackText || '')
+        };
+    }
+    const text = String(fallbackText || '');
+    const match = text.match(/Device\s+'([^']+)'\s+is\s+currently\s+offline/i);
+    if (match) {
+        return {
+            device_id: match[1],
+            connected_devices: [],
+            message: text
+        };
+    }
+    return null;
+}
+
+function appendDeviceOfflineCard(offlineInfo, retryText = '', isVoice = false, retryCallback = null) {
+    if (!chatBox || !offlineInfo) return null;
+    const deviceId = String(offlineInfo.device_id || 'mac');
+    const onlineDevices = Array.isArray(offlineInfo.connected_devices)
+        ? offlineInfo.connected_devices
+        : [];
+
+    const msgDiv = document.createElement('div');
+    msgDiv.classList.add('message', 'system-msg');
+
+    const card = document.createElement('div');
+    card.classList.add('message-content', 'confirmation-card', 'device-offline-card');
+
+    const header = document.createElement('div');
+    header.className = 'device-offline-header';
+
+    const title = document.createElement('span');
+    title.className = 'device-offline-title';
+    title.textContent = 'Device Offline';
+
+    const badge = document.createElement('span');
+    badge.className = 'device-offline-badge';
+    badge.textContent = deviceId.toUpperCase();
+
+    header.appendChild(title);
+    header.appendChild(badge);
+
+    const body = document.createElement('p');
+    body.className = 'device-offline-body';
+    body.textContent = `Target device '${deviceId}' is currently disconnected. Start its worker and retry.`;
+
+    const meta = document.createElement('div');
+    meta.className = 'device-offline-meta';
+    meta.textContent = `Online devices: ${onlineDevices.length ? onlineDevices.join(', ') : 'none'} · python scripts/device_worker.py --device ${deviceId}`;
+
+    const actions = document.createElement('div');
+    actions.className = 'confirmation-buttons';
+
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.classList.add('action-btn', 'primary-action-btn', 'device-retry-btn');
+    retryBtn.textContent = 'Retry Now';
+    retryBtn.addEventListener('click', async () => {
+        retryBtn.disabled = true;
+        retryBtn.textContent = 'Retrying...';
+        if (typeof msgDiv.remove === 'function') {
+            msgDiv.remove();
+        }
+        if (typeof retryCallback === 'function') {
+            await retryCallback();
+        } else if (retryText) {
+            await sendMessage(Boolean(isVoice), { textOverride: retryText, skipUserAppend: true });
+        }
+    });
+
+    actions.appendChild(retryBtn);
+    card.appendChild(header);
+    card.appendChild(body);
+    card.appendChild(meta);
+    card.appendChild(actions);
+    msgDiv.appendChild(card);
+
+    stageOutHero();
+    chatBox.appendChild(msgDiv);
+    scrollChatToBottom(true);
+    return msgDiv;
+}
+
+function buildCalendarPreviewElement(previewData, options = {}) {
+    if (!previewData || typeof previewData !== 'object') return null;
+    const card = document.createElement('div');
+    card.className = options.standalone
+        ? 'message-content confirmation-card calendar-preview-card'
+        : 'calendar-preview-card';
+
+    const header = document.createElement('div');
+    header.className = 'calendar-preview-header';
+
+    const title = document.createElement('span');
+    title.className = 'calendar-preview-title';
+    title.textContent = 'Calendar Preview';
+
+    const statusBadge = document.createElement('span');
+    statusBadge.className = 'calendar-preview-status';
+    statusBadge.textContent = String(previewData.status || 'PROPOSED').replace(/_/g, ' ');
+
+    header.appendChild(title);
+    header.appendChild(statusBadge);
+    card.appendChild(header);
+
+    const table = document.createElement('table');
+    table.classList.add('calendar-preview-table');
+    const tbody = document.createElement('tbody');
+    const rows = [
+        ['Title', previewData.title || '—'],
+        ['Date', previewData.date || '—'],
+        ['Start Time', previewData.start_time || '—'],
+        ['Duration', previewData.duration || '—'],
+        ['Location', previewData.location || '—'],
+        ['Status', String(previewData.status || 'PROPOSED').replace(/_/g, ' ')]
+    ];
+    rows.forEach(([label, val]) => {
+        const tr = document.createElement('tr');
+        const th = document.createElement('th');
+        th.textContent = label;
+        const td = document.createElement('td');
+        td.textContent = String(val || '—');
+        tr.appendChild(th);
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    card.appendChild(table);
+    return card;
+}
+
+function appendCalendarPreviewCard(previewData) {
+    if (!chatBox || !previewData || typeof previewData !== 'object') return null;
+    const msgDiv = document.createElement('div');
+    msgDiv.classList.add('message', 'system-msg');
+    const card = buildCalendarPreviewElement(previewData, { standalone: true });
+    if (!card) return null;
+    msgDiv.appendChild(card);
+    stageOutHero();
+    chatBox.appendChild(msgDiv);
+    scrollChatToBottom(false);
+    return msgDiv;
+}
+
 function handleAssistantResponsePayload(data, sessionId = currentSessionId) {
     if (!data || typeof data !== 'object') {
         setStatus('IDLE');
@@ -3190,7 +3405,7 @@ function handleAssistantResponsePayload(data, sessionId = currentSessionId) {
         } else {
             responseTurn = appendMessage(safeResponse, 'system', { attachments });
         }
-        scrollChatToBottom();
+        scrollChatToBottom(false);
     }
 
     if (data.action_required === 'PASSCODE_REQUIRED') {
@@ -3203,6 +3418,13 @@ function handleAssistantResponsePayload(data, sessionId = currentSessionId) {
             stageOutHero();
         }
         appendConfirmationCard(data.action_required);
+    } else if (data.calendar_preview && typeof data.calendar_preview === 'object') {
+        appendCalendarPreviewCard(data.calendar_preview);
+    }
+
+    const offlineInfo = extractOfflineDeviceInfo(data, safeResponse);
+    if (offlineInfo && lastSubmittedPromptText) {
+        appendDeviceOfflineCard(offlineInfo, lastSubmittedPromptText, lastSubmittedIsVoice);
     }
 
     const rawSpoken = data.spoken_response ? data.spoken_response : safeResponse;
@@ -3369,7 +3591,7 @@ function appendStoragePasscodeCard(challengeData, targetSessionId = currentSessi
             userInput.disabled = false;
             sendBtn.disabled = false;
             if (form.classList.contains('hidden')) {
-                userInput.focus();
+                focusComposerIfDesktop();
             }
         }
     });
@@ -3398,9 +3620,54 @@ function appendStoragePasscodeCard(challengeData, targetSessionId = currentSessi
             appendMessage('Storage access cancelled.', 'system');
         } finally {
             setStatus('IDLE');
-            userInput.focus();
+            focusComposerIfDesktop();
         }
     });
+}
+
+function deriveCalendarPreviewFromAction(actionRequired) {
+    if (!actionRequired || typeof actionRequired !== 'object') return null;
+    if (actionRequired.calendar_preview && typeof actionRequired.calendar_preview === 'object') {
+        return actionRequired.calendar_preview;
+    }
+    const toolName = String(actionRequired.tool_name || '');
+    if (!['create_event', 'update_event', 'delete_event'].includes(toolName)) {
+        return null;
+    }
+    const args = actionRequired.arguments && typeof actionRequired.arguments === 'object' ? actionRequired.arguments : {};
+    const rawStart = args.start_iso || args.start || '';
+    const rawEnd = args.end_iso || args.end || '';
+    let dateStr = '—';
+    let timeStr = '—';
+    let durationStr = '—';
+    if (rawStart) {
+        const dStart = new Date(rawStart);
+        if (!Number.isNaN(dStart.getTime())) {
+            dateStr = dStart.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+            timeStr = dStart.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+            if (rawEnd) {
+                const dEnd = new Date(rawEnd);
+                if (!Number.isNaN(dEnd.getTime())) {
+                    const mins = Math.round((dEnd.getTime() - dStart.getTime()) / 60000);
+                    if (mins > 0) {
+                        const h = Math.floor(mins / 60);
+                        const m = mins % 60;
+                        durationStr = h && m ? `${h}h ${m}m` : h ? `${h}h` : `${m} min`;
+                    }
+                }
+            }
+        } else {
+            dateStr = String(rawStart);
+        }
+    }
+    return {
+        title: args.title || (toolName === 'delete_event' ? 'Delete Calendar Event' : 'Calendar Event'),
+        date: dateStr,
+        start_time: timeStr,
+        duration: durationStr,
+        location: args.location || '—',
+        status: 'PENDING_CONFIRMATION'
+    };
 }
 
 function appendConfirmationCard(actionRequired) {
@@ -3410,40 +3677,49 @@ function appendConfirmationCard(actionRequired) {
     const contentDiv = document.createElement('div');
     contentDiv.classList.add('message-content', 'confirmation-card');
 
-    const header = document.createElement('p');
-    header.textContent = `P.I.X.I.E. wants to execute: ${actionRequired.tool_name}`;
-    header.style.fontWeight = 'bold';
-
-    const params = document.createElement('pre');
-    params.textContent = `Parameters:\n${JSON.stringify(actionRequired.arguments, null, 2)}`;
-    params.style.background = 'rgba(0,0,0,0.2)';
-    params.style.padding = '10px';
-    params.style.borderRadius = '5px';
-    params.style.marginTop = '10px';
-    params.style.whiteSpace = 'pre-wrap';
-    params.style.fontFamily = 'monospace';
-
+    const calendarPreview = deriveCalendarPreviewFromAction(actionRequired);
     const btnContainer = document.createElement('div');
     btnContainer.classList.add('confirmation-buttons');
     btnContainer.style.marginTop = '15px';
 
     const allowBtn = document.createElement('button');
-    allowBtn.textContent = 'Allow';
     allowBtn.classList.add('action-btn');
 
     const rejectBtn = document.createElement('button');
-    rejectBtn.textContent = 'Reject';
     rejectBtn.classList.add('action-btn', 'danger-btn');
+
+    if (calendarPreview) {
+        const previewEl = buildCalendarPreviewElement(calendarPreview, { standalone: false });
+        if (previewEl) contentDiv.appendChild(previewEl);
+        allowBtn.classList.add('primary-action-btn');
+        allowBtn.textContent = actionRequired.tool_name === 'create_event' ? 'Confirm & Create' : 'Confirm';
+        rejectBtn.textContent = 'Cancel';
+    } else {
+        const header = document.createElement('p');
+        header.textContent = `P.I.X.I.E. wants to execute: ${actionRequired.tool_name}`;
+        header.style.fontWeight = 'bold';
+
+        const params = document.createElement('pre');
+        params.textContent = `Parameters:\n${JSON.stringify(actionRequired.arguments, null, 2)}`;
+        params.style.background = 'rgba(0,0,0,0.2)';
+        params.style.padding = '10px';
+        params.style.borderRadius = '5px';
+        params.style.marginTop = '10px';
+        params.style.whiteSpace = 'pre-wrap';
+        params.style.fontFamily = 'monospace';
+
+        contentDiv.appendChild(header);
+        contentDiv.appendChild(params);
+        allowBtn.textContent = 'Allow';
+        rejectBtn.textContent = 'Reject';
+    }
 
     btnContainer.appendChild(allowBtn);
     btnContainer.appendChild(rejectBtn);
-
-    contentDiv.appendChild(header);
-    contentDiv.appendChild(params);
     contentDiv.appendChild(btnContainer);
     msgDiv.appendChild(contentDiv);
     chatBox.appendChild(msgDiv);
-    chatBox.scrollTop = chatBox.scrollHeight;
+    scrollChatToBottom(false);
 
     const handleConfirm = async (approved) => {
         allowBtn.disabled = true;
@@ -3490,7 +3766,7 @@ function appendConfirmationCard(actionRequired) {
         } finally {
             userInput.disabled = false;
             sendBtn.disabled = false;
-            userInput.focus();
+            focusComposerIfDesktop();
         }
     };
 
@@ -3569,6 +3845,8 @@ async function sendMessage(isVoice = false, retryOptions = null) {
 
     userSentMessageInSession = true;
     pendingGreetingText = null;
+    lastSubmittedPromptText = text;
+    lastSubmittedIsVoice = Boolean(isVoice);
     const shouldAppendUser = !(retryOptions && retryOptions.skipUserAppend);
     let userMsgDiv = null;
     let responseTurn = null;
@@ -3591,9 +3869,10 @@ async function sendMessage(isVoice = false, retryOptions = null) {
             if (userMsgDiv.dataset) userMsgDiv.dataset.localPending = 'true';
             chatBox.insertBefore(userMsgDiv, activeAssistantTurn);
             responseTurn = activeAssistantTurn;
-            scrollChatToBottom();
+            scrollChatToBottom(true);
         } else {
             userMsgDiv = appendMessage(text, 'user', { localPending: true });
+            scrollChatToBottom(true);
             responseTurn = prepareAssistantTurn('THINKING');
         }
         userInput.value = '';
@@ -3661,7 +3940,7 @@ async function sendMessage(isVoice = false, retryOptions = null) {
         // Re-enable input
         userInput.disabled = false;
         sendBtn.disabled = false;
-        userInput.focus();
+        focusComposerIfDesktop();
     }
 }
 
@@ -3728,7 +4007,11 @@ async function uploadSelectedFileToMac(file) {
 
         if (!res.ok) {
             const detail = (payload && payload.detail) || `Upload failed with status ${res.status}`;
-            throw new Error(detail);
+            const uploadErr = new Error(detail);
+            if (payload && payload.device_offline) {
+                uploadErr.deviceOffline = payload.device_offline;
+            }
+            throw uploadErr;
         }
 
         const savedName = (payload && payload.filename) || file.name;
@@ -3740,7 +4023,7 @@ async function uploadSelectedFileToMac(file) {
         } else {
             appendMessage(successText, 'system');
         }
-        scrollChatToBottom();
+        scrollChatToBottom(false);
         setStatus('IDLE');
     } catch (err) {
         console.error('File upload to Mac failed:', err);
@@ -3752,7 +4035,13 @@ async function uploadSelectedFileToMac(file) {
         } else {
             appendMessage(errText, 'system');
         }
-        scrollChatToBottom();
+        const offlineInfo =
+            (err && err.deviceOffline) ||
+            extractOfflineDeviceInfo(null, err && err.message ? err.message : '');
+        if (offlineInfo) {
+            appendDeviceOfflineCard(offlineInfo, '', false, () => uploadSelectedFileToMac(file));
+        }
+        scrollChatToBottom(false);
         setTimeout(() => setStatus('IDLE'), 2000);
     } finally {
         if (attachFileBtn) attachFileBtn.disabled = false;
@@ -3837,8 +4126,208 @@ function formatDate(dateStr) {
     return d.toLocaleDateString('en-US', options).toUpperCase();
 }
 
+let dashboardTelemetryState = 'LOADING';
+let hasHydratedUsageTelemetry = false;
+let usageLastUpdatedAt = null;
+
+function formatTelemetryTime(ts) {
+    if (!ts) return '—';
+    try {
+        return new Date(ts).toLocaleTimeString('en-US', {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit'
+        });
+    } catch (_) {
+        return 'JUST NOW';
+    }
+}
+
+function setDashboardTelemetryState(state) {
+    dashboardTelemetryState = state;
+    const panel = document.getElementById('usage-dashboard') || usageDashboard;
+    if (panel) {
+        if (panel.dataset) panel.dataset.telemetryState = state;
+        if (typeof panel.setAttribute === 'function') panel.setAttribute('data-telemetry-state', state);
+        if (panel.classList) {
+            panel.classList.toggle('is-loading', state === 'LOADING');
+            panel.classList.toggle('is-unavailable', state === 'UNAVAILABLE');
+        }
+    }
+
+    const updatedEl = document.getElementById('usage-last-updated');
+    const govBadgeEl = document.getElementById('governor-status-badge');
+
+    if (state === 'LOADING' && !hasHydratedUsageTelemetry) {
+        if (govBadgeEl) govBadgeEl.textContent = 'LOADING...';
+        if (updatedEl) updatedEl.textContent = 'LOADING TELEMETRY...';
+    } else if (state === 'UNAVAILABLE') {
+        if (!hasHydratedUsageTelemetry && govBadgeEl) {
+            govBadgeEl.textContent = 'UNAVAILABLE';
+        }
+        if (updatedEl) updatedEl.textContent = 'TELEMETRY UNAVAILABLE';
+    } else if (state === 'AVAILABLE' && updatedEl) {
+        updatedEl.textContent = `UPDATED ${formatTelemetryTime(usageLastUpdatedAt)}`;
+    }
+}
+
+function renderUsageHistoryRows(historyDays) {
+    const historyList = document.getElementById('history-list');
+    if (!historyList || !Array.isArray(historyDays)) return;
+    historyList.innerHTML = '';
+
+    let totalBlocks = 0;
+
+    if (historyDays.length > 0) {
+        const headerItem = document.createElement('div');
+        headerItem.className = 'history-header';
+        headerItem.innerHTML = `
+            <span>DATE</span>
+            <span>REQUESTS</span>
+            <span>TOKENS</span>
+            <span>BLOCKS</span>
+        `;
+        historyList.appendChild(headerItem);
+
+        historyDays.slice(0, 7).forEach(day => {
+            totalBlocks += day.rate_limit_blocks;
+
+            const item = document.createElement('div');
+            item.className = 'history-row';
+
+            item.innerHTML = `
+                <span data-label="DATE">${formatDate(day.date)}</span>
+                <span data-label="REQUESTS">${formatNumber(day.requests)}</span>
+                <span data-label="TOKENS">${formatNumber(day.tokens)}</span>
+                <span data-label="BLOCKS">${formatNumber(day.rate_limit_blocks)}</span>
+            `;
+
+            historyList.appendChild(item);
+        });
+    } else {
+        const empty = document.createElement('div');
+        empty.className = 'error-state';
+        empty.textContent = 'No usage history available yet.';
+        historyList.appendChild(empty);
+    }
+
+    const protectionBlocksEl = document.getElementById('protection-blocks');
+    if (protectionBlocksEl) {
+        protectionBlocksEl.textContent = `${formatNumber(totalBlocks)} RATE-LIMIT BLOCKS`;
+    }
+}
+
+function applyUsageTelemetryToDom(statusData) {
+    if (!statusData || typeof statusData !== 'object') return;
+
+    updateConnectionUI();
+    applyKillSwitchState(statusData.system_status === 'HALTED' || Boolean(statusData.killed));
+    syncStorageStatusFromServer(statusData);
+
+    const activeModel = String(statusData.active_model || statusData.model || 'UNKNOWN');
+    const fallbackModel = String(statusData.fallback_model || activeModel);
+    const governorStatus = String(statusData.governor_status || (statusData.killed ? 'HALTED' : 'OPTIMAL')).toUpperCase();
+    const usedToday = Number(statusData.tokens_used_today ?? statusData.tokens_day ?? 0);
+    const dailyLimit = Number(statusData.daily_token_limit ?? statusData.tpd_limit ?? 0);
+    const remainingToday = Number(
+        statusData.remaining_tokens ?? statusData.tpd_remaining ?? Math.max(0, dailyLimit - usedToday)
+    );
+    const requestsToday = Number(statusData.requests_today ?? statusData.requests_day ?? 0);
+    const rpdLimit = Number(statusData.rpd_limit ?? 0);
+    const reqMin = Number(statusData.requests_minute ?? 0);
+    const rpmLimit = Number(statusData.rpm_limit ?? 0);
+    const tokMin = Number(statusData.tokens_minute ?? 0);
+    const tpmLimit = Number(statusData.tpm_limit ?? 0);
+
+    const govBadgeEl = document.getElementById('governor-status-badge');
+    if (govBadgeEl) {
+        govBadgeEl.textContent = governorStatus;
+        govBadgeEl.classList.remove('throttled', 'halted');
+        if (governorStatus === 'THROTTLED') govBadgeEl.classList.add('throttled');
+        else if (governorStatus === 'HALTED') govBadgeEl.classList.add('halted');
+    }
+
+    const activeModelEl = document.getElementById('active-model');
+    if (activeModelEl) activeModelEl.textContent = activeModel.toUpperCase();
+
+    const fallbackModelEl = document.getElementById('fallback-model');
+    if (fallbackModelEl) fallbackModelEl.textContent = fallbackModel.toUpperCase();
+
+    const storageFootprintEl = document.getElementById('storage-footprint');
+    if (storageFootprintEl) {
+        const fp = statusData.storage_footprint || '0 B';
+        const sessCount = statusData.sessions_count;
+        storageFootprintEl.textContent =
+            typeof sessCount === 'number' ? `${fp} (${sessCount} chats)` : fp;
+    }
+
+    const tokensTodayEl = document.getElementById('tokens-today');
+    if (tokensTodayEl) tokensTodayEl.textContent = formatNumber(usedToday);
+
+    let percentUsed = 0;
+    if (dailyLimit > 0) {
+        percentUsed = Math.min(100, (usedToday / dailyLimit) * 100);
+    }
+
+    const progressFillEl = document.getElementById('usage-progress-fill');
+    if (progressFillEl && progressFillEl.style) {
+        progressFillEl.style.width = `${percentUsed.toFixed(1)}%`;
+    }
+
+    let percentStr = percentUsed.toFixed(2);
+    if (percentStr.endsWith('.00')) {
+        percentStr = percentUsed.toFixed(0);
+    }
+
+    const barLength = 20;
+    const filledLength = Math.min(barLength, Math.ceil((percentUsed / 100) * barLength));
+    const emptyLength = Math.max(0, barLength - filledLength);
+    const bar = '[' + '-'.repeat(filledLength) + ' '.repeat(emptyLength) + ']';
+
+    const tokensPercentEl = document.getElementById('tokens-percent');
+    if (tokensPercentEl) {
+        tokensPercentEl.innerHTML = `<span style="font-family: monospace; white-space: pre;">${bar}</span> ${percentStr}%`;
+    }
+
+    const reqTodayEl = document.getElementById('req-today');
+    if (reqTodayEl) reqTodayEl.textContent = `${formatNumber(requestsToday)} / ${formatNumber(rpdLimit)}`;
+
+    const tokTodayEl = document.getElementById('tok-today');
+    if (tokTodayEl) tokTodayEl.textContent = `${formatNumber(usedToday)} / ${formatNumber(dailyLimit)}`;
+
+    const reqMinEl = document.getElementById('req-min');
+    if (reqMinEl) reqMinEl.textContent = `${formatNumber(reqMin)} / ${formatNumber(rpmLimit)}`;
+
+    const tokMinEl = document.getElementById('tok-min');
+    if (tokMinEl) tokMinEl.textContent = `${formatNumber(tokMin)} / ${formatNumber(tpmLimit)}`;
+
+    const remReqMinEl = document.getElementById('rem-req-min');
+    if (remReqMinEl) remReqMinEl.textContent = formatNumber(statusData.rpm_remaining ?? Math.max(0, rpmLimit - reqMin));
+
+    const remTokMinEl = document.getElementById('rem-tok-min');
+    if (remTokMinEl) remTokMinEl.textContent = formatNumber(statusData.tpm_remaining ?? Math.max(0, tpmLimit - tokMin));
+
+    const remReqDayEl = document.getElementById('rem-req-day');
+    if (remReqDayEl) remReqDayEl.textContent = formatNumber(statusData.rpd_remaining ?? Math.max(0, rpdLimit - requestsToday));
+
+    const remTokDayEl = document.getElementById('rem-tok-day');
+    if (remTokDayEl) remTokDayEl.textContent = formatNumber(remainingToday);
+
+    if (Array.isArray(statusData.days)) {
+        renderUsageHistoryRows(statusData.days);
+    }
+
+    hasHydratedUsageTelemetry = true;
+    usageLastUpdatedAt = Date.now();
+    setDashboardTelemetryState('AVAILABLE');
+}
+
 async function updateDashboard() {
     if (!isDashboardVisible) return;
+
+    if (!hasHydratedUsageTelemetry) {
+        setDashboardTelemetryState('LOADING');
+    }
 
     try {
         // Fetch live TokenGovernor + storage telemetry from /api/usage (with /status fallback)
@@ -3849,157 +4338,20 @@ async function updateDashboard() {
         if (!statusRes.ok) throw new Error('Usage fetch failed');
         const statusData = await statusRes.json();
 
-        // Update model, connection target, storage lock UI, and kill-switch state
-        updateConnectionUI();
-        applyKillSwitchState(statusData.system_status === 'HALTED' || Boolean(statusData.killed));
-        syncStorageStatusFromServer(statusData);
-
-        const activeModel = String(statusData.active_model || statusData.model || 'UNKNOWN');
-        const fallbackModel = String(statusData.fallback_model || activeModel);
-        const governorStatus = String(statusData.governor_status || (statusData.killed ? 'HALTED' : 'OPTIMAL')).toUpperCase();
-        const usedToday = Number(statusData.tokens_used_today ?? statusData.tokens_day ?? 0);
-        const dailyLimit = Number(statusData.daily_token_limit ?? statusData.tpd_limit ?? 0);
-        const remainingToday = Number(
-            statusData.remaining_tokens ?? statusData.tpd_remaining ?? Math.max(0, dailyLimit - usedToday)
-        );
-        const requestsToday = Number(statusData.requests_today ?? statusData.requests_day ?? 0);
-        const rpdLimit = Number(statusData.rpd_limit ?? 0);
-        const reqMin = Number(statusData.requests_minute ?? 0);
-        const rpmLimit = Number(statusData.rpm_limit ?? 0);
-        const tokMin = Number(statusData.tokens_minute ?? 0);
-        const tpmLimit = Number(statusData.tpm_limit ?? 0);
-
-        const govBadgeEl = document.getElementById('governor-status-badge');
-        if (govBadgeEl) {
-            govBadgeEl.textContent = governorStatus;
-            govBadgeEl.classList.remove('throttled', 'halted');
-            if (governorStatus === 'THROTTLED') govBadgeEl.classList.add('throttled');
-            else if (governorStatus === 'HALTED') govBadgeEl.classList.add('halted');
-        }
-
-        const activeModelEl = document.getElementById('active-model');
-        if (activeModelEl) activeModelEl.textContent = activeModel.toUpperCase();
-
-        const fallbackModelEl = document.getElementById('fallback-model');
-        if (fallbackModelEl) fallbackModelEl.textContent = fallbackModel.toUpperCase();
-
-        const storageFootprintEl = document.getElementById('storage-footprint');
-        if (storageFootprintEl) {
-            const fp = statusData.storage_footprint || '0 B';
-            const sessCount = statusData.sessions_count;
-            storageFootprintEl.textContent =
-                typeof sessCount === 'number' ? `${fp} (${sessCount} chats)` : fp;
-        }
-
-        // Update LIVE metrics & monochrome token usage bar
-        const tokensTodayEl = document.getElementById('tokens-today');
-        if (tokensTodayEl) tokensTodayEl.textContent = formatNumber(usedToday);
-
-        let percentUsed = 0;
-        if (dailyLimit > 0) {
-            percentUsed = Math.min(100, (usedToday / dailyLimit) * 100);
-        }
-
-        const progressFillEl = document.getElementById('usage-progress-fill');
-        if (progressFillEl && progressFillEl.style) {
-            progressFillEl.style.width = `${percentUsed.toFixed(1)}%`;
-        }
-
-        let percentStr = percentUsed.toFixed(2);
-        if (percentStr.endsWith('.00')) {
-            percentStr = percentUsed.toFixed(0);
-        }
-
-        const barLength = 20;
-        const filledLength = Math.min(barLength, Math.ceil((percentUsed / 100) * barLength));
-        const emptyLength = Math.max(0, barLength - filledLength);
-        const bar = '[' + '-'.repeat(filledLength) + ' '.repeat(emptyLength) + ']';
-
-        const tokensPercentEl = document.getElementById('tokens-percent');
-        if (tokensPercentEl) {
-            tokensPercentEl.innerHTML = `<span style="font-family: monospace; white-space: pre;">${bar}</span> ${percentStr}%`;
-        }
-
-        const reqTodayEl = document.getElementById('req-today');
-        if (reqTodayEl) reqTodayEl.textContent = `${formatNumber(requestsToday)} / ${formatNumber(rpdLimit)}`;
-
-        const tokTodayEl = document.getElementById('tok-today');
-        if (tokTodayEl) tokTodayEl.textContent = `${formatNumber(usedToday)} / ${formatNumber(dailyLimit)}`;
-
-        const reqMinEl = document.getElementById('req-min');
-        if (reqMinEl) reqMinEl.textContent = `${formatNumber(reqMin)} / ${formatNumber(rpmLimit)}`;
-
-        const tokMinEl = document.getElementById('tok-min');
-        if (tokMinEl) tokMinEl.textContent = `${formatNumber(tokMin)} / ${formatNumber(tpmLimit)}`;
-
-        const remReqMinEl = document.getElementById('rem-req-min');
-        if (remReqMinEl) remReqMinEl.textContent = formatNumber(statusData.rpm_remaining ?? Math.max(0, rpmLimit - reqMin));
-
-        const remTokMinEl = document.getElementById('rem-tok-min');
-        if (remTokMinEl) remTokMinEl.textContent = formatNumber(statusData.tpm_remaining ?? Math.max(0, tpmLimit - tokMin));
-
-        const remReqDayEl = document.getElementById('rem-req-day');
-        if (remReqDayEl) remReqDayEl.textContent = formatNumber(statusData.rpd_remaining ?? Math.max(0, rpdLimit - requestsToday));
-
-        const remTokDayEl = document.getElementById('rem-tok-day');
-        if (remTokDayEl) remTokDayEl.textContent = formatNumber(remainingToday);
+        applyUsageTelemetryToDom(statusData);
 
         // Historical usage (prefer embedded days from /api/usage, fallback to /usage/history)
-        let historyDays = Array.isArray(statusData.days) ? statusData.days : null;
-        if (!historyDays) {
+        if (!Array.isArray(statusData.days)) {
             const historyRes = await apiFetch(`${API_BASE}/usage/history`, {}, false);
             if (!historyRes.ok) throw new Error('History fetch failed');
             const historyData = await historyRes.json();
-            historyDays = Array.isArray(historyData.days) ? historyData.days : [];
-        }
-
-        const historyList = document.getElementById('history-list');
-        if (historyList) {
-            historyList.innerHTML = '';
-
-            let totalBlocks = 0;
-
-            if (historyDays.length > 0) {
-                const headerItem = document.createElement('div');
-                headerItem.className = 'history-header';
-                headerItem.innerHTML = `
-                    <span>DATE</span>
-                    <span>REQUESTS</span>
-                    <span>TOKENS</span>
-                    <span>BLOCKS</span>
-                `;
-                historyList.appendChild(headerItem);
-
-                historyDays.slice(0, 7).forEach(day => {
-                    totalBlocks += day.rate_limit_blocks;
-
-                    const item = document.createElement('div');
-                    item.className = 'history-row';
-
-                    item.innerHTML = `
-                        <span data-label="DATE">${formatDate(day.date)}</span>
-                        <span data-label="REQUESTS">${formatNumber(day.requests)}</span>
-                        <span data-label="TOKENS">${formatNumber(day.tokens)}</span>
-                        <span data-label="BLOCKS">${formatNumber(day.rate_limit_blocks)}</span>
-                    `;
-
-                    historyList.appendChild(item);
-                });
-            } else {
-                const empty = document.createElement('div');
-                empty.className = 'error-state';
-                empty.textContent = 'No usage history available yet.';
-                historyList.appendChild(empty);
-            }
-
-            const protectionBlocksEl = document.getElementById('protection-blocks');
-            if (protectionBlocksEl) {
-                protectionBlocksEl.textContent = `${formatNumber(totalBlocks)} RATE-LIMIT BLOCKS`;
-            }
+            const historyDays = Array.isArray(historyData.days) ? historyData.days : [];
+            renderUsageHistoryRows(historyDays);
         }
 
     } catch (e) {
         console.error('Error updating dashboard:', e);
+        setDashboardTelemetryState('UNAVAILABLE');
         const historyList = document.getElementById('history-list');
         if (historyList && (historyList.children.length === 0 || historyList.querySelector('.error-state'))) {
             historyList.innerHTML = '<div class="error-state">USAGE HISTORY UNAVAILABLE</div>';
@@ -4273,12 +4625,25 @@ function handleGlobalSpeechStopKeydown(event) {
 
 document.addEventListener('keydown', handleGlobalSpeechStopKeydown);
 
+function syncAppViewportHeight() {
+    if (typeof window === 'undefined') return;
+    const vvHeight = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
+    if (vvHeight && document.documentElement && document.documentElement.style) {
+        document.documentElement.style.setProperty('--app-height', `${vvHeight}px`);
+    }
+}
+
+syncAppViewportHeight();
+
 if (typeof window !== 'undefined' && window.visualViewport) {
-    window.visualViewport.addEventListener('resize', () => {
-        const vvHeight = window.visualViewport.height;
-        if (vvHeight && document.documentElement && document.documentElement.style) {
-            document.documentElement.style.setProperty('--app-height', `${vvHeight}px`);
-        }
-        scrollChatToBottom();
-    });
+    const onViewportChange = () => {
+        syncAppViewportHeight();
+        scrollChatToBottom(false);
+    };
+    window.visualViewport.addEventListener('resize', onViewportChange);
+    if (typeof window.visualViewport.addEventListener === 'function') {
+        window.visualViewport.addEventListener('scroll', onViewportChange);
+    }
+} else if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', syncAppViewportHeight);
 }

@@ -24,7 +24,7 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 try:
     import edge_tts
@@ -222,6 +222,13 @@ class ActionRequest(BaseModel):
     confirmation_id: str
     tool_name: str
     arguments: dict[str, Any]
+    calendar_preview: dict[str, Any] | None = None
+
+
+class DeviceOfflinePayload(BaseModel):
+    device_id: str
+    connected_devices: list[str] = Field(default_factory=list)
+    message: str | None = None
 
 
 class PasscodeChallenge(BaseModel):
@@ -253,6 +260,8 @@ class ChatResponse(BaseModel):
     session_title: str | None = None
     title: str | None = None
     attachments: list[AttachmentPayload] | None = None
+    device_offline: DeviceOfflinePayload | None = None
+    calendar_preview: dict[str, Any] | None = None
 
 
 class ConfirmRequest(BaseModel):
@@ -366,6 +375,27 @@ def _build_chat_response(
         if raw_attachments
         else None
     )
+    raw_offline = (
+        active_agent.pop_turn_device_offline()
+        if active_agent and hasattr(active_agent, "pop_turn_device_offline")
+        else None
+    )
+    device_offline = (
+        DeviceOfflinePayload(**raw_offline)
+        if isinstance(raw_offline, dict) and raw_offline.get("device_id")
+        else None
+    )
+    raw_calendar_preview = (
+        active_agent.pop_turn_calendar_preview()
+        if active_agent and hasattr(active_agent, "pop_turn_calendar_preview")
+        else None
+    )
+    if (
+        raw_calendar_preview is None
+        and isinstance(action_required, dict)
+        and isinstance(action_required.get("calendar_preview"), dict)
+    ):
+        raw_calendar_preview = dict(action_required["calendar_preview"])
     if (
         isinstance(action_required, dict)
         and action_required.get("action_required") == "PASSCODE_REQUIRED"
@@ -388,6 +418,8 @@ def _build_chat_response(
             session_title=session_title,
             title=session_title,
             attachments=attachments,
+            device_offline=device_offline,
+            calendar_preview=raw_calendar_preview,
         )
     return ChatResponse(
         response=safe_response,
@@ -397,6 +429,8 @@ def _build_chat_response(
         session_title=session_title,
         title=session_title,
         attachments=attachments,
+        device_offline=device_offline,
+        calendar_preview=raw_calendar_preview,
     )
 
 
@@ -1433,7 +1467,17 @@ async def upload_file_to_device(raw_request: Request):
             timeout_seconds=DEFAULT_TRANSFER_TIMEOUT_SECONDS,
         )
     except DeviceOfflineError as exc:
-        raise HTTPException(status_code=503, detail=exc.message) from exc
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": exc.message,
+                "device_offline": {
+                    "device_id": norm_device,
+                    "connected_devices": device_relay.list_connected_devices(),
+                    "message": exc.message,
+                },
+            },
+        )
     except DeviceRelayError as exc:
         status_code = 403 if exc.code == "permission_denied" else 400
         raise HTTPException(status_code=status_code, detail=exc.message) from exc

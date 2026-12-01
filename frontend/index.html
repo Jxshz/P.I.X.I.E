@@ -115,6 +115,7 @@
                 <main class="chat-area hidden" id="chat-box">
                     <!-- Chat messages will be appended here -->
                 </main>
+                <button id="new-message-pill" class="new-message-pill hidden" type="button" aria-label="Scroll to latest message">↓ New message</button>
 
         <div class="input-container">
             <input type="file" id="file-upload-input" class="hidden" aria-label="Select file to send to Mac">
@@ -148,11 +149,11 @@
     </div> <!-- End content-wrapper -->
         </div> <!-- End main-layout -->
 
-        <section class="usage-dashboard hidden" id="usage-dashboard" aria-label="Usage and Governor">
+        <section class="usage-dashboard hidden is-loading" id="usage-dashboard" data-telemetry-state="LOADING" aria-label="Usage and Governor">
             <div class="dashboard-header">
                 <div class="dashboard-title-row">
                     <h2>USAGE &amp; GOVERNOR</h2>
-                    <span id="governor-status-badge" class="governor-status-badge">OPTIMAL</span>
+                    <span id="governor-status-badge" class="governor-status-badge">LOADING...</span>
                 </div>
                 <div class="dashboard-header-actions">
                     <button id="lock-storage-btn" class="connection-action-btn lock-storage-btn hidden" type="button" title="Re-lock device storage">Lock Storage</button>
@@ -162,17 +163,20 @@
 
             <div class="dashboard-content">
                 <div class="dashboard-section">
-                    <h3 class="section-heading">LIVE GOVERNOR (ROLLING WINDOWS)</h3>
+                    <div class="section-heading-row">
+                        <h3 class="section-heading">LIVE GOVERNOR (ROLLING WINDOWS)</h3>
+                        <span id="usage-last-updated" class="usage-last-updated">LOADING TELEMETRY...</span>
+                    </div>
 
                     <div class="metric-group">
                         <div class="group-title">TODAY (LAST 24 HOURS)</div>
                         <div class="metric-card primary-metric">
                             <div class="metric-label">TOKENS USED TODAY</div>
-                            <div class="metric-value" id="tokens-today">0</div>
+                            <div class="metric-value" id="tokens-today">—</div>
                             <div class="usage-progress-track" aria-hidden="true">
                                 <div id="usage-progress-fill" class="usage-progress-fill" style="width: 0%;"></div>
                             </div>
-                            <div class="metric-subtext" id="tokens-percent">[--------------------] 0%</div>
+                            <div class="metric-subtext" id="tokens-percent">[--------------------] —%</div>
                         </div>
                     </div>
 
@@ -180,23 +184,23 @@
                         <div class="group-title">TODAY LIMITS</div>
                         <div class="metric-row">
                             <span>TOKENS</span>
-                            <span id="tok-today">0 / 0</span>
+                            <span id="tok-today">— / —</span>
                         </div>
                         <div class="metric-row">
                             <span>REQUESTS</span>
-                            <span id="req-today">0 / 0</span>
+                            <span id="req-today">— / —</span>
                         </div>
                         <div class="metric-row">
                             <span>ACTIVE MODEL</span>
-                            <span id="active-model" class="connection-value">UNKNOWN</span>
+                            <span id="active-model" class="connection-value">LOADING...</span>
                         </div>
                         <div class="metric-row">
                             <span>FALLBACK MODEL</span>
-                            <span id="fallback-model" class="connection-value">UNKNOWN</span>
+                            <span id="fallback-model" class="connection-value">LOADING...</span>
                         </div>
                         <div class="metric-row">
                             <span>STORAGE FOOTPRINT</span>
-                            <span id="storage-footprint" class="connection-value">0 B</span>
+                            <span id="storage-footprint" class="connection-value">LOADING...</span>
                         </div>
                     </div>
 
@@ -204,11 +208,11 @@
                         <div class="group-title">CURRENT MINUTE</div>
                         <div class="metric-row">
                             <span>REQUESTS</span>
-                            <span id="req-min">0 / 0</span>
+                            <span id="req-min">— / —</span>
                         </div>
                         <div class="metric-row">
                             <span>TOKENS</span>
-                            <span id="tok-min">0 / 0</span>
+                            <span id="tok-min">— / —</span>
                         </div>
                     </div>
 
@@ -216,19 +220,19 @@
                         <div class="group-title">REMAINING</div>
                         <div class="metric-row">
                             <span>REQUESTS/MIN</span>
-                            <span id="rem-req-min">0</span>
+                            <span id="rem-req-min">—</span>
                         </div>
                         <div class="metric-row">
                             <span>TOKENS/MIN</span>
-                            <span id="rem-tok-min">0</span>
+                            <span id="rem-tok-min">—</span>
                         </div>
                         <div class="metric-row">
                             <span>REQUESTS/DAY</span>
-                            <span id="rem-req-day">0</span>
+                            <span id="rem-req-day">—</span>
                         </div>
                         <div class="metric-row">
                             <span>TOKENS/DAY</span>
-                            <span id="rem-tok-day">0</span>
+                            <span id="rem-tok-day">—</span>
                         </div>
                     </div>
                 </div>
@@ -239,7 +243,7 @@
                     <div class="metric-group">
                         <div class="group-title">PROTECTION</div>
                         <div class="metric-row">
-                            <span id="protection-blocks">0 RATE-LIMIT BLOCKS</span>
+                            <span id="protection-blocks">LOADING...</span>
                         </div>
                     </div>
 

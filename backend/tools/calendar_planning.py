@@ -22,6 +22,73 @@ ALLOWED_PLANNING_TOOLS = {
 MAX_STEPS = 5
 MAX_CONTENT_CHARS = 30000
 
+
+def _format_duration_label(start_dt: datetime, end_dt: datetime) -> str:
+    total_minutes = round((end_dt - start_dt).total_seconds() / 60)
+    if total_minutes <= 0:
+        return "—"
+    hours, mins = divmod(total_minutes, 60)
+    if hours and mins:
+        return f"{hours}h {mins}m"
+    if hours:
+        return f"{hours}h"
+    return f"{mins} min"
+
+
+def build_calendar_preview(
+    args: dict[str, Any] | None,
+    status: str = "PROPOSED",
+    tool_name: str = "create_event",
+) -> dict[str, Any]:
+    """Builds structured monochrome preview metadata for a calendar event or step."""
+    payload = args if isinstance(args, dict) else {}
+    raw_start = (
+        payload.get("start_iso")
+        or payload.get("start")
+        or payload.get("due_iso")
+        or payload.get("due_date")
+    )
+    raw_end = payload.get("end_iso") or payload.get("end")
+
+    date_str = "—"
+    start_time_str = "—"
+    duration_str = "—"
+
+    start_dt: datetime | None = None
+    if isinstance(raw_start, str) and raw_start.strip():
+        try:
+            start_dt = datetime.fromisoformat(raw_start.strip())
+            date_str = start_dt.strftime("%a, %b %d, %Y")
+            start_time_str = start_dt.strftime("%I:%M %p").lstrip("0")
+        except ValueError:
+            date_str = raw_start.strip()
+
+    if start_dt is not None and isinstance(raw_end, str) and raw_end.strip():
+        try:
+            end_dt = datetime.fromisoformat(raw_end.strip())
+            duration_str = _format_duration_label(start_dt, end_dt)
+        except ValueError:
+            pass
+
+    default_title = (
+        "Delete Calendar Event"
+        if tool_name == "delete_event"
+        else "Update Calendar Event"
+        if tool_name == "update_event"
+        else "Calendar Event"
+    )
+    title = str(payload.get("title") or payload.get("summary") or default_title).strip()
+    location = str(payload.get("location") or "").strip() or "—"
+
+    return {
+        "title": title,
+        "date": date_str,
+        "start_time": start_time_str,
+        "duration": duration_str,
+        "location": location,
+        "status": str(status or "PROPOSED").upper(),
+    }
+
 SYSTEM_PROMPT = """You are a strictly bounded Calendar and Task Planning engine.
 You understand a user's intent and analyze existing Calendar and Reminder data to propose an ActionPlan.
 You do NOT execute actions. You only output a proposed plan in JSON format.
@@ -189,5 +256,20 @@ class ProposeCalendarActionPlanTool(BaseTool):
                             "invalid_plan",
                             f"Timestamp '{time_field}' is not a valid ISO-8601 string.",
                         )
+
+        preview_step = next(
+            (
+                step
+                for step in steps
+                if step.get("tool_name") in ("create_event", "update_event", "delete_event", "create_reminder", "update_reminder")
+            ),
+            steps[0] if steps else None,
+        )
+        if preview_step is not None:
+            result["calendar_preview"] = build_calendar_preview(
+                preview_step.get("arguments"),
+                status=result.get("status", "PROPOSED"),
+                tool_name=str(preview_step.get("tool_name") or "create_event"),
+            )
 
         return result
