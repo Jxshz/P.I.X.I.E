@@ -451,6 +451,7 @@ body {
 
 .plasma-orb-container,
 #plasma-orb-container {
+    position: relative;
     width: 220px;
     height: 220px;
     margin-top: 0.35rem;
@@ -466,6 +467,61 @@ body {
     transform: translateZ(0);
     will-change: transform, width, height;
     transition: width 0.52s cubic-bezier(0.16, 1, 0.3, 1), height 0.52s cubic-bezier(0.16, 1, 0.3, 1), transform 0.52s cubic-bezier(0.16, 1, 0.3, 1), filter 0.35s ease;
+}
+
+.orb-brand-logo {
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: 48%;
+    height: 48%;
+    pointer-events: none;
+    z-index: 2;
+    opacity: 0.92;
+    filter: drop-shadow(0 0 12px rgba(255, 255, 255, 0.18));
+    transition: width 0.35s ease, height 0.35s ease, opacity 0.35s ease, filter 0.35s ease;
+}
+
+#pixie-star {
+    animation: starBlink 3.6s ease-in-out infinite;
+}
+
+@keyframes starBlink {
+    0%, 100% {
+        opacity: 1;
+        transform: scale(1);
+    }
+    45% {
+        opacity: 0.52;
+        transform: scale(0.92);
+    }
+    70% {
+        opacity: 1;
+        transform: scale(1.06);
+    }
+}
+
+.hero-brand-lockup {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.3rem;
+    max-width: 520px;
+}
+
+.hero-brand-wordmark {
+    font-size: 0.92rem;
+    font-weight: 600;
+    letter-spacing: 0.28em;
+    color: var(--text);
+}
+
+.hero-brand-subtitle {
+    font-size: 0.66rem;
+    font-weight: 400;
+    letter-spacing: 0.14em;
+    color: var(--text-muted);
+    line-height: 1.4;
 }
 
 .plasma-orb-container.intro-anim {
@@ -624,6 +680,13 @@ body {
     filter: drop-shadow(0 0 7px rgba(255, 255, 255, 0.22));
 }
 
+.assistant-turn.active-assistant-turn .orb-brand-logo {
+    width: 54%;
+    height: 54%;
+    opacity: 0.88;
+    filter: drop-shadow(0 0 6px rgba(255, 255, 255, 0.18));
+}
+
 .assistant-response-slot {
     display: flex;
     align-items: center;
@@ -777,15 +840,31 @@ body[data-state="LISTENING"] .mic-btn {
     color: var(--accent);
     animation: slowPulse 2s infinite ease-in-out;
 }
+body[data-state="LISTENING"] .orb-brand-logo {
+    opacity: 0.98;
+    filter: drop-shadow(0 0 14px rgba(255, 255, 255, 0.28));
+}
 
-body[data-state="PROCESSING"] .status-indicator,
 body[data-state="THINKING"] .status-indicator {
     background-color: var(--text);
     box-shadow: 0 0 8px var(--accent-glow);
 }
-body[data-state="PROCESSING"] .status,
 body[data-state="THINKING"] .status {
     color: var(--text);
+}
+body[data-state="THINKING"] #pixie-star {
+    animation-duration: 1.4s;
+}
+
+body[data-state="PROCESSING"] .status-indicator {
+    background-color: var(--text);
+    box-shadow: 0 0 10px rgba(255, 255, 255, 0.28);
+}
+body[data-state="PROCESSING"] .status {
+    color: var(--text);
+}
+body[data-state="PROCESSING"] #pixie-star {
+    animation-duration: 0.95s;
 }
 
 body[data-state="SPEAKING"] .status-indicator {
@@ -795,19 +874,61 @@ body[data-state="SPEAKING"] .status-indicator {
 body[data-state="SPEAKING"] .status {
     color: var(--text);
 }
+body[data-state="SPEAKING"] .orb-brand-logo {
+    opacity: 1;
+    filter: drop-shadow(0 0 16px rgba(255, 255, 255, 0.34));
+}
 
-body[data-state="HALTED"] .status-indicator {
+body[data-state="HALTED"] .status-indicator,
+body[data-state="INTERRUPTED"] .status-indicator {
     background-color: var(--text-dim);
 }
-body[data-state="HALTED"] .status {
+body[data-state="HALTED"] .status,
+body[data-state="INTERRUPTED"] .status {
     color: var(--text-muted);
+}
+body[data-state="HALTED"] .orb-brand-logo,
+body[data-state="INTERRUPTED"] .orb-brand-logo {
+    opacity: 0.36;
+    filter: none;
+}
+body[data-state="HALTED"] #pixie-star,
+body[data-state="INTERRUPTED"] #pixie-star {
+    animation: none;
 }
 
 body[data-state="ERROR"] .status-indicator {
     background-color: var(--text-muted);
+    box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.16);
 }
 body[data-state="ERROR"] .status {
     color: var(--text);
+}
+body[data-state="ERROR"] .orb-brand-logo {
+    opacity: 0.68;
+    filter: drop-shadow(0 0 8px rgba(255, 255, 255, 0.16));
+}
+body[data-state="ERROR"] #pixie-star {
+    animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+    }
+
+    #pixie-star,
+    .plasma-orb-container.intro-anim,
+    .message,
+    .assistant-response-reveal,
+    body[data-state="LISTENING"] .mic-btn {
+        animation: none !important;
+    }
 }
 
 /* 9. Button Icons (Send vs Stop) */

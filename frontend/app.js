@@ -698,6 +698,188 @@ let currentFoldAmp = 0.35;
 let currentRippleAmp = 0.0;
 let currentPulseAmp = 0.0;
 
+// Real-time audio-reactive amplitude tracking (mic + neural TTS)
+let micAudioStream = null;
+let micAnalyserNode = null;
+let micAnalyserSource = null;
+let micFreqData = null;
+let ttsAnalyserNode = null;
+let ttsAnalyserSource = null;
+let ttsFreqData = null;
+let smoothedMicAmplitude = 0;
+let smoothedTtsAmplitude = 0;
+
+function isReducedMotionPreferred() {
+    try {
+        return (
+            typeof window !== 'undefined' &&
+            typeof window.matchMedia === 'function' &&
+            window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        );
+    } catch (_) {
+        return false;
+    }
+}
+
+function ensureAudioContext() {
+    const AudioCtx =
+        typeof window !== 'undefined' &&
+        (window.AudioContext || window.webkitAudioContext);
+    if (!AudioCtx) return null;
+    try {
+        if (!unlockedAudioContext) {
+            unlockedAudioContext = new AudioCtx();
+        }
+        if (
+            unlockedAudioContext.state === 'suspended' &&
+            typeof unlockedAudioContext.resume === 'function'
+        ) {
+            unlockedAudioContext.resume().catch(() => {});
+        }
+        return unlockedAudioContext;
+    } catch (_) {
+        return null;
+    }
+}
+
+function sampleAnalyserAmplitude(analyser, buffer) {
+    if (!analyser || !buffer || typeof analyser.getByteFrequencyData !== 'function') {
+        return 0;
+    }
+    try {
+        analyser.getByteFrequencyData(buffer);
+        let sumSq = 0;
+        const len = buffer.length || 1;
+        for (let i = 0; i < len; i += 1) {
+            const norm = buffer[i] / 255;
+            sumSq += norm * norm;
+        }
+        const rms = Math.sqrt(sumSq / len);
+        return Math.min(1.0, rms * 2.4);
+    } catch (_) {
+        return 0;
+    }
+}
+
+function detachTtsAudioAnalyser() {
+    if (ttsAnalyserSource && typeof ttsAnalyserSource.disconnect === 'function') {
+        try { ttsAnalyserSource.disconnect(); } catch (_) {}
+    }
+    if (ttsAnalyserNode && typeof ttsAnalyserNode.disconnect === 'function') {
+        try { ttsAnalyserNode.disconnect(); } catch (_) {}
+    }
+    ttsAnalyserSource = null;
+    ttsAnalyserNode = null;
+    ttsFreqData = null;
+    smoothedTtsAmplitude = 0;
+}
+
+function attachTtsAudioAnalyser(audioEl) {
+    detachTtsAudioAnalyser();
+    if (!audioEl) return false;
+    const ctx = ensureAudioContext();
+    if (
+        !ctx ||
+        typeof ctx.createMediaElementSource !== 'function' ||
+        typeof ctx.createAnalyser !== 'function'
+    ) {
+        return false;
+    }
+    try {
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 128;
+        analyser.smoothingTimeConstant = 0.72;
+        const source = ctx.createMediaElementSource(audioEl);
+        source.connect(analyser);
+        analyser.connect(ctx.destination);
+        ttsAnalyserSource = source;
+        ttsAnalyserNode = analyser;
+        ttsFreqData = new Uint8Array(analyser.frequencyBinCount || 64);
+        return true;
+    } catch (_) {
+        detachTtsAudioAnalyser();
+        return false;
+    }
+}
+
+function stopMicAmplitudeMonitor() {
+    if (micAnalyserSource && typeof micAnalyserSource.disconnect === 'function') {
+        try { micAnalyserSource.disconnect(); } catch (_) {}
+    }
+    if (micAnalyserNode && typeof micAnalyserNode.disconnect === 'function') {
+        try { micAnalyserNode.disconnect(); } catch (_) {}
+    }
+    if (micAudioStream && typeof micAudioStream.getTracks === 'function') {
+        try {
+            micAudioStream.getTracks().forEach((track) => {
+                if (track && typeof track.stop === 'function') track.stop();
+            });
+        } catch (_) {}
+    }
+    micAudioStream = null;
+    micAnalyserNode = null;
+    micAnalyserSource = null;
+    micFreqData = null;
+    smoothedMicAmplitude = 0;
+}
+
+function startMicAmplitudeMonitor() {
+    if (
+        typeof navigator === 'undefined' ||
+        !navigator.mediaDevices ||
+        typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+        return;
+    }
+    const ctx = ensureAudioContext();
+    if (
+        !ctx ||
+        typeof ctx.createMediaStreamSource !== 'function' ||
+        typeof ctx.createAnalyser !== 'function'
+    ) {
+        return;
+    }
+    stopMicAmplitudeMonitor();
+    try {
+        navigator.mediaDevices
+            .getUserMedia({ audio: true })
+            .then((stream) => {
+                if (!isRecording || isSystemHalted) {
+                    if (stream && typeof stream.getTracks === 'function') {
+                        stream.getTracks().forEach((t) => t && t.stop && t.stop());
+                    }
+                    return;
+                }
+                try {
+                    const activeCtx = ensureAudioContext();
+                    if (!activeCtx) {
+                        stream.getTracks().forEach((t) => t && t.stop && t.stop());
+                        return;
+                    }
+                    const analyser = activeCtx.createAnalyser();
+                    analyser.fftSize = 128;
+                    analyser.smoothingTimeConstant = 0.7;
+                    const source = activeCtx.createMediaStreamSource(stream);
+                    source.connect(analyser);
+                    micAudioStream = stream;
+                    micAnalyserNode = analyser;
+                    micAnalyserSource = source;
+                    micFreqData = new Uint8Array(analyser.frequencyBinCount || 64);
+                } catch (_) {
+                    if (stream && typeof stream.getTracks === 'function') {
+                        stream.getTracks().forEach((t) => t && t.stop && t.stop());
+                    }
+                }
+            })
+            .catch(() => {
+                // Gracefully fall back to synthetic LISTENING ripple when mic is exclusive (e.g. mobile SpeechRecognition)
+                stopMicAmplitudeMonitor();
+            });
+    } catch (_) {
+        stopMicAmplitudeMonitor();
+    }
+}
+
 function updatePlasmaOrbState(state) {
     plasmaState = state;
 }
@@ -765,8 +947,24 @@ function initPlasmaOrb() {
 
         const width = orbCachedWidth || 220;
         const height = orbCachedHeight || 220;
+        const reducedMotion = isReducedMotionPreferred();
 
-        // Target dynamics by state
+        // Sample live audio amplitude when active; fall back cleanly otherwise
+        if (plasmaState === 'LISTENING' && micAnalyserNode && micFreqData) {
+            const rawMic = sampleAnalyserAmplitude(micAnalyserNode, micFreqData);
+            smoothedMicAmplitude += (rawMic - smoothedMicAmplitude) * Math.min(1.0, dt * 16.0);
+        } else {
+            smoothedMicAmplitude *= Math.max(0, 1.0 - dt * 10.0);
+        }
+
+        if (plasmaState === 'SPEAKING' && ttsAnalyserNode && ttsFreqData) {
+            const rawTts = sampleAnalyserAmplitude(ttsAnalyserNode, ttsFreqData);
+            smoothedTtsAmplitude += (rawTts - smoothedTtsAmplitude) * Math.min(1.0, dt * 18.0);
+        } else {
+            smoothedTtsAmplitude *= Math.max(0, 1.0 - dt * 10.0);
+        }
+
+        // Target dynamics across all 6 orb states
         let targetSpeed = 0.45;
         let targetSwirl = 0.25;
         let targetLuminance = 1.0;
@@ -774,29 +972,47 @@ function initPlasmaOrb() {
         let targetRipple = 0.0;
         let targetPulse = 0.0;
 
-        if (plasmaState === 'HALTED') {
+        if (plasmaState === 'HALTED' || plasmaState === 'INTERRUPTED') {
             targetSpeed = 0.0;
             targetSwirl = 0.0;
             targetLuminance = 0.25;
             targetFoldAmp = 0.20;
+        } else if (plasmaState === 'ERROR') {
+            targetSpeed = 0.18;
+            targetSwirl = 0.08;
+            targetLuminance = 0.72;
+            targetFoldAmp = 0.24;
+            targetRipple = 4.2;
+            targetPulse = Math.sin(plasmaTime * 10.0) * 0.03;
         } else if (plasmaState === 'LISTENING') {
-            targetSpeed = 0.95;
+            const micAmp = micAnalyserNode ? smoothedMicAmplitude : 0.32;
+            targetSpeed = 0.95 + micAmp * 0.45;
             targetSwirl = 0.45;
-            targetLuminance = 1.35;
-            targetFoldAmp = 0.40;
-            targetRipple = 3.2;
-        } else if (plasmaState === 'THINKING' || plasmaState === 'PROCESSING') {
-            // High-energy vortex while the response is being composed.
-            targetSpeed = 2.8;
-            targetSwirl = 3.4;
-            targetLuminance = 1.55;
-            targetFoldAmp = 0.54;
+            targetLuminance = 1.28 + micAmp * 0.45;
+            targetFoldAmp = 0.38 + micAmp * 0.14;
+            targetRipple = 2.0 + micAmp * 5.2;
+            targetPulse = micAmp * 0.09;
+        } else if (plasmaState === 'THINKING') {
+            targetSpeed = 2.2;
+            targetSwirl = 2.6;
+            targetLuminance = 1.45;
+            targetFoldAmp = 0.48;
+        } else if (plasmaState === 'PROCESSING') {
+            // High-energy execution vortex
+            targetSpeed = 3.1;
+            targetSwirl = 3.8;
+            targetLuminance = 1.60;
+            targetFoldAmp = 0.56;
+            targetRipple = 1.4;
         } else if (plasmaState === 'SPEAKING') {
-            targetSpeed = 0.95;
+            const ttsAmp = ttsAnalyserNode
+                ? smoothedTtsAmplitude
+                : 0.5 + 0.5 * Math.sin(plasmaTime * 6.0);
+            targetSpeed = 0.98 + ttsAmp * 0.35;
             targetSwirl = 0.42;
-            targetLuminance = 1.35;
-            targetFoldAmp = 0.38;
-            targetPulse = Math.sin(plasmaTime * 6.0) * 0.15;
+            targetLuminance = 1.25 + ttsAmp * 0.52;
+            targetFoldAmp = 0.36 + ttsAmp * 0.15;
+            targetPulse = (ttsAmp - 0.35) * 0.18;
         } else {
             // IDLE: slow liquid drift
             targetSpeed = 0.45;
@@ -806,16 +1022,29 @@ function initPlasmaOrb() {
             targetPulse = Math.sin(plasmaTime * 1.5) * 0.04;
         }
 
-        // Smooth parameter interpolation (lerp)
-        const lerpFactor = Math.min(1.0, dt * 5.0);
-        currentOrbSpeed += (targetSpeed - currentOrbSpeed) * lerpFactor;
-        currentSwirlSpeed += (targetSwirl - currentSwirlSpeed) * lerpFactor;
-        currentLuminance += (targetLuminance - currentLuminance) * lerpFactor;
-        currentFoldAmp += (targetFoldAmp - currentFoldAmp) * lerpFactor;
-        currentRippleAmp += (targetRipple - currentRippleAmp) * lerpFactor;
-        currentPulseAmp += (targetPulse - currentPulseAmp) * lerpFactor;
+        if (reducedMotion) {
+            targetSpeed = 0.0;
+            targetSwirl = 0.0;
+            targetRipple = 0.0;
+            targetPulse = 0.0;
+            currentOrbSpeed = 0.0;
+            currentSwirlSpeed = 0.0;
+            currentRippleAmp = 0.0;
+            currentPulseAmp = 0.0;
+            currentLuminance = targetLuminance;
+            currentFoldAmp = targetFoldAmp;
+        } else {
+            // Smooth parameter interpolation (lerp)
+            const lerpFactor = Math.min(1.0, dt * 5.0);
+            currentOrbSpeed += (targetSpeed - currentOrbSpeed) * lerpFactor;
+            currentSwirlSpeed += (targetSwirl - currentSwirlSpeed) * lerpFactor;
+            currentLuminance += (targetLuminance - currentLuminance) * lerpFactor;
+            currentFoldAmp += (targetFoldAmp - currentFoldAmp) * lerpFactor;
+            currentRippleAmp += (targetRipple - currentRippleAmp) * lerpFactor;
+            currentPulseAmp += (targetPulse - currentPulseAmp) * lerpFactor;
+        }
 
-        if (currentOrbSpeed > 0.001) {
+        if (!reducedMotion && currentOrbSpeed > 0.001) {
             plasmaTime += dt * currentOrbSpeed;
         }
 
@@ -951,11 +1180,24 @@ function initPlasmaOrb() {
         plasmaCtx.restore();
 
         // Spherical edge rim
-        plasmaCtx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
-        plasmaCtx.lineWidth = 1.0;
+        plasmaCtx.strokeStyle =
+            plasmaState === 'ERROR'
+                ? 'rgba(255, 255, 255, 0.48)'
+                : plasmaState === 'LISTENING' && micAnalyserNode
+                ? `rgba(255, 255, 255, ${(0.28 + smoothedMicAmplitude * 0.42).toFixed(3)})`
+                : 'rgba(255, 255, 255, 0.24)';
+        plasmaCtx.lineWidth = plasmaState === 'LISTENING' && micAnalyserNode ? 1.0 + smoothedMicAmplitude * 1.4 : 1.0;
         plasmaCtx.beginPath();
         plasmaCtx.arc(cx, cy, baseRadius, 0, Math.PI * 2);
         plasmaCtx.stroke();
+
+        if (plasmaState === 'ERROR') {
+            plasmaCtx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+            plasmaCtx.lineWidth = 1.0;
+            plasmaCtx.beginPath();
+            plasmaCtx.arc(cx, cy, baseRadius * 1.08, 0, Math.PI * 2);
+            plasmaCtx.stroke();
+        }
 
         // Bright specular rim highlight on top-left quadrant
         plasmaCtx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
@@ -1043,6 +1285,7 @@ function startListening() {
         isRecording = true;
         setStatus('LISTENING');
         userInput.placeholder = "Listening...";
+        startMicAmplitudeMonitor();
     };
 
     recognition.onresult = function(event) {
@@ -1079,6 +1322,7 @@ function startListening() {
 
 function stopRecording() {
     isRecording = false;
+    stopMicAmplitudeMonitor();
     userInput.placeholder = "Message P.I.X.I.E...";
 }
 
@@ -1426,12 +1670,48 @@ function demoteAssistantTurn(turn) {
 
 let isOrbDockedLeft = false;
 
+function ensureActiveTurnSlots(turn) {
+    if (!turn) return;
+    if (turn.classList) turn.classList.add('active-assistant-turn');
+    if (typeof turn.setAttribute === 'function') turn.setAttribute('data-live-orb', 'true');
+    if (turn._assistantOrbEmblem) {
+        removeFromParent(turn._assistantOrbEmblem);
+        turn._assistantOrbEmblem = null;
+    }
+    let headerRow = turn._assistantHeader || (typeof turn.querySelector === 'function' ? turn.querySelector('.assistant-orb-header') : null);
+    if (!headerRow) {
+        headerRow = document.createElement('div');
+        headerRow.classList.add('assistant-orb-header');
+        turn.appendChild(headerRow);
+        turn._assistantHeader = headerRow;
+    }
+    if (!turn._assistantOrbColumn || !turn._assistantOrbColumn.parentNode) {
+        const orbColumn = document.createElement('div');
+        orbColumn.classList.add('assistant-orb-column');
+        orbColumn.setAttribute('aria-hidden', 'true');
+        headerRow.appendChild(orbColumn);
+        turn._assistantOrbColumn = orbColumn;
+    }
+    if (!turn._assistantStatusSlot || !turn._assistantStatusSlot.parentNode) {
+        const responseSlot = document.createElement('div');
+        responseSlot.classList.add('assistant-response-slot');
+        headerRow.appendChild(responseSlot);
+        turn._assistantStatusSlot = responseSlot;
+    }
+}
+
 function moveLiveOrbToAssistantTurn(turn) {
     if (!turn) return;
+    ensureActiveTurnSlots(turn);
     const orb = document.getElementById('plasma-orb-container');
     const statusPill = document.getElementById('agent-status-pill');
     const priorTurn = activeAssistantTurn;
     const wasDocked = isOrbDockedLeft;
+
+    if (orb && orb.classList) {
+        // Strip intro-anim once docked so subsequent turn transfers never replay opacity:0 intro
+        orb.classList.remove('intro-anim');
+    }
 
     const orbNeedsMove = Boolean(orb && turn._assistantOrbColumn && orb.parentNode !== turn._assistantOrbColumn);
     const pillNeedsMove = Boolean(statusPill && turn._assistantStatusSlot && statusPill.parentNode !== turn._assistantStatusSlot);
@@ -1556,6 +1836,7 @@ function isSpeechActive() {
 }
 
 function cleanupActiveAudio() {
+    detachTtsAudioAnalyser();
     if (activeAudioCleanupResolve) {
         const resolvePending = activeAudioCleanupResolve;
         activeAudioCleanupResolve = null;
@@ -1810,6 +2091,7 @@ async function speakText(text, options = {}) {
         activeAudioUrl = objectUrl;
         const audio = new Audio(objectUrl);
         currentTtsAudio = audio;
+        attachTtsAudioAnalyser(audio);
         const lockedPlaybackRate = clampSpeechRate(VOICE_CONFIG.audioPlaybackRate, 1.0);
         audio.defaultPlaybackRate = lockedPlaybackRate;
         audio.playbackRate = lockedPlaybackRate;
@@ -2445,7 +2727,15 @@ function isChatConversationEmpty() {
 function ensureHeroStageOrder() {
     const heroStage = document.getElementById('hero-stage');
     if (!heroStage || typeof heroStage.appendChild !== 'function') return;
+    const heroLockup = document.getElementById('hero-brand-lockup');
+    const statusPill = document.getElementById('agent-status-pill');
     const heroGreeting = document.getElementById('hero-greeting');
+    if (heroLockup && heroLockup.parentNode === heroStage) {
+        heroStage.appendChild(heroLockup);
+    }
+    if (statusPill && statusPill.parentNode === heroStage) {
+        heroStage.appendChild(statusPill);
+    }
     if (heroGreeting && heroGreeting.parentNode === heroStage) {
         heroStage.appendChild(heroGreeting);
     }
@@ -2566,7 +2856,21 @@ async function loadSessionHistory(sessionId) {
                 removeGreetingNodes();
                 userSentMessageInSession = true;
                 hideHeroGreeting();
-                stageOutHero();
+                if (pendingNodes.length > 0) {
+                    prepareAssistantTurn('THINKING');
+                } else {
+                    const chatChildren = Array.from(chatBox.children || []);
+                    const lastChild = chatChildren.length ? chatChildren[chatChildren.length - 1] : null;
+                    if (lastChild && lastChild.classList && lastChild.classList.contains('assistant-turn')) {
+                        moveLiveOrbToAssistantTurn(lastChild);
+                        stageOutHero();
+                        if (!isSpeechActive() && !isSystemHalted) {
+                            setStatus('IDLE');
+                        }
+                    } else {
+                        prepareAssistantTurn('IDLE');
+                    }
+                }
                 scrollChatToBottom();
                 return;
             }
@@ -2890,8 +3194,14 @@ function handleAssistantResponsePayload(data, sessionId = currentSessionId) {
     }
 
     if (data.action_required === 'PASSCODE_REQUIRED') {
+        if (!safeResponse && !attachments.length) {
+            stageOutHero();
+        }
         appendStoragePasscodeCard(data, sessionId);
     } else if (data.action_required) {
+        if (!safeResponse && !attachments.length) {
+            stageOutHero();
+        }
         appendConfirmationCard(data.action_required);
     }
 
@@ -3158,9 +3468,13 @@ function appendConfirmationCard(actionRequired) {
             if (!response.ok) {
                 if (response.status === 429) {
                     const data = await response.json();
-                    appendMessage(data.response, 'system');
-                    const textToSpeak = data.spoken_response ? data.spoken_response : data.response;
-                    speakText(textToSpeak);
+                    handleAssistantResponsePayload(
+                        {
+                            response: data.response,
+                            spoken_response: data.spoken_response || data.response
+                        },
+                        currentSessionId
+                    );
                     return;
                 }
                 throw new Error(`HTTP error! status: ${response.status}`);
@@ -3184,18 +3498,32 @@ function appendConfirmationCard(actionRequired) {
     rejectBtn.addEventListener('click', () => handleConfirm(false));
 }
 
-function appendRetryableErrorMessage(originalText, isVoice, error) {
+function appendRetryableErrorMessage(originalText, isVoice, error, targetTurn = null) {
     if (!chatBox) return null;
     const isTimeout = Boolean(error && (error.isTimeout || error.name === 'AbortError'));
     const statusMessage = isTimeout
         ? 'Request timed out after 90 seconds while waiting for a response or tool call.'
         : 'Temporary connection issue while P.I.X.I.E. was processing your request. Click Retry to send again.';
 
-    const msgDiv = document.createElement('div');
-    msgDiv.classList.add('message', 'system-msg', 'retryable-error-msg');
+    const canReuseTurn = Boolean(
+        targetTurn &&
+        targetTurn.parentNode === chatBox &&
+        getAssistantContent(targetTurn) &&
+        !String(getAssistantContent(targetTurn).textContent || '').trim()
+    );
+    const msgDiv = canReuseTurn ? targetTurn : document.createElement('div');
+    if (canReuseTurn) {
+        msgDiv.classList.add('retryable-error-msg');
+    } else {
+        msgDiv.classList.add('message', 'system-msg', 'retryable-error-msg');
+    }
 
-    const contentDiv = document.createElement('div');
-    contentDiv.classList.add('message-content');
+    const contentDiv = canReuseTurn ? getAssistantContent(msgDiv) : document.createElement('div');
+    if (canReuseTurn) {
+        contentDiv.innerHTML = '';
+    } else {
+        contentDiv.classList.add('message-content');
+    }
 
     const statusSpanEl = document.createElement('span');
     statusSpanEl.textContent = `${statusMessage} `;
@@ -3206,15 +3534,21 @@ function appendRetryableErrorMessage(originalText, isVoice, error) {
     retryBtn.classList.add('action-btn', 'retry-request-btn');
     retryBtn.textContent = 'Retry';
     retryBtn.addEventListener('click', () => {
-        if (typeof msgDiv.remove === 'function') {
+        if (canReuseTurn && msgDiv === activeAssistantTurn) {
+            msgDiv.classList.remove('retryable-error-msg');
+            contentDiv.innerHTML = '';
+            contentDiv.textContent = '';
+        } else if (typeof msgDiv.remove === 'function') {
             msgDiv.remove();
         }
         sendMessage(isVoice, { textOverride: originalText, skipUserAppend: true });
     });
     contentDiv.appendChild(retryBtn);
 
-    msgDiv.appendChild(contentDiv);
-    chatBox.appendChild(msgDiv);
+    if (!canReuseTurn) {
+        msgDiv.appendChild(contentDiv);
+        chatBox.appendChild(msgDiv);
+    }
     scrollChatToBottom();
     return msgDiv;
 }
@@ -3235,18 +3569,36 @@ async function sendMessage(isVoice = false, retryOptions = null) {
 
     userSentMessageInSession = true;
     pendingGreetingText = null;
-    const responseTurn = prepareAssistantTurn('THINKING');
     const shouldAppendUser = !(retryOptions && retryOptions.skipUserAppend);
-    const userMsgDiv = shouldAppendUser
-        ? appendMessage(text, 'user', { localPending: true })
-        : null;
-    if (shouldAppendUser) {
-        userInput.value = '';
-    }
+    let userMsgDiv = null;
+    let responseTurn = null;
+    const activeContent = getAssistantContent(activeAssistantTurn);
+    const hasEmptyDockedTurn = Boolean(
+        activeAssistantTurn &&
+        activeAssistantTurn.parentNode === chatBox &&
+        (!activeContent || !String(activeContent.textContent || '').trim())
+    );
 
-    // The response slot always follows the newly sent user bubble.
-    if (responseTurn && responseTurn.parentNode === chatBox) {
-        reparentWithFlip(responseTurn, chatBox);
+    if (shouldAppendUser) {
+        if (hasEmptyDockedTurn && typeof chatBox.insertBefore === 'function') {
+            userMsgDiv = document.createElement('div');
+            userMsgDiv.classList.add('message', 'user-msg');
+            const uContent = document.createElement('div');
+            uContent.classList.add('message-content');
+            uContent.textContent = text;
+            userMsgDiv.appendChild(uContent);
+            if (typeof userMsgDiv.setAttribute === 'function') userMsgDiv.setAttribute('data-local-pending', 'true');
+            if (userMsgDiv.dataset) userMsgDiv.dataset.localPending = 'true';
+            chatBox.insertBefore(userMsgDiv, activeAssistantTurn);
+            responseTurn = activeAssistantTurn;
+            scrollChatToBottom();
+        } else {
+            userMsgDiv = appendMessage(text, 'user', { localPending: true });
+            responseTurn = prepareAssistantTurn('THINKING');
+        }
+        userInput.value = '';
+    } else {
+        responseTurn = prepareAssistantTurn('THINKING');
     }
 
     // Disable input while waiting
@@ -3278,9 +3630,13 @@ async function sendMessage(isVoice = false, retryOptions = null) {
         if (!response.ok) {
             if (response.status === 429) {
                 const data = await response.json();
-                appendMessage(data.response, 'system');
-                const textToSpeak = data.spoken_response ? data.spoken_response : data.response;
-                speakText(textToSpeak);
+                handleAssistantResponsePayload(
+                    {
+                        response: data.response,
+                        spoken_response: data.spoken_response || data.response
+                    },
+                    currentSessionId
+                );
                 return;
             }
             throw new Error(`HTTP error! status: ${response.status}`);
@@ -3291,7 +3647,7 @@ async function sendMessage(isVoice = false, retryOptions = null) {
     } catch (error) {
         console.error('Error connecting to backend:', error);
         setStatus('ERROR');
-        appendRetryableErrorMessage(text, isVoice, error);
+        appendRetryableErrorMessage(text, isVoice, error, responseTurn);
         setTimeout(() => setStatus('IDLE'), 2000);
     } finally {
         if (userMsgDiv) {
@@ -3343,8 +3699,9 @@ async function uploadSelectedFileToMac(file) {
     if (!file) return;
     userSentMessageInSession = true;
     pendingGreetingText = null;
+    stageOutHero();
     appendMessage(`Send file to Mac: ${file.name} (${formatAttachmentBytes(file.size)})`, 'user');
-    setStatus('PROCESSING');
+    const uploadTurn = prepareAssistantTurn('PROCESSING');
     if (attachFileBtn) attachFileBtn.disabled = true;
 
     try {
@@ -3376,18 +3733,26 @@ async function uploadSelectedFileToMac(file) {
 
         const savedName = (payload && payload.filename) || file.name;
         const sizeLabel = formatAttachmentBytes((payload && payload.size_bytes) || file.size);
-        appendMessage(
-            `Saved '${savedName}' (${sizeLabel}) to ~/Downloads on your Mac.`,
-            'system'
-        );
+        const successText = `Saved '${savedName}' (${sizeLabel}) to ~/Downloads on your Mac.`;
+        const contentDiv = getAssistantContent(uploadTurn);
+        if (contentDiv) {
+            contentDiv.textContent = successText;
+        } else {
+            appendMessage(successText, 'system');
+        }
+        scrollChatToBottom();
         setStatus('IDLE');
     } catch (err) {
         console.error('File upload to Mac failed:', err);
         setStatus('ERROR');
-        appendMessage(
-            `Failed to send '${file.name}' to your Mac: ${err && err.message ? err.message : 'Connection failed.'}`,
-            'system'
-        );
+        const errText = `Failed to send '${file.name}' to your Mac: ${err && err.message ? err.message : 'Connection failed.'}`;
+        const contentDiv = getAssistantContent(uploadTurn);
+        if (contentDiv) {
+            contentDiv.textContent = errText;
+        } else {
+            appendMessage(errText, 'system');
+        }
+        scrollChatToBottom();
         setTimeout(() => setStatus('IDLE'), 2000);
     } finally {
         if (attachFileBtn) attachFileBtn.disabled = false;
