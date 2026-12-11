@@ -58,7 +58,7 @@ class SessionManager:
         max_cached_sessions: int | None = None,
     ):
         self.session_store = session_store or SessionStore(db_path=db_path)
-        self.model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+        self.model = None
 
         storage_dir = Path(__file__).resolve().parent.parent / "storage"
         store_db_path = self.session_store.db_path
@@ -97,8 +97,8 @@ class SessionManager:
         self.llm_provider = LLMProvider(
             governor=self.governor,
             usage_store=self.usage_store,
-            model=self.model,
         )
+        self.model = self.llm_provider.model
         bind_shared_governance(self.governor, self.usage_store)
         self.memory_audit_store = MemoryAuditStore(db_path=resolved_memory_audit_db)
         self.memory_observability = MemoryObservabilityService(

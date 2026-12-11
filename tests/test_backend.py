@@ -553,7 +553,8 @@ def test_status_endpoint_structure():
 
     # Ensure no secrets leaked
     assert "api_key" not in str(data).lower()
-    assert "groq" not in str(data).lower()
+    assert "gsk_" not in str(data).lower()
+    assert "aiza" not in str(data).lower()
 
 
 @pytest.mark.asyncio

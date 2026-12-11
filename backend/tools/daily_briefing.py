@@ -1,5 +1,7 @@
+import os
 from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from backend.devices.relay import device_relay
 from backend.tools.base import BaseTool
@@ -9,9 +11,29 @@ from backend.tools.gmail_read import SearchEmailsTool
 from backend.tools.permissions import PermissionLevel
 from backend.tools.reminders_mac import ListRemindersTool
 
+DEFAULT_BRIEFING_TIMEZONE = "Asia/Kolkata"
+
+
+def _get_briefing_timezone() -> ZoneInfo:
+    tz_name = (
+        os.getenv("PIXIE_TIMEZONE", DEFAULT_BRIEFING_TIMEZONE).strip()
+        or DEFAULT_BRIEFING_TIMEZONE
+    )
+    try:
+        return ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        return ZoneInfo(DEFAULT_BRIEFING_TIMEZONE)
+
 
 def _time_of_day_greeting(now: datetime | None = None) -> str:
-    hour = (now or datetime.now().astimezone()).hour
+    tz = _get_briefing_timezone()
+    if now is None:
+        current = datetime.now(tz)
+    elif now.tzinfo is None:
+        current = now.replace(tzinfo=tz)
+    else:
+        current = now.astimezone(tz)
+    hour = current.hour
     if hour < 12:
         return "Good morning, Sir."
     if hour < 17:
@@ -148,7 +170,7 @@ def build_daily_briefing_payload(
     exec_ctx = context or ExecutionContext(
         tool_call_id="daily_briefing", is_confirmed=False
     )
-    now = datetime.now().astimezone()
+    now = datetime.now(_get_briefing_timezone())
 
     calendar_sec = _collect_calendar_section(exec_ctx, days_ahead=days_ahead)
     reminders_sec = _collect_reminders_section(exec_ctx)

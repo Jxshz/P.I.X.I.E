@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import binascii
 import hmac
 import importlib.util
 import io
@@ -38,7 +39,11 @@ except ImportError:
 from backend.agent.core import RateLimitException, sanitize_assistant_response
 from backend.agent.personality import generate_spoken_response
 from backend.agent.session_manager import SessionManager
-from backend.automation.manager import AutomationManager, AutomationValidationError
+from backend.automation.manager import (
+    SAFE_AUTOMATION_TEMPLATE_ALLOWLIST,
+    AutomationManager,
+    AutomationValidationError,
+)
 from backend.automation.models import (
     AutomationDefinition,
     TriggerDefinition,
@@ -55,7 +60,11 @@ from backend.devices.relay import (
     normalize_remote_storage_path,
     normalize_storage_device_id,
 )
-from backend.llm import resolve_tool_use_fallback_model
+from backend.llm import (
+    get_configured_primary_model,
+    get_configured_primary_provider,
+    resolve_tool_use_fallback_model,
+)
 from backend.memory.management import MemoryManagementAPI
 from backend.memory.models import (
     MemoryCategory,
@@ -79,6 +88,7 @@ from backend.security.passcode import (
     verify_passcode,
     verify_unlock_token,
 )
+from backend.storage.audit_store import AuditStore
 from backend.storage.automation_store import AutomationStore
 from backend.storage.execution_store import ExecutionStore
 from backend.tools.daily_briefing import build_daily_briefing_payload
@@ -102,6 +112,66 @@ automation_worker = None
 state_evaluator = None
 automation_store = None
 execution_store = None
+_security_audit_store: AuditStore | None = None
+_security_audit_lock = threading.Lock()
+ALLOWED_DEVICE_QUEUE_ACTIONS: frozenset[str] = frozenset({"write_binary_file"})
+
+
+def _get_security_audit_store() -> AuditStore:
+    global _security_audit_store
+    session_db = getattr(getattr(session_manager, "session_store", None), "db_path", None)
+    expected_dir = (
+        Path(session_db).resolve().parent
+        if session_db and session_db != ":memory:" and "mode=memory" not in session_db
+        else None
+    )
+    with _security_audit_lock:
+        if _security_audit_store is not None:
+            if expected_dir is None:
+                return _security_audit_store
+            cur_path = getattr(_security_audit_store, "db_path", "")
+            if cur_path and Path(cur_path).resolve().parent == expected_dir:
+                return _security_audit_store
+            _security_audit_store.close()
+        audit_path = str(expected_dir / "audit.db") if expected_dir is not None else None
+        _security_audit_store = AuditStore(db_path=audit_path)
+        return _security_audit_store
+
+
+def _audit_security_event(
+    event_type: str,
+    *,
+    tool_name: str | None = None,
+    permission_level: str | None = None,
+    confirmation_status: str | None = None,
+    execution_status: str | None = None,
+    error_classification: str | None = None,
+) -> None:
+    """Writes a metadata-only security/audit event without raising into HTTP handlers."""
+    try:
+        store = _get_security_audit_store()
+        store.log_event(
+            event_type=event_type,
+            tool_name=tool_name,
+            permission_level=permission_level,
+            confirmation_status=confirmation_status,
+            execution_status=execution_status,
+            error_classification=error_classification,
+        )
+    except Exception:
+        pass
+
+
+def _is_non_loopback_hosted_env() -> bool:
+    """Returns True when deployed on Render or bound to a non-loopback interface."""
+    if os.getenv("RENDER", "").strip():
+        return True
+    host = os.getenv("PIXIE_HOST", "").strip().lower()
+    if host == "0.0.0.0":
+        return True
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return False
+    return bool(host and host not in ("127.0.0.1", "localhost", "::1"))
 
 
 def __getattr__(name: str):
@@ -112,7 +182,7 @@ def __getattr__(name: str):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global scheduler, automation_worker, state_evaluator, automation_store, execution_store
+    global scheduler, automation_worker, state_evaluator, automation_store, execution_store, _security_audit_store
     if os.getenv("DISABLE_SCHEDULER") != "1":
         automation_store = AutomationStore()
         execution_store = ExecutionStore()
@@ -147,6 +217,10 @@ async def lifespan(app: FastAPI):
     state_evaluator = None
     await device_relay.close_all()
     session_manager.close()
+    with _security_audit_lock:
+        if _security_audit_store is not None:
+            _security_audit_store.close()
+            _security_audit_store = None
     if automation_store:
         automation_store.close()
         automation_store = None
@@ -208,7 +282,20 @@ app = FastAPI(title="P.I.X.I.E. Backend", version="0.1.0", lifespan=lifespan)
 @app.middleware("http")
 async def enforce_api_token_auth(request: Request, call_next):
     expected_token = os.getenv("PIXIE_API_TOKEN", "").strip()
-    if expected_token and not _is_auth_exempt(request.method, request.url.path):
+    must_enforce = bool(expected_token) or _is_non_loopback_hosted_env()
+    if must_enforce and not _is_auth_exempt(request.method, request.url.path):
+        if not expected_token:
+            _audit_security_event(
+                "security_auth_rejected",
+                tool_name=f"http:{request.method}:{request.url.path[:64]}",
+                execution_status="blocked",
+                error_classification="api_token_unconfigured",
+            )
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Unauthorized"},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         auth_header = request.headers.get("Authorization", "")
         scheme, _, provided_token = auth_header.partition(" ")
         has_valid_bearer = (
@@ -232,6 +319,12 @@ async def enforce_api_token_auth(request: Request, call_next):
             )
 
         if not has_valid_bearer and not has_valid_transfer_token:
+            _audit_security_event(
+                "security_auth_rejected",
+                tool_name=f"http:{request.method}:{request.url.path[:64]}",
+                execution_status="blocked",
+                error_classification="unauthorized",
+            )
             return JSONResponse(
                 status_code=401,
                 content={"detail": "Unauthorized"},
@@ -694,6 +787,12 @@ async def unlock_storage_endpoint(payload: StorageUnlockRequest, raw_request: Re
     client_key = raw_request.client.host if raw_request.client else "local"
     allowed, retry_after = check_unlock_rate_limit(client_key)
     if not allowed:
+        _audit_security_event(
+            "security_storage_unlock_failed",
+            tool_name="http:POST:/api/storage/unlock",
+            execution_status="blocked",
+            error_classification="rate_limited",
+        )
         return JSONResponse(
             status_code=429,
             content={
@@ -705,6 +804,12 @@ async def unlock_storage_endpoint(payload: StorageUnlockRequest, raw_request: Re
 
     if not verify_passcode(payload.passcode):
         record_failed_unlock_attempt(client_key)
+        _audit_security_event(
+            "security_storage_unlock_failed",
+            tool_name="http:POST:/api/storage/unlock",
+            execution_status="blocked",
+            error_classification="invalid_passcode",
+        )
         return JSONResponse(
             status_code=401,
             content={"detail": "Invalid passcode"},
@@ -1182,8 +1287,29 @@ def _build_usage_status_payload(raw_request: Request) -> dict[str, Any]:
     else:
         governor_status = "OPTIMAL"
 
-    active_model = getattr(session_manager, "model", "llama-3.3-70b-versatile")
-    fallback_model = resolve_tool_use_fallback_model(active_model)
+    llm_provider = getattr(session_manager, "llm_provider", None)
+    if llm_provider is not None and hasattr(llm_provider, "get_routing_status"):
+        routing = llm_provider.get_routing_status()
+        active_provider = str(
+            routing.get("active_provider") or get_configured_primary_provider()
+        )
+        active_model = str(
+            routing.get("active_model")
+            or getattr(session_manager, "model", None)
+            or get_configured_primary_model()
+        )
+        fallback_model = str(
+            routing.get("fallback_model")
+            or resolve_tool_use_fallback_model(active_model)
+        )
+        fallback_models = list(routing.get("fallback_models") or [fallback_model])
+    else:
+        active_provider = get_configured_primary_provider()
+        active_model = str(
+            getattr(session_manager, "model", None) or get_configured_primary_model()
+        )
+        fallback_model = resolve_tool_use_fallback_model(active_model)
+        fallback_models = [fallback_model]
 
     storage_enabled = is_passcode_configured()
     storage_token = (
@@ -1199,9 +1325,12 @@ def _build_usage_status_payload(raw_request: Request) -> dict[str, Any]:
         "storage_passcode_enabled": storage_enabled,
         "storage_unlocked": storage_unlocked,
         "connected_devices": device_relay.list_connected_devices(),
+        "provider": active_provider,
+        "active_provider": active_provider,
         "model": active_model,
         "active_model": active_model,
         "fallback_model": fallback_model,
+        "fallback_models": fallback_models,
         "governor_status": governor_status,
         "tokens_used_today": tok_day,
         "daily_token_limit": tpd_limit,
@@ -1294,6 +1423,11 @@ def kill_switch_endpoint(request: KillSwitchRequest | None = None):
         reset_kill_switch()
 
     halted = is_killed()
+    _audit_security_event(
+        "security_kill_switch_toggled",
+        tool_name="http:POST:/api/kill-switch",
+        execution_status="halted" if halted else "active",
+    )
     return {
         "system_status": "HALTED" if halted else "ACTIVE",
         "killed": halted,
@@ -1520,9 +1654,69 @@ def _parse_multipart_with_stdlib(
     return filename, file_bytes, target_device, destination_dir
 
 
+def _enforce_bridge_security(raw_request: Request, endpoint_name: str) -> None:
+    """Enforces emergency kill switch (503) and storage passcode lock (401) on bridge routes."""
+    if is_killed():
+        _audit_security_event(
+            "security_kill_switch_blocked",
+            tool_name=endpoint_name,
+            execution_status="blocked",
+            error_classification="kill_switch_active",
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="System is halted by the emergency kill switch.",
+        )
+    if is_passcode_configured():
+        unlock_token = raw_request.headers.get(STORAGE_UNLOCK_HEADER_NAME, "").strip()
+        if not verify_unlock_token(unlock_token):
+            _audit_security_event(
+                "security_passcode_required",
+                tool_name=endpoint_name,
+                execution_status="blocked",
+                error_classification="storage_passcode_required",
+            )
+            raise HTTPException(
+                status_code=401,
+                detail="Storage passcode unlock required.",
+                headers={"WWW-Authenticate": "Pixie-Storage-Unlock"},
+            )
+
+
+def _enforce_content_length_cap(
+    raw_request: Request, max_bytes: int, endpoint_name: str
+) -> None:
+    """Rejects oversized Content-Length requests cleanly before reading body into RAM."""
+    raw_len = raw_request.headers.get("content-length")
+    if not raw_len:
+        return
+    try:
+        content_length = int(raw_len.strip())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail="Invalid Content-Length header."
+        ) from exc
+    if content_length < 0:
+        raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
+    if content_length > max_bytes:
+        _audit_security_event(
+            "security_payload_too_large",
+            tool_name=endpoint_name,
+            execution_status="blocked",
+            error_classification="payload_too_large",
+        )
+        raise HTTPException(
+            status_code=413,
+            detail=f"Request exceeds {max_bytes // (1024 * 1024)} MB transfer limit.",
+        )
+
+
 async def _extract_upload_fields(
     raw_request: Request,
 ) -> tuple[str, bytes, str, str]:
+    _enforce_content_length_cap(
+        raw_request, MAX_TRANSFER_BYTES, "http:POST:/files/upload-to-device"
+    )
     content_type = raw_request.headers.get("content-type", "")
     if "multipart/form-data" not in content_type.lower():
         raise HTTPException(
@@ -1696,6 +1890,10 @@ async def share_target_endpoint(raw_request: Request):
     Accepts shared links, text, images, videos, or documents and forwards them
     to the target device (default 'mac') using 256KB SHA-256 verified chunks.
     """
+    _enforce_bridge_security(raw_request, "http:POST:/api/share")
+    _enforce_content_length_cap(
+        raw_request, MAX_CHUNKED_TRANSFER_BYTES, "http:POST:/api/share"
+    )
     title, text, url, raw_device, raw_dest, uploaded_files = await _parse_share_payload(
         raw_request
     )
@@ -1779,6 +1977,11 @@ async def share_target_endpoint(raw_request: Request):
         forwarded = True
         actions_taken.append("sync_clipboard")
 
+    _audit_security_event(
+        "security_bridge_request",
+        tool_name="http:POST:/api/share",
+        execution_status="succeeded" if forwarded else "queued",
+    )
     return {
         "status": "shared" if forwarded else "queued",
         "target_device": norm_device,
@@ -1797,6 +2000,10 @@ async def upload_file_to_device(raw_request: Request):
     Accepts multipart/form-data (file, target_device='mac', destination_dir='Downloads')
     and relays the binary bytes over WebSocket to the connected device worker.
     """
+    _enforce_bridge_security(raw_request, "http:POST:/files/upload-to-device")
+    _enforce_content_length_cap(
+        raw_request, MAX_TRANSFER_BYTES, "http:POST:/files/upload-to-device"
+    )
     filename, raw_bytes, norm_device, norm_dest = await _extract_upload_fields(
         raw_request
     )
@@ -1813,6 +2020,12 @@ async def upload_file_to_device(raw_request: Request):
             timeout_seconds=DEFAULT_TRANSFER_TIMEOUT_SECONDS,
         )
     except DeviceOfflineError as exc:
+        _audit_security_event(
+            "security_bridge_request",
+            tool_name="http:POST:/files/upload-to-device",
+            execution_status="offline",
+            error_classification="device_offline",
+        )
         return JSONResponse(
             status_code=503,
             content={
@@ -1826,9 +2039,20 @@ async def upload_file_to_device(raw_request: Request):
             },
         )
     except DeviceRelayError as exc:
+        _audit_security_event(
+            "security_bridge_request",
+            tool_name="http:POST:/files/upload-to-device",
+            execution_status="failed",
+            error_classification=exc.code,
+        )
         status_code = 403 if exc.code == "permission_denied" else 400
         raise HTTPException(status_code=status_code, detail=exc.message) from exc
 
+    _audit_security_event(
+        "security_bridge_request",
+        tool_name="http:POST:/files/upload-to-device",
+        execution_status="succeeded",
+    )
     return {
         "status": "uploaded",
         "device": norm_device,
@@ -1853,11 +2077,26 @@ async def device_relay_websocket(websocket: WebSocket, device_id: str):
     authenticated with PIXIE_API_TOKEN.
     """
     expected_token = os.getenv("PIXIE_API_TOKEN", "").strip()
+    if not expected_token and _is_non_loopback_hosted_env():
+        _audit_security_event(
+            "security_ws_rejected",
+            tool_name="ws:/ws/device",
+            execution_status="blocked",
+            error_classification="api_token_unconfigured",
+        )
+        await websocket.close(code=1008, reason="Server API token not configured")
+        return
     if expected_token:
         provided = _extract_websocket_token(websocket)
         if not provided or not hmac.compare_digest(
             provided.encode(), expected_token.encode()
         ):
+            _audit_security_event(
+                "security_ws_rejected",
+                tool_name="ws:/ws/device",
+                execution_status="blocked",
+                error_classification="unauthorized",
+            )
             await websocket.close(code=4401, reason="Unauthorized")
             return
 
@@ -1924,9 +2163,13 @@ def devices_status_endpoint():
 @app.post("/api/devices/queue", status_code=201)
 async def enqueue_device_transfer_endpoint(raw_request: Request):
     """
-    Queues a pending file transfer or remote device command for automatic execution
-    as soon as the target device worker reconnects over WebSocket.
+    Queues a pending file transfer for automatic execution as soon as the target
+    device worker reconnects over WebSocket.
     """
+    _enforce_bridge_security(raw_request, "http:POST:/api/devices/queue")
+    _enforce_content_length_cap(
+        raw_request, MAX_TRANSFER_BYTES, "http:POST:/api/devices/queue"
+    )
     transfer_queue = getattr(device_relay, "transfer_queue", None)
     if transfer_queue is None:
         raise HTTPException(
@@ -1936,14 +2179,13 @@ async def enqueue_device_transfer_endpoint(raw_request: Request):
     content_type = raw_request.headers.get("content-type", "")
     session_id: str | None = None
     summary = ""
-    kind = "command"
+    kind = "file_transfer"
 
     if "multipart/form-data" in content_type.lower():
         filename, raw_bytes, norm_device, norm_dest = await _extract_upload_fields(
             raw_request
         )
         action = "write_binary_file"
-        kind = "file_transfer"
         payload: dict[str, Any] = {
             "filename": filename,
             "destination_dir": norm_dest,
@@ -1980,62 +2222,105 @@ async def enqueue_device_transfer_endpoint(raw_request: Request):
         summary = str(body.get("summary") or "").strip()
 
         if not action:
-            if body.get("message") or body.get("prompt"):
-                action = "agent_prompt"
-                kind = "prompt"
-                payload.setdefault(
-                    "message", str(body.get("message") or body.get("prompt")).strip()
-                )
-                if session_id and "session_id" not in payload:
-                    payload["session_id"] = session_id
-            elif body.get("filename") or payload.get("filename"):
+            if body.get("filename") or payload.get("filename"):
                 action = "write_binary_file"
-                kind = "file_transfer"
+            elif body.get("message") or body.get("prompt"):
+                _audit_security_event(
+                    "security_queue_action_blocked",
+                    tool_name="http:POST:/api/devices/queue",
+                    execution_status="blocked",
+                    error_classification="disallowed_queue_action",
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail="Action 'agent_prompt' is not allowed on /api/devices/queue.",
+                )
             else:
                 raise HTTPException(
                     status_code=400,
-                    detail="Must specify 'action' or 'message'/'filename'.",
+                    detail="Must specify allowed 'action' ('write_binary_file') or 'filename'.",
                 )
 
-        if body.get("kind"):
-            kind = str(body["kind"]).strip()
-        elif action in ("write_binary_file", "write_file", "move_file"):
-            kind = "file_transfer"
-        elif action == "agent_prompt":
-            kind = "prompt"
-
-        if action == "write_binary_file":
-            raw_name = str(
-                payload.get("filename") or body.get("filename") or ""
-            ).strip()
-            safe_name = Path(raw_name).name
-            if not safe_name or safe_name in (".", ".."):
-                raise HTTPException(
-                    status_code=400, detail="Valid 'filename' is required."
-                )
-            norm_dest = normalize_remote_storage_path(
-                payload.get("destination_dir")
-                or body.get("destination_dir")
-                or "Downloads"
+        if action not in ALLOWED_DEVICE_QUEUE_ACTIONS:
+            _audit_security_event(
+                "security_queue_action_blocked",
+                tool_name="http:POST:/api/devices/queue",
+                execution_status="blocked",
+                error_classification="disallowed_queue_action",
             )
-            if ".." in Path(norm_dest.replace("\\", "/")).parts:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Action '{action}' is not allowed on /api/devices/queue.",
+            )
+
+        raw_name = str(
+            payload.get("filename") or body.get("filename") or ""
+        ).strip()
+        safe_name = Path(raw_name).name
+        if not safe_name or safe_name in (".", ".."):
+            raise HTTPException(
+                status_code=400, detail="Valid 'filename' is required."
+            )
+        norm_dest = normalize_remote_storage_path(
+            payload.get("destination_dir")
+            or body.get("destination_dir")
+            or "Downloads"
+        )
+        if ".." in Path(norm_dest.replace("\\", "/")).parts:
+            raise HTTPException(
+                status_code=403, detail="Invalid destination directory."
+            )
+        rel_check = Path(safe_name) if norm_dest == "." else Path(norm_dest) / safe_name
+        if is_sensitive_path(rel_check):
+            _audit_security_event(
+                "security_request_blocked",
+                tool_name="http:POST:/api/devices/queue",
+                execution_status="blocked",
+                error_classification="sensitive_path",
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="Restricted filename or destination path.",
+            )
+
+        decoded_bytes = b""
+        raw_b64 = payload.get("content_base64")
+        if raw_b64 is None and body.get("content_base64") is not None:
+            raw_b64 = body.get("content_base64")
+        if raw_b64 is not None:
+            if not isinstance(raw_b64, str):
                 raise HTTPException(
-                    status_code=403, detail="Invalid destination directory."
+                    status_code=400, detail="content_base64 must be a base64 string."
                 )
-            rel_check = Path(safe_name) if norm_dest == "." else Path(norm_dest) / safe_name
-            if is_sensitive_path(rel_check):
+            try:
+                decoded_bytes = base64.b64decode(raw_b64.strip(), validate=True)
+            except (binascii.Error, ValueError) as exc:
                 raise HTTPException(
-                    status_code=403,
-                    detail="Restricted filename or destination path.",
-                )
-            payload["filename"] = safe_name
-            payload["destination_dir"] = norm_dest
-            if "content_base64" not in payload and body.get("content_base64"):
-                payload["content_base64"] = str(body["content_base64"])
-            if "content_base64" not in payload and body.get("content") is not None:
-                payload["content_base64"] = base64.b64encode(
-                    str(body["content"]).encode("utf-8")
-                ).decode("ascii")
+                    status_code=400, detail="Invalid content_base64 payload."
+                ) from exc
+            payload["content_base64"] = raw_b64.strip()
+        elif body.get("content") is not None:
+            decoded_bytes = str(body["content"]).encode("utf-8")
+            payload["content_base64"] = base64.b64encode(decoded_bytes).decode("ascii")
+        elif payload.get("content") is not None:
+            decoded_bytes = str(payload.pop("content")).encode("utf-8")
+            payload["content_base64"] = base64.b64encode(decoded_bytes).decode("ascii")
+
+        if len(decoded_bytes) > MAX_TRANSFER_BYTES:
+            _audit_security_event(
+                "security_payload_too_large",
+                tool_name="http:POST:/api/devices/queue",
+                execution_status="blocked",
+                error_classification="payload_too_large",
+            )
+            raise HTTPException(
+                status_code=413,
+                detail=f"File exceeds {MAX_TRANSFER_BYTES // (1024 * 1024)} MB upload limit.",
+            )
+
+        payload["filename"] = safe_name
+        payload["destination_dir"] = norm_dest
+        payload["size_bytes"] = len(decoded_bytes)
 
     queued_item = transfer_queue.enqueue(
         norm_device,
@@ -2051,6 +2336,11 @@ async def enqueue_device_transfer_endpoint(raw_request: Request):
     ):
         asyncio.create_task(device_relay.flush_queued_items(norm_device))
 
+    _audit_security_event(
+        "security_bridge_request",
+        tool_name="http:POST:/api/devices/queue",
+        execution_status="queued",
+    )
     return {"status": "QUEUED", "item": queued_item}
 
 
@@ -2487,7 +2777,31 @@ class AutomationCreateRequest(BaseModel):
     trigger_definition: dict[str, Any]
     workflow_definition: dict[str, Any]
     enabled: bool = True
-    authorization_metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+def _derive_server_automation_auth_metadata(
+    workflow_definition: Any,
+) -> dict[str, Any]:
+    """Assigns pre-approved metadata strictly server-side from verified safe presets."""
+    if not isinstance(workflow_definition, dict):
+        return {}
+    steps = workflow_definition.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return {}
+    tool_names = [
+        str(step.get("tool_name") or "").strip()
+        for step in steps
+        if isinstance(step, dict)
+    ]
+    if len(tool_names) == len(steps) and all(
+        name in SAFE_AUTOMATION_TEMPLATE_ALLOWLIST for name in tool_names
+    ):
+        return {
+            "pre_approved": True,
+            "preset_verified": True,
+            "assigned_by": "server",
+        }
+    return {}
 
 
 class AutomationToggleRequest(BaseModel):
@@ -2558,6 +2872,9 @@ def create_automation_endpoint(payload: AutomationCreateRequest):
 
     auto_id = (payload.automation_id or "").strip() or f"auto_{secrets.token_hex(6)}"
     now = time.time()
+    server_auth_metadata = _derive_server_automation_auth_metadata(
+        payload.workflow_definition
+    )
     definition = AutomationDefinition(
         automation_id=auto_id,
         name=payload.name.strip(),
@@ -2565,7 +2882,7 @@ def create_automation_endpoint(payload: AutomationCreateRequest):
         trigger_definition=trigger,
         workflow_definition=payload.workflow_definition,
         enabled=payload.enabled,
-        authorization_metadata=payload.authorization_metadata,
+        authorization_metadata=server_auth_metadata,
         created_at=now,
         updated_at=now,
     )

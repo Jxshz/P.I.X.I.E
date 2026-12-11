@@ -10,7 +10,13 @@ services:
         value: "0.0.0.0"
       - key: PYTHONUNBUFFERED
         value: "1"
-      # Groq LLM API key & model (e.g. llama-3.3-70b-versatile or openai/gpt-oss-120b)
+      # Primary LLM: Google AI Studio (OpenAI-compatible endpoint)
+      # Fallback chain: gemma-4-31b-it -> gemma-4-26b-it -> gemini-3.5-flash-lite
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: PIXIE_PRIMARY_MODEL
+        value: "gemma-4-31b-it"
+      # Optional fallback LLM: Groq (used when Google AI Studio fails or GEMINI_API_KEY is unset)
       - key: GROQ_API_KEY
         sync: false
       - key: GROQ_MODEL

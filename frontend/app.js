@@ -5659,6 +5659,13 @@ function applyUsageTelemetryToDom(statusData) {
     applyKillSwitchState(statusData.system_status === 'HALTED' || Boolean(statusData.killed));
     syncStorageStatusFromServer(statusData);
 
+    const activeProviderRaw = String(statusData.active_provider || statusData.provider || '');
+    const activeProviderLabel =
+        activeProviderRaw === 'google_ai_studio'
+            ? 'GOOGLE AI STUDIO'
+            : activeProviderRaw
+                ? activeProviderRaw.replace(/_/g, ' ').toUpperCase()
+                : 'UNKNOWN';
     const activeModel = String(statusData.active_model || statusData.model || 'UNKNOWN');
     const fallbackModel = String(statusData.fallback_model || activeModel);
     const governorStatus = String(statusData.governor_status || (statusData.killed ? 'HALTED' : 'OPTIMAL')).toUpperCase();
@@ -5681,6 +5688,9 @@ function applyUsageTelemetryToDom(statusData) {
         if (governorStatus === 'THROTTLED') govBadgeEl.classList.add('throttled');
         else if (governorStatus === 'HALTED') govBadgeEl.classList.add('halted');
     }
+
+    const activeProviderEl = document.getElementById('active-provider');
+    if (activeProviderEl) activeProviderEl.textContent = activeProviderLabel;
 
     const activeModelEl = document.getElementById('active-model');
     if (activeModelEl) activeModelEl.textContent = activeModel.toUpperCase();

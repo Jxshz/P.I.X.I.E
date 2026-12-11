@@ -397,6 +397,6 @@ class ToolRegistry:
                 {
                     "status": "error",
                     "error": "internal_error",
-                    "message": f"Tool execution failed: {e!s}",
+                    "message": f"Tool execution failed ({type(e).__name__}).",
                 }
             )

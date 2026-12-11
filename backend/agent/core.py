@@ -1,7 +1,6 @@
 import asyncio
 import json
 import logging
-import os
 import re
 import secrets
 import threading
@@ -11,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import groq
+import httpx
 from dotenv import load_dotenv
 from groq import AsyncGroq
 
@@ -24,8 +24,13 @@ from backend.agent.token_governor import TokenGovernor
 from backend.audit.observer import AuditEventType
 from backend.devices.relay import normalize_storage_device_id
 from backend.llm import (
+    PROVIDER_GROQ,
     LLMProvider,
+    ProviderAPIStatusError,
     ProviderRateLimitError,
+    get_configured_primary_model,
+    get_configured_primary_provider,
+    get_groq_sdk_base_url,
     get_groq_timeout,
     is_rate_limit_or_tpm_error,
     is_tool_use_failed_error,
@@ -137,17 +142,37 @@ _SENSITIVE_ERROR_PATTERN = re.compile(
 )
 
 
-def _sanitize_provider_error(exc: Exception) -> str:
+def _sanitize_provider_error(exc: Exception, provider: str | None = None) -> str:
     """Formats a provider error safely without leaking stack traces, headers, paths, or keys."""
-    if isinstance(exc, (groq.APITimeoutError, TimeoutError, asyncio.TimeoutError)):
+    is_google_or_compat = isinstance(
+        exc, (ProviderAPIStatusError, httpx.HTTPError)
+    ) or (provider is not None and provider != PROVIDER_GROQ and not isinstance(exc, groq.APIError))
+    prefix = (
+        "Error connecting to AI provider:"
+        if is_google_or_compat
+        else "Error connecting to Groq API:"
+    )
+    if isinstance(
+        exc,
+        (
+            groq.APITimeoutError,
+            httpx.TimeoutException,
+            TimeoutError,
+            asyncio.TimeoutError,
+        ),
+    ):
         detail = "Request to the AI provider timed out. Please try again."
-    elif isinstance(exc, groq.APIConnectionError):
+    elif isinstance(exc, (groq.APIConnectionError, httpx.ConnectError, httpx.NetworkError)):
         detail = "Unable to reach the AI provider. Please try again."
-    elif isinstance(exc, groq.AuthenticationError):
+    elif isinstance(exc, groq.AuthenticationError) or (
+        isinstance(exc, ProviderAPIStatusError) and exc.status_code in (401, 403)
+    ):
         detail = "AI provider authentication failed. Please verify configuration."
-    elif isinstance(exc, groq.InternalServerError):
+    elif isinstance(exc, groq.InternalServerError) or (
+        isinstance(exc, ProviderAPIStatusError) and exc.status_code in (500, 502, 503, 504)
+    ):
         detail = "The AI provider is temporarily unavailable. Please try again."
-    elif isinstance(exc, groq.APIStatusError):
+    elif isinstance(exc, (groq.APIStatusError, ProviderAPIStatusError)):
         status_code = getattr(exc, "status_code", None)
         detail = (
             f"AI provider returned an error (status {status_code})."
@@ -160,7 +185,7 @@ def _sanitize_provider_error(exc: Exception) -> str:
             detail = "Unexpected provider error. Please try again."
         else:
             detail = raw
-    return f"Error connecting to Groq API: {detail}"
+    return f"{prefix} {detail}"
 
 
 _GMAIL_REAUTH_USER_MESSAGE = (
@@ -422,10 +447,19 @@ class AgentCore:
         usage_store: UsageStore | None = None,
         llm_provider: LLMProvider | None = None,
     ):
-        # AsyncGroq automatically picks up GROQ_API_KEY from env
-        self.client = AsyncGroq(timeout=get_groq_timeout())
-        # Use model from environment, fallback to the confirmed working model
-        self.model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+        primary_provider = get_configured_primary_provider()
+        self.model = get_configured_primary_model()
+        self.client: Any = None
+        if primary_provider == PROVIDER_GROQ:
+            try:
+                sdk_base = get_groq_sdk_base_url()
+                self.client = (
+                    AsyncGroq(timeout=get_groq_timeout(), base_url=sdk_base)
+                    if sdk_base
+                    else AsyncGroq(timeout=get_groq_timeout())
+                )
+            except groq.GroqError:
+                self.client = None
 
         self.governor = governor if governor is not None else TokenGovernor()
         self.usage_store = (
@@ -437,7 +471,6 @@ class AgentCore:
             else LLMProvider(
                 governor=self.governor,
                 usage_store=self.usage_store,
-                model=self.model,
                 async_client=self.client,
             )
         )
@@ -1913,7 +1946,12 @@ class AgentCore:
                 ) from exc
             except Exception as e:
                 self.governor.record_usage(reservation, failed=True)
-                error_msg = _sanitize_provider_error(e)
+                active_provider = None
+                if hasattr(self.llm_provider, "get_routing_status"):
+                    active_provider = self.llm_provider.get_routing_status().get(
+                        "active_provider"
+                    )
+                error_msg = _sanitize_provider_error(e, provider=active_provider)
                 self.conversation_history.append(
                     {"role": "assistant", "content": error_msg}
                 )

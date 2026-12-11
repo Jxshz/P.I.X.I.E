@@ -195,12 +195,17 @@ def test_tasks_endpoint_aggregates_queue_confirmations_and_supports_retry_cancel
 ):
     monkeypatch.delenv("PIXIE_API_TOKEN", raising=False)
 
-    # Queue one item for offline device
+    # Queue one valid write_binary_file item for offline device
     q_resp = client.post(
         "/api/devices/queue",
         json={
             "device_id": "mac",
-            "message": "Check downloads folder on mac",
+            "action": "write_binary_file",
+            "payload": {
+                "filename": "task_check.txt",
+                "destination_dir": "Downloads",
+                "content_base64": base64.b64encode(b"check downloads").decode("ascii"),
+            },
             "summary": "Check downloads on mac",
         },
     )

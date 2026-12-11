@@ -28,6 +28,10 @@ def _download_signing_secret() -> bytes:
     )
     if configured:
         return configured.encode("utf-8")
+    if os.getenv("RENDER", "").strip():
+        raise RuntimeError(
+            "PIXIE_UNLOCK_SECRET or PIXIE_API_TOKEN must be configured when RENDER is set."
+        )
     return _PROCESS_DOWNLOAD_SECRET
 
 
@@ -156,9 +160,11 @@ class TransferStore:
         if time.time() > exp_ts:
             return False
         msg = f"{transfer_id}.{exp_str}".encode()
-        expected_sig = hmac.new(
-            _download_signing_secret(), msg, hashlib.sha256
-        ).hexdigest()
+        try:
+            secret = _download_signing_secret()
+        except RuntimeError:
+            return False
+        expected_sig = hmac.new(secret, msg, hashlib.sha256).hexdigest()
         return hmac.compare_digest(provided_sig, expected_sig)
 
     def build_attachment_payload(self, record: TransferRecord) -> dict[str, Any]:

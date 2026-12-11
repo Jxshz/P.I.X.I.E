@@ -350,7 +350,7 @@ async def test_agent_auto_recovers_once_from_tool_use_failed(
     assert agent.client.chat.completions.create.call_count == 3
 
     retry_call_kwargs = agent.client.chat.completions.create.call_args_list[1].kwargs
-    assert retry_call_kwargs["model"] == "llama-3.3-70b-versatile"
+    assert retry_call_kwargs["model"] == "llama-3.1-8b-instant"
     assert retry_call_kwargs["temperature"] == 0.0
     assert any(
         "tool_use_failed" in str(m.get("content", ""))
@@ -430,7 +430,7 @@ async def test_provider_auto_falls_back_on_groq_429_and_tpm_errors(tmp_path):
         assert comp.choices[0].message.content == "Fallback succeeded"
         assert client.chat.completions.create.call_count == 2
         assert client.chat.completions.create.call_args_list[0].kwargs["model"] == "openai/gpt-oss-120b"
-        assert client.chat.completions.create.call_args_list[1].kwargs["model"] == "llama-3.3-70b-versatile"
+        assert client.chat.completions.create.call_args_list[1].kwargs["model"] == "llama-3.1-8b-instant"
         assert gov.get_status()["governor_status"] == "OPTIMAL"
         assert store.get_daily_history(days=1)["days"][0]["rate_limit_blocks"] == 0
 
@@ -446,7 +446,7 @@ async def test_provider_auto_falls_back_on_groq_429_and_tpm_errors(tmp_path):
             client=client,
         )
         assert comp2.choices[0].message.content == "Recovered from 413 TPM"
-        assert client.chat.completions.create.call_args_list[1].kwargs["model"] == "llama-3.3-70b-versatile"
+        assert client.chat.completions.create.call_args_list[1].kwargs["model"] == "llama-3.1-8b-instant"
 
         # When BOTH primary and fallback return 429, raise ProviderRateLimitError
         client.chat.completions.create = AsyncMock(
@@ -514,7 +514,7 @@ async def test_agent_retries_with_fallback_model_on_429_before_rate_limit_error(
     assert "short-term processing limit" not in disp.lower()
     assert agent.client.chat.completions.create.call_count == 4
     assert agent.client.chat.completions.create.call_args_list[0].kwargs["model"] == "openai/gpt-oss-120b"
-    assert agent.client.chat.completions.create.call_args_list[1].kwargs["model"] == "llama-3.3-70b-versatile"
+    assert agent.client.chat.completions.create.call_args_list[1].kwargs["model"] == "llama-3.1-8b-instant"
     assert agent.client.chat.completions.create.call_args_list[2].kwargs["model"] == "openai/gpt-oss-120b"
-    assert agent.client.chat.completions.create.call_args_list[3].kwargs["model"] == "llama-3.3-70b-versatile"
+    assert agent.client.chat.completions.create.call_args_list[3].kwargs["model"] == "llama-3.1-8b-instant"
     assert agent.governor.get_status()["governor_status"] == "OPTIMAL"

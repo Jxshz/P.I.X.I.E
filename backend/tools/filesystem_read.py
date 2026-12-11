@@ -231,10 +231,14 @@ def is_sensitive_path(path: Path) -> bool:
     if name in [
         ".env",
         ".env.local",
+        ".envrc",
+        ".netrc",
         ".gmail_token.json",
         "credentials",
         "credentials.json",
         "secret.txt",
+        "id_rsa",
+        "id_ed25519",
     ]:
         return True
 
@@ -243,6 +247,7 @@ def is_sensitive_path(path: Path) -> bool:
         ".env.*",
         "*credential*",
         "*secret*",
+        "*token*",
         "*.pem",
         "*.key",
         "*.p12",

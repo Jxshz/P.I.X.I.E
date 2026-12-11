@@ -180,10 +180,14 @@ def is_sensitive_path(path: Path) -> bool:
     if name in (
         ".env",
         ".env.local",
+        ".envrc",
+        ".netrc",
         ".gmail_token.json",
         "credentials",
         "credentials.json",
         "secret.txt",
+        "id_rsa",
+        "id_ed25519",
     ):
         return True
 
@@ -191,6 +195,7 @@ def is_sensitive_path(path: Path) -> bool:
         ".env.*",
         "*credential*",
         "*secret*",
+        "*token*",
         "*.pem",
         "*.key",
         "*.p12",
@@ -1017,6 +1022,27 @@ def _sync_clipboard(payload: dict[str, Any], root: Path) -> dict[str, Any]:
         ) from exc
 
 
+CHUNK_TRANSFER_TTL_SECONDS = 900.0
+_TRANSFER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def _prune_stale_chunk_uploads_locked(now: float | None = None) -> None:
+    """Removes abandoned chunk transfer entries and temp files older than 15 minutes."""
+    cutoff = (now if now is not None else time.time()) - CHUNK_TRANSFER_TTL_SECONDS
+    stale_ids = [
+        tid
+        for tid, state in _ACTIVE_CHUNK_UPLOADS.items()
+        if float(state.get("created_at") or 0.0) < cutoff
+    ]
+    for tid in stale_ids:
+        stale_state = _ACTIVE_CHUNK_UPLOADS.pop(tid, None)
+        if stale_state and stale_state.get("temp_path") is not None:
+            try:
+                Path(stale_state["temp_path"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _write_chunk_init(payload: dict[str, Any], root: Path) -> dict[str, Any]:
     raw_filename = str(payload.get("filename", "")).strip()
     safe_filename = Path(raw_filename).name if raw_filename else ""
@@ -1052,13 +1078,27 @@ def _write_chunk_init(payload: dict[str, Any], root: Path) -> dict[str, Any]:
             "invalid_arguments", "A valid 64-char hex sha256 digest is required."
         )
 
-    transfer_id = str(payload.get("transfer_id") or "").strip() or str(uuid.uuid4())
-    staging_dir = Path(tempfile.gettempdir()) / "pixie_worker_chunks"
+    raw_transfer_id = payload.get("transfer_id")
+    if raw_transfer_id is None or not str(raw_transfer_id).strip():
+        transfer_id = str(uuid.uuid4())
+    else:
+        transfer_id = str(raw_transfer_id).strip()
+        if not _TRANSFER_ID_PATTERN.fullmatch(transfer_id):
+            raise DeviceWorkerError(
+                "invalid_arguments",
+                "Invalid transfer_id format.",
+            )
+
+    staging_dir = (Path(tempfile.gettempdir()) / "pixie_worker_chunks").resolve()
     staging_dir.mkdir(parents=True, exist_ok=True)
-    temp_path = staging_dir / f"{transfer_id}.part"
+    temp_path = (staging_dir / f"{transfer_id}.part").resolve()
+    if temp_path.parent != staging_dir:
+        raise DeviceWorkerError("invalid_arguments", "Invalid transfer_id path.")
     temp_path.write_bytes(b"")
 
+    now = time.time()
     with _CHUNK_STATE_LOCK:
+        _prune_stale_chunk_uploads_locked(now)
         _ACTIVE_CHUNK_UPLOADS[transfer_id] = {
             "target": target,
             "temp_path": temp_path,
@@ -1068,7 +1108,7 @@ def _write_chunk_init(payload: dict[str, Any], root: Path) -> dict[str, Any]:
             "chunk_size": chunk_size,
             "expected_sha256": expected_sha256,
             "received": set(),
-            "created_at": time.time(),
+            "created_at": now,
         }
 
     return {
@@ -1084,6 +1124,7 @@ def _write_chunk_part(payload: dict[str, Any], root: Path) -> dict[str, Any]:
     raw_b64 = payload.get("content_base64", "")
 
     with _CHUNK_STATE_LOCK:
+        _prune_stale_chunk_uploads_locked()
         state = _ACTIVE_CHUNK_UPLOADS.get(transfer_id)
     if state is None:
         raise DeviceWorkerError("not_found", f"Unknown chunk transfer '{transfer_id}'.")
@@ -1126,6 +1167,7 @@ def _write_chunk_part(payload: dict[str, Any], root: Path) -> dict[str, Any]:
 def _write_chunk_commit(payload: dict[str, Any], root: Path) -> dict[str, Any]:
     transfer_id = str(payload.get("transfer_id") or "").strip()
     with _CHUNK_STATE_LOCK:
+        _prune_stale_chunk_uploads_locked()
         state = _ACTIVE_CHUNK_UPLOADS.pop(transfer_id, None)
     if state is None:
         raise DeviceWorkerError("not_found", f"Unknown chunk transfer '{transfer_id}'.")

@@ -21,13 +21,36 @@ class TokenGovernor:
     """
 
     def __init__(self):
-        # Load limits from env or use defaults
-        self.rpm_limit = int(os.getenv("GROQ_RPM_LIMIT", "30"))
-        self.tpm_limit = int(os.getenv("GROQ_TPM_LIMIT", "8000"))
-        self.rpd_limit = int(os.getenv("GROQ_RPD_LIMIT", "1000"))
-        self.tpd_limit = int(os.getenv("GROQ_TPD_LIMIT", "200000"))
+        # Load limits from env (supporting generic/Gemini or legacy GROQ_* vars) or defaults
+        self.rpm_limit = int(
+            os.getenv("LLM_RPM_LIMIT")
+            or os.getenv("GEMINI_RPM_LIMIT")
+            or os.getenv("GROQ_RPM_LIMIT")
+            or "30"
+        )
+        self.tpm_limit = int(
+            os.getenv("LLM_TPM_LIMIT")
+            or os.getenv("GEMINI_TPM_LIMIT")
+            or os.getenv("GROQ_TPM_LIMIT")
+            or "8000"
+        )
+        self.rpd_limit = int(
+            os.getenv("LLM_RPD_LIMIT")
+            or os.getenv("GEMINI_RPD_LIMIT")
+            or os.getenv("GROQ_RPD_LIMIT")
+            or "1000"
+        )
+        self.tpd_limit = int(
+            os.getenv("LLM_TPD_LIMIT")
+            or os.getenv("GEMINI_TPD_LIMIT")
+            or os.getenv("GROQ_TPD_LIMIT")
+            or "200000"
+        )
         self.max_completion_tokens = int(
-            os.getenv("GROQ_MAX_COMPLETION_TOKENS", "1024")
+            os.getenv("LLM_MAX_COMPLETION_TOKENS")
+            or os.getenv("GEMINI_MAX_COMPLETION_TOKENS")
+            or os.getenv("GROQ_MAX_COMPLETION_TOKENS")
+            or "1024"
         )
 
         # In-memory tracking

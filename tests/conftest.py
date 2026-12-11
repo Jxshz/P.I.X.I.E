@@ -174,6 +174,8 @@ def isolate_gmail_oauth_for_tests():
     env.pop("GMAIL_CLIENT_SECRET", None)
     env.pop("GMAIL_TOKEN_JSON", None)
     env.pop("PIXIE_API_TOKEN", None)
+    env.pop("PIXIE_HOST", None)
+    env.pop("RENDER", None)
     env.pop("PIXIE_PASSCODE_HASH", None)
     env.pop("PIXIE_PASSCODE", None)
     env.pop("PIXIE_UNLOCK_TTL_MINUTES", None)

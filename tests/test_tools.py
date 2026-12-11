@@ -164,7 +164,8 @@ def test_failing_tool_execution():
     result = registry.execute_tool("dummy_fail", "{}")
     data = json.loads(result)
     assert "error" in data
-    assert "intentional crash" in data["message"].lower()
+    assert "valueerror" in data["message"].lower()
+    assert "intentional crash" not in data["message"].lower()
 
 
 def test_invalid_json_arguments():
