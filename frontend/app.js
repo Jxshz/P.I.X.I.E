@@ -244,17 +244,69 @@ function promptForApiToken(message = 'P.I.X.I.E. API token required:') {
 
 const CHAT_REQUEST_TIMEOUT_MS = 90000;
 
+function isTrustedTokenOrigin(targetUrl) {
+    if (!targetUrl || typeof targetUrl !== 'string') return false;
+    const apiBaseOrigin = normalizeServerUrl(API_BASE);
+    const windowOrigin =
+        typeof window !== 'undefined' &&
+        window.location &&
+        typeof window.location.origin === 'string' &&
+        window.location.origin !== 'null'
+            ? window.location.origin
+            : '';
+    const baseHref = windowOrigin || apiBaseOrigin || 'http://127.0.0.1:8000';
+
+    let targetOrigin = '';
+    if (typeof URL === 'function') {
+        try {
+            const parsed = new URL(targetUrl, baseHref);
+            if (
+                parsed.protocol !== 'http:' &&
+                parsed.protocol !== 'https:' &&
+                parsed.origin !== windowOrigin
+            ) {
+                return false;
+            }
+            targetOrigin = parsed.origin;
+        } catch (_) {
+            return false;
+        }
+    } else if (!targetUrl.includes('://')) {
+        targetOrigin = baseHref;
+    } else {
+        targetOrigin = normalizeServerUrl(targetUrl);
+    }
+
+    if (!targetOrigin) return false;
+    const allowedOrigins = new Set();
+    if (windowOrigin) allowedOrigins.add(windowOrigin);
+    if (apiBaseOrigin) allowedOrigins.add(apiBaseOrigin);
+    return allowedOrigins.has(targetOrigin);
+}
+
 async function apiFetch(url, options = {}, allowPrompt = true) {
     const { timeoutMs = 0, signal: externalSignal, ...fetchOptions } = options || {};
-    const headers = new Headers(fetchOptions.headers || {});
+    const buildHeadersForUrl = (targetUrl, explicitApiToken = null) => {
+        const reqHeaders = new Headers(fetchOptions.headers || {});
+        if (!isTrustedTokenOrigin(targetUrl)) {
+            reqHeaders.delete('Authorization');
+            reqHeaders.delete('X-Pixie-Storage-Unlock');
+            return reqHeaders;
+        }
+        const activeToken =
+            explicitApiToken !== null ? explicitApiToken : getStoredApiToken();
+        if (activeToken && !reqHeaders.has('Authorization')) {
+            reqHeaders.set('Authorization', `Bearer ${activeToken}`);
+        }
+        const storageUnlockToken = getStoredStorageUnlockToken();
+        if (storageUnlockToken && !reqHeaders.has('X-Pixie-Storage-Unlock')) {
+            reqHeaders.set('X-Pixie-Storage-Unlock', storageUnlockToken);
+        }
+        return reqHeaders;
+    };
+
     const token = getStoredApiToken();
-    if (token && !headers.has('Authorization')) {
-        headers.set('Authorization', `Bearer ${token}`);
-    }
-    const storageUnlockToken = getStoredStorageUnlockToken();
-    if (storageUnlockToken && !headers.has('X-Pixie-Storage-Unlock')) {
-        headers.set('X-Pixie-Storage-Unlock', storageUnlockToken);
-    }
+    const headers = buildHeadersForUrl(url);
 
     const doTimedFetch = async (targetUrl, reqHeaders) => {
         const hasTimeout = Number(timeoutMs) > 0 && typeof AbortController === 'function';
@@ -298,10 +350,23 @@ async function apiFetch(url, options = {}, allowPrompt = true) {
             throw networkErr;
         }
         activeUrl = rewriteUrlBase(activeUrl, nextBase);
-        response = await doTimedFetch(activeUrl, headers);
+        const retryHeaders = buildHeadersForUrl(activeUrl);
+        if (normalizeServerUrl(activeUrl) === normalizeServerUrl(nextBase)) {
+            if (token && !retryHeaders.has('Authorization')) {
+                retryHeaders.set('Authorization', `Bearer ${token}`);
+            }
+            const storageUnlockToken = getStoredStorageUnlockToken();
+            if (storageUnlockToken && !retryHeaders.has('X-Pixie-Storage-Unlock')) {
+                retryHeaders.set('X-Pixie-Storage-Unlock', storageUnlockToken);
+            }
+        }
+        response = await doTimedFetch(activeUrl, retryHeaders);
     }
 
     if (response.status === 401) {
+        if (!isTrustedTokenOrigin(activeUrl)) {
+            return response;
+        }
         const wwwAuth = (response.headers.get('www-authenticate') || '').toLowerCase();
         if (wwwAuth.includes('pixie-storage-unlock')) {
             return response;
@@ -312,13 +377,10 @@ async function apiFetch(url, options = {}, allowPrompt = true) {
             }
             const newToken = await promptForApiToken('P.I.X.I.E. API token required:');
             if (newToken) {
-                const retryHeaders = new Headers(fetchOptions.headers || {});
-                retryHeaders.set('Authorization', `Bearer ${newToken}`);
-                const latestStorageToken = getStoredStorageUnlockToken();
-                if (latestStorageToken && !retryHeaders.has('X-Pixie-Storage-Unlock')) {
-                    retryHeaders.set('X-Pixie-Storage-Unlock', latestStorageToken);
-                }
-                return await doTimedFetch(activeUrl, retryHeaders);
+                return await doTimedFetch(
+                    activeUrl,
+                    buildHeadersForUrl(activeUrl, newToken)
+                );
             }
         }
     }
