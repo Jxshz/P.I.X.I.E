@@ -44,10 +44,24 @@ _TPM_WORD_PATTERN = re.compile(r"\btpm\b", re.IGNORECASE)
 _JSON_FENCE_PATTERN = re.compile(
     r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE
 )
+_THOUGHT_BLOCK_PATTERN = re.compile(
+    r"<thought\b[^>]*>.*?</thought>", re.IGNORECASE | re.DOTALL
+)
+_THOUGHT_UNCLOSED_PATTERN = re.compile(
+    r"<thought\b[^>]*>.*$", re.IGNORECASE | re.DOTALL
+)
+_CHANNEL_THOUGHT_BLOCK_PATTERN = re.compile(
+    r"<\|channel>thought\b.*?<channel\|>", re.IGNORECASE | re.DOTALL
+)
+_CHANNEL_THOUGHT_UNCLOSED_PATTERN = re.compile(
+    r"<\|channel>thought\b.*$", re.IGNORECASE | re.DOTALL
+)
+_STRAY_REASONING_MARKERS_PATTERN = re.compile(
+    r"</thought>|<channel\|>", re.IGNORECASE
+)
 _GROQ_VENDOR_FIELDS = frozenset(
     {
         "max_completion_tokens",
-        "reasoning_effort",
         "reasoning_format",
         "compound_custom",
         "service_tier",
@@ -587,23 +601,75 @@ def _is_unsupported_param_400(exc: Exception) -> tuple[bool, set[str]]:
         return False, set()
     msg = f"{details.get('message') or ''} {details.get('body') or ''}".lower()
     strip_fields: set[str] = set()
-    for candidate in ("response_format", "tool_choice", "tools"):
-        if candidate in msg and any(
-            hint in msg
-            for hint in (
-                "unsupported",
-                "not supported",
-                "unknown",
-                "invalid",
-                "unrecognized",
-                "cannot find field",
-                "json mode",
+    for candidate in ("reasoning_effort", "response_format", "tool_choice", "tools"):
+        if candidate in msg and (
+            candidate == "reasoning_effort"
+            or any(
+                hint in msg
+                for hint in (
+                    "unsupported",
+                    "not supported",
+                    "not enabled",
+                    "unknown",
+                    "invalid",
+                    "unrecognized",
+                    "cannot find field",
+                    "extra inputs",
+                    "json mode",
+                )
             )
         ):
             strip_fields.add(candidate)
     if "json mode" in msg or "json_object" in msg:
         strip_fields.add("response_format")
     return bool(strip_fields), strip_fields
+
+
+def contains_reasoning_blocks(text: str | None) -> bool:
+    """Returns True if text contains any Gemma/Gemini reasoning tags or markers."""
+    if not text or not isinstance(text, str):
+        return False
+    return bool(
+        _THOUGHT_BLOCK_PATTERN.search(text)
+        or _CHANNEL_THOUGHT_BLOCK_PATTERN.search(text)
+        or _THOUGHT_UNCLOSED_PATTERN.search(text)
+        or _CHANNEL_THOUGHT_UNCLOSED_PATTERN.search(text)
+        or _STRAY_REASONING_MARKERS_PATTERN.search(text)
+    )
+
+
+def strip_reasoning_blocks(text: str | None) -> str:
+    """
+    Removes internal Gemma/Gemini reasoning blocks (<thought>...</thought>, unclosed
+    trailing <thought>..., and <|channel>thought...<channel|> markers) and trims whitespace
+    when reasoning blocks were stripped.
+    """
+    if not text or not isinstance(text, str):
+        return ""
+    if not contains_reasoning_blocks(text):
+        return text if text.strip() else ""
+    cleaned = _THOUGHT_BLOCK_PATTERN.sub("", text)
+    cleaned = _CHANNEL_THOUGHT_BLOCK_PATTERN.sub("", cleaned)
+    cleaned = _THOUGHT_UNCLOSED_PATTERN.sub("", cleaned)
+    cleaned = _CHANNEL_THOUGHT_UNCLOSED_PATTERN.sub("", cleaned)
+    cleaned = _STRAY_REASONING_MARKERS_PATTERN.sub("", cleaned)
+    return cleaned.strip()
+
+
+def _sanitize_completion_reasoning(completion: Any) -> None:
+    """Strips internal reasoning blocks from completion message content in place."""
+    choices = getattr(completion, "choices", None)
+    if not isinstance(choices, list):
+        return
+    for choice in choices:
+        msg = getattr(choice, "message", None)
+        content = getattr(msg, "content", None) if msg is not None else None
+        if isinstance(content, str) and contains_reasoning_blocks(content):
+            cleaned = strip_reasoning_blocks(content)
+            try:
+                msg.content = cleaned
+            except (AttributeError, TypeError):
+                pass
 
 
 def _sanitize_openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -636,6 +702,7 @@ def _build_openai_payload(
     tools: list[dict[str, Any]] | None = None,
     tool_choice: str | dict[str, Any] | None = None,
     response_format: dict[str, Any] | None = None,
+    reasoning_effort: str | None = None,
     extra_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Constructs a clean OpenAI-compatible payload stripping vendor-specific fields."""
@@ -651,6 +718,8 @@ def _build_openai_payload(
         payload["tool_choice"] = tool_choice if tool_choice is not None else "auto"
     if response_format is not None:
         payload["response_format"] = response_format
+    if reasoning_effort is not None:
+        payload["reasoning_effort"] = reasoning_effort
     if extra_kwargs:
         for key, value in extra_kwargs.items():
             if key not in _GROQ_VENDOR_FIELDS and key not in payload and value is not None:
@@ -890,14 +959,20 @@ class LLMProvider:
 
         current_payload = dict(payload)
         resp = await asyncio.wait_for(_post(current_payload), timeout=self.timeout)
-        if resp.status_code == 400:
+        for _ in range(3):
+            if resp.status_code != 400:
+                break
             err_exc = self._build_google_status_error(resp, current_payload.get("model"))
             should_strip, fields_to_strip = _is_unsupported_param_400(err_exc)
-            if should_strip:
-                stripped = {
-                    k: v for k, v in current_payload.items() if k not in fields_to_strip
-                }
-                resp = await asyncio.wait_for(_post(stripped), timeout=self.timeout)
+            if not should_strip:
+                break
+            next_payload = {
+                k: v for k, v in current_payload.items() if k not in fields_to_strip
+            }
+            if len(next_payload) == len(current_payload):
+                break
+            current_payload = next_payload
+            resp = await asyncio.wait_for(_post(current_payload), timeout=self.timeout)
 
         if resp.status_code >= 400:
             raise self._build_google_status_error(resp, current_payload.get("model"))
@@ -921,18 +996,22 @@ class LLMProvider:
         current_payload = dict(payload)
         with httpx.Client(timeout=self.timeout) as http_client:
             resp = http_client.post(url, headers=headers, json=current_payload)
-            if resp.status_code == 400:
+            for _ in range(3):
+                if resp.status_code != 400:
+                    break
                 err_exc = self._build_google_status_error(
                     resp, current_payload.get("model")
                 )
                 should_strip, fields_to_strip = _is_unsupported_param_400(err_exc)
-                if should_strip:
-                    stripped = {
-                        k: v
-                        for k, v in current_payload.items()
-                        if k not in fields_to_strip
-                    }
-                    resp = http_client.post(url, headers=headers, json=stripped)
+                if not should_strip:
+                    break
+                next_payload = {
+                    k: v for k, v in current_payload.items() if k not in fields_to_strip
+                }
+                if len(next_payload) == len(current_payload):
+                    break
+                current_payload = next_payload
+                resp = http_client.post(url, headers=headers, json=current_payload)
 
         if resp.status_code >= 400:
             raise self._build_google_status_error(resp, current_payload.get("model"))
@@ -1127,6 +1206,7 @@ class LLMProvider:
                         max_tokens=resolved_max_tokens,
                         tools=tools,
                         tool_choice=tool_choice,
+                        reasoning_effort="minimal",
                     )
                     completion = await self._call_google_async(payload)
                 else:
@@ -1145,6 +1225,7 @@ class LLMProvider:
                     coro = active_client.chat.completions.create(**groq_kwargs)
                     completion = await asyncio.wait_for(coro, timeout=self.timeout)
 
+                _sanitize_completion_reasoning(completion)
                 self._record_success_usage(
                     gov, store, reservation, route_provider, route_model, completion
                 )
@@ -1240,6 +1321,7 @@ class LLMProvider:
                         temperature=temperature,
                         max_tokens=max_completion_tokens,
                         response_format={"type": "json_object"},
+                        reasoning_effort="minimal",
                     )
                     completion = self._call_google_sync(payload)
                 else:
@@ -1255,11 +1337,17 @@ class LLMProvider:
                         temperature=temperature,
                     )
 
+                _sanitize_completion_reasoning(completion)
                 self._record_success_usage(
                     gov, store, reservation, route_provider, route_model, completion
                 )
                 response_text = completion.choices[0].message.content
-                return _parse_json_object_text(response_text or "")
+                cleaned_json_text = (
+                    strip_reasoning_blocks(response_text)
+                    if contains_reasoning_blocks(response_text)
+                    else (response_text or "")
+                )
+                return _parse_json_object_text(cleaned_json_text)
             except json.JSONDecodeError:
                 raise
             except Exception as exc:

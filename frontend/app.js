@@ -1480,9 +1480,25 @@ function parseRawToolPayload(text) {
     return null;
 }
 
+function stripReasoningBlocks(text) {
+    if (typeof text !== 'string') return '';
+    return text
+        .replace(/<thought\b[^>]*>[\s\S]*?<\/thought>/gi, '')
+        .replace(/<thought\b[^>]*>[\s\S]*$/gi, '')
+        .replace(/<\|channel>thought\b[\s\S]*?<channel\|>/gi, '')
+        .replace(/<\|channel>thought\b[\s\S]*$/gi, '')
+        .replace(/<\/thought>|<channel\|>/gi, '')
+        .trim();
+}
+
 function sanitizeAssistantText(text) {
     if (typeof text !== 'string') return '';
-    const trimmed = text.trim();
+    const hasReasoning =
+        /<thought\b/i.test(text) ||
+        /<\|channel>thought\b/i.test(text) ||
+        /<\/thought>|<channel\|>/i.test(text);
+    const baseText = hasReasoning ? stripReasoningBlocks(text) : text;
+    const trimmed = baseText.trim();
     if (!trimmed) return '';
     if (trimmed.startsWith('[PENDING_') && trimmed.endsWith(']')) {
         return '';
@@ -1507,7 +1523,7 @@ function sanitizeAssistantText(text) {
         }
         return '';
     }
-    return text;
+    return baseText;
 }
 
 function formatAttachmentBytes(sizeBytes) {
@@ -1934,7 +1950,7 @@ let speechQueueGeneration = 0;
 let interruptIdleTimer = null;
 
 function formatTextForSpeech(rawText) {
-    let spoken = sanitizeAssistantText(rawText);
+    let spoken = stripReasoningBlocks(sanitizeAssistantText(rawText));
     if (!spoken || !spoken.trim()) return '';
 
     spoken = spoken.replace(/P\.I\.X\.I\.E\./gi, 'Pixie');

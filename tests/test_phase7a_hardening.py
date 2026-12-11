@@ -323,27 +323,30 @@ def test_sensitive_paths_tool_exception_sanitization_and_fallback_model():
 def test_security_events_audited_and_daily_briefing_ist_timezone(monkeypatch):
     monkeypatch.setenv("PIXIE_API_TOKEN", "audit-token-123")
     monkeypatch.setenv("PIXIE_PASSCODE_HASH", hash_passcode("1122"))
+    reset_passcode_state()
     reset_kill_switch()
-
-    # Trigger 401 auth rejection, failed unlock, and kill switch toggle
-    assert client.get("/status").status_code == 401
-    assert (
-        client.post(
-            "/api/storage/unlock",
-            json={"passcode": "0000"},
-            headers={"Authorization": "Bearer audit-token-123"},
-        ).status_code
-        == 401
-    )
-    assert (
-        client.post(
-            "/api/kill-switch",
-            json={"action": "halt"},
-            headers={"Authorization": "Bearer audit-token-123"},
-        ).status_code
-        == 200
-    )
-    reset_kill_switch()
+    try:
+        # Trigger 401 auth rejection, failed unlock, and kill switch toggle
+        assert client.get("/status").status_code == 401
+        assert (
+            client.post(
+                "/api/storage/unlock",
+                json={"passcode": "0000"},
+                headers={"Authorization": "Bearer audit-token-123"},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/api/kill-switch",
+                json={"action": "halt"},
+                headers={"Authorization": "Bearer audit-token-123"},
+            ).status_code
+            == 200
+        )
+    finally:
+        reset_kill_switch()
+        reset_passcode_state()
 
     events = main_module._get_security_audit_store().list_recent_events(limit=25)
     event_types = {ev["event_type"] for ev in events}

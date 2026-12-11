@@ -14,6 +14,7 @@ from backend.llm.provider import (
     bind_shared_governance,
     build_chat_completions_url,
     build_route_chain,
+    contains_reasoning_blocks,
     extract_groq_error_details,
     get_configured_primary_model,
     get_configured_primary_provider,
@@ -32,6 +33,7 @@ from backend.llm.provider import (
     is_tool_use_failed_error,
     resolve_fallback_model,
     resolve_tool_use_fallback_model,
+    strip_reasoning_blocks,
     unbind_shared_governance,
 )
 
@@ -51,6 +53,7 @@ __all__ = [
     "bind_shared_governance",
     "build_chat_completions_url",
     "build_route_chain",
+    "contains_reasoning_blocks",
     "extract_groq_error_details",
     "get_configured_primary_model",
     "get_configured_primary_provider",
@@ -69,5 +72,6 @@ __all__ = [
     "is_tool_use_failed_error",
     "resolve_fallback_model",
     "resolve_tool_use_fallback_model",
+    "strip_reasoning_blocks",
     "unbind_shared_governance",
 ]

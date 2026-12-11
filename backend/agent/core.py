@@ -28,6 +28,7 @@ from backend.llm import (
     LLMProvider,
     ProviderAPIStatusError,
     ProviderRateLimitError,
+    contains_reasoning_blocks,
     get_configured_primary_model,
     get_configured_primary_provider,
     get_groq_sdk_base_url,
@@ -36,6 +37,7 @@ from backend.llm import (
     is_tool_use_failed_error,
     resolve_fallback_model,
     resolve_tool_use_fallback_model,
+    strip_reasoning_blocks,
 )
 from backend.llm.provider import extract_retry_after_seconds
 from backend.memory import (
@@ -306,10 +308,15 @@ def _is_generic_greeting_reply(text: str | None) -> bool:
 
 def sanitize_assistant_response(raw_text: str | None) -> str:
     """
-    Ensures final assistant display text never leaks raw tool JSON payloads
-    such as {"status": "error", ...} or intermediate tool_result/tool_output dicts.
+    Ensures final assistant display text never leaks internal reasoning blocks,
+    raw tool JSON payloads, or intermediate tool_result/tool_output dicts.
     """
-    text = (raw_text or "").strip()
+    source_text = (
+        strip_reasoning_blocks(raw_text)
+        if contains_reasoning_blocks(raw_text)
+        else (raw_text or "")
+    )
+    text = source_text.strip()
     if not text:
         return ""
 
@@ -338,7 +345,7 @@ def sanitize_assistant_response(raw_text: str | None) -> str:
                 return "I ran into an issue completing that action. Please try again."
             return "Action completed."
 
-    return raw_text or ""
+    return source_text
 
 
 @dataclass
@@ -1767,10 +1774,23 @@ class AgentCore:
                             None,
                         )
 
+                raw_msg_content = message.content
+                cleaned_msg_content = (
+                    strip_reasoning_blocks(raw_msg_content)
+                    if isinstance(raw_msg_content, str)
+                    and contains_reasoning_blocks(raw_msg_content)
+                    else raw_msg_content
+                )
+                persisted_content = (
+                    sanitize_assistant_response(cleaned_msg_content or "")
+                    if not message.tool_calls
+                    else cleaned_msg_content
+                )
+
                 # Construct dictionary for history safely
                 assistant_msg = {"role": "assistant"}
-                if message.content is not None:
-                    assistant_msg["content"] = message.content
+                if persisted_content is not None:
+                    assistant_msg["content"] = persisted_content
 
                 if message.tool_calls:
                     assistant_msg["tool_calls"] = [
@@ -1799,7 +1819,7 @@ class AgentCore:
 
                 # If there are no tool calls, the model has given its final response
                 if not message.tool_calls:
-                    content = sanitize_assistant_response(message.content or "")
+                    content = persisted_content or ""
                     display_response = format_display_response(content)
                     spoken_response = generate_spoken_response(content)
                     return display_response, spoken_response, None

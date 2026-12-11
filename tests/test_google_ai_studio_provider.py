@@ -15,6 +15,7 @@ from backend.llm import (
     LLMProvider,
     build_chat_completions_url,
     build_route_chain,
+    strip_reasoning_blocks,
 )
 from backend.storage.session_store import SessionStore
 from backend.storage.usage_store import UsageStore
@@ -450,3 +451,149 @@ async def test_agent_core_works_with_gemini_key_only(monkeypatch):
     assert action is None
     assert "All systems nominal, Sir." in disp
     assert spoken
+
+
+def test_strip_reasoning_blocks_removes_thought_and_channel_markers():
+    assert (
+        strip_reasoning_blocks(
+            "<thought>Plan: greet user.\nStep 2.</thought>\n\nGood afternoon, Sir."
+        )
+        == "Good afternoon, Sir."
+    )
+    assert (
+        strip_reasoning_blocks(
+            "<|channel>thought\nLet me verify...\n<channel|>All systems are ready."
+        )
+        == "All systems are ready."
+    )
+    assert (
+        strip_reasoning_blocks("Final answer.<thought>unclosed trailing thought")
+        == "Final answer."
+    )
+    assert strip_reasoning_blocks("<thought>only internal thinking") == ""
+
+
+@pytest.mark.asyncio
+async def test_achat_completion_strips_thought_and_sends_minimal_reasoning_effort(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("PIXIE_PRIMARY_MODEL", raising=False)
+
+    seen_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if "reasoning_effort" in body and len(seen_payloads) == 1:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "Unknown name 'reasoning_effort'"}},
+            )
+        return httpx.Response(
+            200,
+            json=_openai_json_response(
+                "<thought>Thinking silently...\nChecking facts.</thought>\nHello, Sir!",
+                model=body["model"],
+            ),
+        )
+
+    gov = TokenGovernor()
+    store = UsageStore(db_path=str(tmp_path / "usage.db"))
+    try:
+        provider = LLMProvider(governor=gov, usage_store=store, timeout=5.0)
+        with patch(
+            "backend.llm.provider.httpx.AsyncClient",
+            side_effect=_make_mock_async_http_client(handler),
+        ):
+            comp = await provider.achat_completion(
+                messages=[{"role": "user", "content": "Say hello"}]
+            )
+
+        assert seen_payloads[0]["reasoning_effort"] == "minimal"
+        assert "reasoning_effort" not in seen_payloads[1]
+        assert comp.choices[0].message.content == "Hello, Sir!"
+    finally:
+        store.close()
+
+
+def test_chat_json_strips_thought_tags_before_parsing(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("PIXIE_PRIMARY_MODEL", raising=False)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json=_openai_json_response(
+                '<|channel>thought\nFormatting JSON.<channel|>\n<thought>ok</thought>{"status": "ok", "count": 2}',
+                model=body["model"],
+            ),
+        )
+
+    gov = TokenGovernor()
+    store = UsageStore(db_path=str(tmp_path / "usage.db"))
+    try:
+        provider = LLMProvider(governor=gov, usage_store=store, timeout=5.0)
+        with patch(
+            "backend.llm.provider.httpx.Client",
+            side_effect=_make_mock_sync_http_client(handler),
+        ):
+            parsed = provider.chat_json(
+                system_prompt="Return JSON",
+                user_content="Summarize",
+            )
+        assert parsed == {"status": "ok", "count": 2}
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_core_strips_thought_tags_from_reply_and_persisted_history(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("PIXIE_PRIMARY_MODEL", raising=False)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json=_openai_json_response(
+                "<thought>Internal chain of thought that must stay hidden.</thought>\n"
+                "Your schedule is clear this afternoon, Sir.",
+                model=body["model"],
+            ),
+        )
+
+    session_store = SessionStore(str(tmp_path / "sessions.db"))
+    agent = AgentCore(session_store=session_store, enable_memory=False)
+    try:
+        with patch(
+            "backend.llm.provider.httpx.AsyncClient",
+            side_effect=_make_mock_async_http_client(handler),
+        ):
+            disp, spoken, action = await agent.process_intent("Check my afternoon")
+
+        assert action is None
+        assert "Internal chain of thought" not in disp
+        assert "Internal chain of thought" not in spoken
+        assert "<thought>" not in disp
+        assert "<thought>" not in spoken
+        assert "Your schedule is clear this afternoon, Sir." in disp
+        assert "Your schedule is clear this afternoon" in spoken
+
+        persisted = session_store.get_messages(agent.session_id)
+        assistant_msgs = [m for m in persisted if m["role"] == "assistant"]
+        assert len(assistant_msgs) == 1
+        assert "<thought>" not in assistant_msgs[0]["content"]
+        assert "Internal chain of thought" not in assistant_msgs[0]["content"]
+        assert (
+            assistant_msgs[0]["content"]
+            == "Your schedule is clear this afternoon, Sir."
+        )
+    finally:
+        session_store.close()
