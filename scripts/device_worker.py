@@ -67,7 +67,14 @@ _MAC_APP_ALIAS_MAP: dict[str, str] = {
     "chrome": "Google Chrome",
 }
 _MAC_ONLY_ACTIONS = frozenset(
-    {"open_app", "media_and_volume", "run_shortcut", "capture_screen"}
+    {
+        "open_app",
+        "media_and_volume",
+        "run_shortcut",
+        "capture_screen",
+        "list_events",
+        "list_reminders",
+    }
 )
 
 _ANDROID_ROOT_PREFIXES = (
@@ -1455,6 +1462,148 @@ def _capture_screen(payload: dict[str, Any], root: Path) -> dict[str, Any]:
         tmp_path.unlink(missing_ok=True)
 
 
+_JXA_DATE_HELPER = """
+function toLocalISOString(date) {
+    if (!date) return null;
+    var tzo = -date.getTimezoneOffset(),
+        dif = tzo >= 0 ? '+' : '-',
+        pad = function(num) { return (num < 10 ? '0' : '') + num; };
+    return date.getFullYear() +
+        '-' + pad(date.getMonth() + 1) +
+        '-' + pad(date.getDate()) +
+        'T' + pad(date.getHours()) +
+        ':' + pad(date.getMinutes()) +
+        ':' + pad(date.getSeconds()) +
+        dif + pad(Math.floor(Math.abs(tzo) / 60)) +
+        ':' + pad(Math.abs(tzo) % 60);
+}
+"""
+
+
+def _run_macos_jxa(script: str, *, domain: str) -> Any:
+    """Runs a read-only macOS JXA script via osascript and returns parsed JSON."""
+    wrapped_script = f"""
+    function run() {{
+        try {{
+            {script}
+        }} catch(err) {{
+            return JSON.stringify({{error: err.message || err.toString()}});
+        }}
+    }}
+    """
+    try:
+        res = subprocess.run(
+            ["osascript", "-l", "JavaScript", "-e", wrapped_script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise DeviceWorkerError("timeout", "macOS integration timed out.") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DeviceWorkerError(
+            f"{domain}_integration_error",
+            "macOS integration failed (underlying details scrubbed for privacy).",
+        ) from exc
+
+    if res.returncode != 0:
+        raise DeviceWorkerError(
+            f"{domain}_integration_error",
+            "macOS integration failed (underlying details scrubbed for privacy).",
+        )
+
+    output = (res.stdout or "").strip()
+    if not output:
+        return []
+    try:
+        parsed = json.loads(output)
+    except json.JSONDecodeError as exc:
+        raise DeviceWorkerError(
+            f"{domain}_parse_error",
+            f"Failed to parse macOS {domain} output (content scrubbed).",
+        ) from exc
+
+    if isinstance(parsed, dict) and "error" in parsed:
+        raise DeviceWorkerError(
+            f"{domain}_error",
+            f"{domain.capitalize()} operation failed (details scrubbed).",
+        )
+    return parsed
+
+
+def _list_events(payload: dict[str, Any], root: Path) -> list[dict[str, Any]]:
+    days_ahead = _coerce_int(payload.get("days_ahead"), default=7)
+    if days_ahead is None or days_ahead < 1 or days_ahead > 365:
+        raise DeviceWorkerError(
+            "invalid_arguments", "days_ahead must be between 1 and 365."
+        )
+    script = f"""
+    {_JXA_DATE_HELPER}
+    var app = Application('Calendar');
+    var now = new Date();
+    var endDate = new Date(now.getTime() + {days_ahead} * 24 * 60 * 60 * 1000);
+    var allEvents = [];
+    var calendars = app.calendars();
+    for (var i = 0; i < calendars.length; i++) {{
+        var cal = calendars[i];
+        var evts = cal.events.whose({{
+            _and: [
+                {{ startDate: {{ '>=': now }} }},
+                {{ startDate: {{ '<=': endDate }} }}
+            ]
+        }})();
+        for (var j = 0; j < evts.length; j++) {{
+            var ev = evts[j];
+            allEvents.push({{
+                id: ev.id(),
+                title: ev.summary(),
+                start: toLocalISOString(ev.startDate()),
+                end: toLocalISOString(ev.endDate()),
+                location: ev.location() || "",
+                calendar: cal.name()
+            }});
+        }}
+    }}
+    return JSON.stringify(allEvents);
+    """
+    result = _run_macos_jxa(script, domain="calendar")
+    return result if isinstance(result, list) else []
+
+
+def _list_reminders(payload: dict[str, Any], root: Path) -> list[dict[str, Any]]:
+    script = """
+    var app = Application('Reminders');
+    var allReminders = [];
+    var lists = app.lists();
+    for (var i = 0; i < lists.length; i++) {
+        var list = lists[i];
+        var rems = list.reminders();
+        for (var j = 0; j < rems.length; j++) {
+            var r = rems[j];
+            if (!r.completed()) {
+                var due = r.dueDate();
+                var p = r.priority();
+                var prioStr = null;
+                if (p >= 1 && p <= 4) prioStr = "HIGH";
+                else if (p >= 5 && p <= 8) prioStr = "MEDIUM";
+                else if (p === 9) prioStr = "LOW";
+                allReminders.push({
+                    id: r.id(),
+                    title: r.name(),
+                    due_date: due ? due.toISOString() : null,
+                    priority: prioStr,
+                    notes: r.body() || "",
+                    list: list.name()
+                });
+            }
+        }
+    }
+    return JSON.stringify(allReminders);
+    """
+    result = _run_macos_jxa(script, domain="reminders")
+    return result if isinstance(result, list) else []
+
+
 _ACTION_HANDLERS = {
     "list_directory": _list_directory,
     "get_file_metadata": _get_file_metadata,
@@ -1478,6 +1627,8 @@ _ACTION_HANDLERS = {
     "media_and_volume": _media_and_volume,
     "run_shortcut": _run_shortcut,
     "capture_screen": _capture_screen,
+    "list_events": _list_events,
+    "list_reminders": _list_reminders,
 }
 
 

@@ -1,8 +1,14 @@
 import json
+import platform
 import subprocess
 from enum import Enum
 from typing import Any
 
+from backend.devices.relay import (
+    DEFAULT_RELAY_TIMEOUT_SECONDS,
+    DeviceRelayError,
+    device_relay,
+)
 from backend.tools.base import BaseTool
 from backend.tools.execution import ActionExecutionError, ExecutionContext
 from backend.tools.permissions import PermissionLevel
@@ -161,6 +167,11 @@ def _run_jxa(script: str) -> Any:
                     "reminders_error", "Reminders operation failed (details scrubbed)."
                 )
         return parsed
+    except FileNotFoundError:
+        raise ActionExecutionError(
+            "reminders_integration_error",
+            "macOS Reminders integration is unavailable on this host.",
+        )
     except subprocess.TimeoutExpired:
         raise ActionExecutionError("timeout", "macOS integration timed out.")
     except json.JSONDecodeError:
@@ -188,6 +199,26 @@ class ListRemindersTool(BaseTool):
         return PermissionLevel.SAFE
 
     def execute(self, context: ExecutionContext, **kwargs) -> Any:
+        if (
+            platform.system().lower() != "darwin"
+            and device_relay.get_connection("mac") is not None
+        ):
+            try:
+                relayed = device_relay.send_request_sync(
+                    "mac",
+                    "list_reminders",
+                    {},
+                    timeout_seconds=DEFAULT_RELAY_TIMEOUT_SECONDS,
+                )
+                return relayed if isinstance(relayed, list) else []
+            except DeviceRelayError as exc:
+                if exc.code not in (
+                    "device_offline",
+                    "unsupported_action",
+                    "unsupported_platform",
+                ):
+                    raise ActionExecutionError(exc.code, exc.message) from exc
+
         script = """
         var app = Application('Reminders');
         var allReminders = [];

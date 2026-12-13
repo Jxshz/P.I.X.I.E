@@ -870,6 +870,7 @@ class LLMProvider:
         self._route_lock = threading.Lock()
         self._last_active_provider: str | None = None
         self._last_active_model: str | None = None
+        self._api_errors: int = 0
 
     def _resolve_governor(self, override: TokenGovernor | None = None) -> TokenGovernor:
         if override is not None:
@@ -903,6 +904,7 @@ class LLMProvider:
         with self._route_lock:
             active_provider = self._last_active_provider or configured_provider
             active_model = self._last_active_model or configured_model
+            api_errors = self._api_errors
 
         fallback_models = [
             m for (p, m) in routes if not (p == active_provider and m == active_model)
@@ -917,7 +919,17 @@ class LLMProvider:
             "active_model": active_model,
             "fallback_model": fallback_model,
             "fallback_models": fallback_models,
+            "api_errors": api_errors,
         }
+
+    def _record_api_error(self, usage_store: UsageStore, model_name: str) -> None:
+        with self._route_lock:
+            self._api_errors += 1
+        if hasattr(usage_store, "record_api_error"):
+            try:
+                usage_store.record_api_error(model_name)
+            except Exception:
+                pass
 
     def _record_success_usage(
         self,
@@ -1232,6 +1244,8 @@ class LLMProvider:
                 return completion
             except Exception as exc:
                 _log_bad_request(exc, route_model)
+                if not is_rate_limit_or_tpm_error(exc):
+                    self._record_api_error(store, route_model)
                 action, delay = self._decide_failure_action(
                     exc,
                     route_provider=route_provider,
@@ -1352,6 +1366,8 @@ class LLMProvider:
                 raise
             except Exception as exc:
                 _log_bad_request(exc, route_model)
+                if not is_rate_limit_or_tpm_error(exc):
+                    self._record_api_error(store, route_model)
                 action, delay = self._decide_failure_action(
                     exc,
                     route_provider=route_provider,

@@ -137,10 +137,17 @@ def isolate_databases_and_session_manager(tmp_path):
     device_relay.reset()
     reset_kill_switch()
     reset_passcode_state()
+    if main_mod is not None and hasattr(main_mod, "reset_endpoint_rate_limiter"):
+        main_mod.reset_endpoint_rate_limiter()
     yield iso_dir
     device_relay.reset()
     reset_kill_switch()
     reset_passcode_state()
+    main_mod_cleanup = sys.modules.get("backend.main")
+    if main_mod_cleanup is not None and hasattr(
+        main_mod_cleanup, "reset_endpoint_rate_limiter"
+    ):
+        main_mod_cleanup.reset_endpoint_rate_limiter()
 
     if created_sm is not None:
         try:

@@ -1,8 +1,10 @@
 import logging
 import os
-import sqlite3
 import threading
 import time
+from typing import Any
+
+from backend.storage.db_adapter import connect_sqlite
 
 logger = logging.getLogger(__name__)
 
@@ -20,23 +22,21 @@ class AuditStore:
         self.db_path = db_path
         self._lock = threading.Lock()
         self._is_memory = db_path == ":memory:" or "mode=memory" in db_path
-        self._conn: sqlite3.Connection | None = None
+        self._conn: Any = None
         self._init_db()
 
-    def _get_connection(self) -> sqlite3.Connection:
+    def _get_connection(self) -> Any:
         if self._conn is None:
-            conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
-            if not self._is_memory:
-                conn.execute("PRAGMA journal_mode=WAL")
-            self._conn = conn
+            self._conn = connect_sqlite(
+                self.db_path, timeout=10.0, check_same_thread=False
+            )
         return self._conn
 
     def _init_db(self):
         try:
             with self._lock:
                 conn = self._get_connection()
-                cursor = conn.cursor()
-                cursor.execute("""
+                conn.execute("""
                     CREATE TABLE IF NOT EXISTS audit_events (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         timestamp REAL NOT NULL,
@@ -52,7 +52,7 @@ class AuditStore:
                         error_classification TEXT
                     )
                 """)
-                cursor.execute(
+                conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_events (timestamp)"
                 )
                 conn.commit()
@@ -79,8 +79,7 @@ class AuditStore:
             now = time.time()
             with self._lock:
                 conn = self._get_connection()
-                cursor = conn.cursor()
-                cursor.execute(
+                conn.execute(
                     """
                         INSERT INTO audit_events (
                             timestamp, event_type, tool_name, permission_level, 
@@ -111,13 +110,12 @@ class AuditStore:
                 "Audit log write failed safely (exception type: %s)", type(e).__name__
             )
 
-    def _prune_retention_locked(self, conn: sqlite3.Connection) -> None:
+    def _prune_retention_locked(self, conn: Any) -> None:
         now = time.time()
         thirty_days_seconds = 30 * 24 * 60 * 60
         cutoff = now - thirty_days_seconds
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM audit_events WHERE timestamp < ?", (cutoff,))
-        cursor.execute("""
+        conn.execute("DELETE FROM audit_events WHERE timestamp < ?", (cutoff,))
+        conn.execute("""
             DELETE FROM audit_events WHERE id NOT IN (
                 SELECT id FROM audit_events ORDER BY timestamp DESC LIMIT 10000
             )

@@ -16,9 +16,22 @@ _PROCESS_SIGNING_SECRET = secrets.token_bytes(32)
 
 
 def _get_signing_secret() -> bytes:
-    configured = os.getenv("PIXIE_UNLOCK_SECRET", "").strip()
-    if configured:
-        return configured.encode()
+    unlock_secret = os.getenv("PIXIE_UNLOCK_SECRET", "").strip()
+    if unlock_secret:
+        return unlock_secret.encode()
+
+    api_token = os.getenv("PIXIE_API_TOKEN", "").strip()
+    if api_token:
+        return hashlib.sha256(
+            f"pixie-unlock-api:{api_token}".encode()
+        ).digest()
+
+    render_service_id = os.getenv("RENDER_SERVICE_ID", "").strip()
+    if render_service_id:
+        return hashlib.sha256(
+            f"pixie-unlock-render:{render_service_id}".encode()
+        ).digest()
+
     return _PROCESS_SIGNING_SECRET
 
 

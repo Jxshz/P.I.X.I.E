@@ -1,8 +1,14 @@
 import json
+import platform
 import subprocess
 from datetime import datetime
 from typing import Any
 
+from backend.devices.relay import (
+    DEFAULT_RELAY_TIMEOUT_SECONDS,
+    DeviceRelayError,
+    device_relay,
+)
 from backend.tools.base import BaseTool
 from backend.tools.execution import ActionExecutionError, ExecutionContext
 from backend.tools.permissions import PermissionLevel
@@ -47,6 +53,11 @@ def _run_jxa(script: str) -> Any:
                     "calendar_error", "Calendar operation failed (details scrubbed)."
                 )
         return parsed
+    except FileNotFoundError:
+        raise ActionExecutionError(
+            "calendar_integration_error",
+            "macOS Calendar integration is unavailable on this host.",
+        )
     except subprocess.TimeoutExpired:
         raise ActionExecutionError("timeout", "macOS integration timed out.")
     except json.JSONDecodeError:
@@ -124,6 +135,26 @@ class ListEventsTool(BaseTool):
             raise ActionExecutionError(
                 "invalid_argument", "days_ahead must be between 1 and 365."
             )
+
+        if (
+            platform.system().lower() != "darwin"
+            and device_relay.get_connection("mac") is not None
+        ):
+            try:
+                relayed = device_relay.send_request_sync(
+                    "mac",
+                    "list_events",
+                    {"days_ahead": days_ahead},
+                    timeout_seconds=DEFAULT_RELAY_TIMEOUT_SECONDS,
+                )
+                return relayed if isinstance(relayed, list) else []
+            except DeviceRelayError as exc:
+                if exc.code not in (
+                    "device_offline",
+                    "unsupported_action",
+                    "unsupported_platform",
+                ):
+                    raise ActionExecutionError(exc.code, exc.message) from exc
 
         script = f"""
         {_JXA_DATE_HELPER}

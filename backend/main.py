@@ -4,6 +4,7 @@ import binascii
 import hmac
 import importlib.util
 import io
+import ipaddress
 import math
 import os
 import re
@@ -243,16 +244,51 @@ DEFAULT_ALLOWED_ORIGINS = (
 _FRONTEND_DIR = (Path(__file__).resolve().parent.parent / "frontend").resolve()
 
 
-def _get_allowed_origins() -> list[str]:
+def _get_allowed_origins(allow_credentials: bool = True) -> list[str]:
     raw = os.getenv("PIXIE_ALLOWED_ORIGINS", DEFAULT_ALLOWED_ORIGINS)
     origins = [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
+    if allow_credentials:
+        origins = [o for o in origins if o != "*"]
     if not origins:
-        origins = [o.strip() for o in DEFAULT_ALLOWED_ORIGINS.split(",")]
+        origins = [o.strip() for o in DEFAULT_ALLOWED_ORIGINS.split(",") if o.strip()]
     if "*" not in origins:
         for tauri_origin in ALWAYS_ALLOWED_TAURI_ORIGINS:
             if tauri_origin not in origins:
                 origins.append(tauri_origin)
     return origins
+
+
+def _normalize_ip_token(raw_value: str | None) -> str | None:
+    text = (raw_value or "").strip()
+    if not text:
+        return None
+    if text.startswith("[") and "]" in text:
+        text = text[1 : text.index("]")]
+    elif text.count(":") == 1 and "." in text:
+        host_part, _, port_part = text.partition(":")
+        if port_part.isdigit():
+            text = host_part
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return None
+
+
+def _extract_client_ip(request: Request) -> str:
+    """Normalizes client IP from rightmost valid X-Forwarded-For hop or request.client.host."""
+    xff = request.headers.get("X-Forwarded-For", "").strip()
+    if xff:
+        hops = [part.strip() for part in xff.split(",") if part.strip()]
+        for hop in reversed(hops):
+            normalized = _normalize_ip_token(hop)
+            if normalized is not None:
+                return normalized
+    raw_host = request.client.host if request.client and request.client.host else ""
+    normalized_host = _normalize_ip_token(raw_host)
+    if normalized_host is not None:
+        return normalized_host
+    cleaned_host = raw_host.strip()
+    return cleaned_host or "local"
 
 
 def _is_auth_exempt(method: str, path: str) -> bool:
@@ -314,8 +350,10 @@ async def enforce_api_token_auth(request: Request, call_next):
         ):
             tid = request.url.path.removeprefix("/files/transfer/").strip("/")
             dl_token = request.query_params.get("token", "").strip()
-            has_valid_transfer_token = transfer_store.verify_download_token(
-                tid, dl_token
+            has_valid_transfer_token = (
+                bool(tid)
+                and "/" not in tid
+                and transfer_store.verify_download_token(tid, dl_token)
             )
 
         if not has_valid_bearer and not has_valid_transfer_token:
@@ -345,7 +383,7 @@ app.add_middleware(
 
 
 class ChatRequest(BaseModel):
-    message: str
+    message: str = Field(..., max_length=16000)
     session_id: str | None = None
 
 
@@ -624,14 +662,14 @@ class ActiveSessionSelectRequest(BaseModel):
 
 
 class MemoryCreateRequest(BaseModel):
-    category: str = "user_fact"
-    key: str
-    value: str
+    category: str = Field(default="user_fact", max_length=64)
+    key: str = Field(..., max_length=128)
+    value: str = Field(..., max_length=4096)
 
 
 class MemoryUpdateRequest(BaseModel):
-    value: str | None = None
-    category: str | None = None
+    value: str | None = Field(default=None, max_length=4096)
+    category: str | None = Field(default=None, max_length=64)
     is_active: bool | None = None
 
 
@@ -784,7 +822,7 @@ async def unlock_storage_endpoint(payload: StorageUnlockRequest, raw_request: Re
             status_code=400, detail="Storage passcode lock is not configured."
         )
 
-    client_key = raw_request.client.host if raw_request.client else "local"
+    client_key = _extract_client_ip(raw_request)
     allowed, retry_after = check_unlock_rate_limit(client_key)
     if not allowed:
         _audit_security_event(
@@ -1028,13 +1066,125 @@ def set_global_tts_voice(payload: TTSVoiceSelectRequest):
     }
 
 
+DEFAULT_ENDPOINT_RATE_LIMIT_MAX = 60
+DEFAULT_ENDPOINT_RATE_LIMIT_WINDOW_SECONDS = 60.0
+
+
+def _resolve_endpoint_rate_limit_config() -> tuple[int, float]:
+    raw_max = os.getenv("PIXIE_ENDPOINT_RATE_LIMIT_MAX", "").strip()
+    raw_win = os.getenv("PIXIE_ENDPOINT_RATE_LIMIT_WINDOW_SECONDS", "").strip()
+    try:
+        max_req = int(raw_max) if raw_max else DEFAULT_ENDPOINT_RATE_LIMIT_MAX
+    except ValueError:
+        max_req = DEFAULT_ENDPOINT_RATE_LIMIT_MAX
+    try:
+        win_sec = (
+            float(raw_win)
+            if raw_win
+            else DEFAULT_ENDPOINT_RATE_LIMIT_WINDOW_SECONDS
+        )
+    except ValueError:
+        win_sec = DEFAULT_ENDPOINT_RATE_LIMIT_WINDOW_SECONDS
+    if max_req < 1:
+        max_req = DEFAULT_ENDPOINT_RATE_LIMIT_MAX
+    if not math.isfinite(win_sec) or win_sec <= 0:
+        win_sec = DEFAULT_ENDPOINT_RATE_LIMIT_WINDOW_SECONDS
+    return max_req, win_sec
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe per-client sliding-window HTTP rate limiter."""
+
+    def __init__(
+        self,
+        max_requests: int = DEFAULT_ENDPOINT_RATE_LIMIT_MAX,
+        window_seconds: float = DEFAULT_ENDPOINT_RATE_LIMIT_WINDOW_SECONDS,
+    ) -> None:
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = {}
+
+    def check_and_record(
+        self,
+        client_key: str,
+        *,
+        max_requests: int | None = None,
+        window_seconds: float | None = None,
+        now: float | None = None,
+    ) -> tuple[bool, int]:
+        limit = max_requests if max_requests is not None else self.max_requests
+        window = window_seconds if window_seconds is not None else self.window_seconds
+        ts = time.monotonic() if now is None else now
+        cutoff = ts - window
+        with self._lock:
+            bucket = self._hits.get(client_key)
+            if bucket is None:
+                bucket = deque()
+                self._hits[client_key] = bucket
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= limit:
+                retry_after = max(1, math.ceil(window - (ts - bucket[0])))
+                return False, retry_after
+            bucket.append(ts)
+            return True, 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+
+_endpoint_rate_limiter = SlidingWindowRateLimiter()
+
+
+def reset_endpoint_rate_limiter() -> None:
+    _endpoint_rate_limiter.reset()
+
+
+def _enforce_endpoint_rate_limit(
+    raw_request: Request, route_label: str
+) -> JSONResponse | None:
+    client_ip = _extract_client_ip(raw_request)
+    env_max = os.getenv("PIXIE_ENDPOINT_RATE_LIMIT_MAX", "").strip()
+    env_win = os.getenv("PIXIE_ENDPOINT_RATE_LIMIT_WINDOW_SECONDS", "").strip()
+    cfg_max, cfg_win = _resolve_endpoint_rate_limit_config()
+    limit = cfg_max if env_max else _endpoint_rate_limiter.max_requests
+    window = cfg_win if env_win else _endpoint_rate_limiter.window_seconds
+    allowed, retry_after = _endpoint_rate_limiter.check_and_record(
+        client_ip, max_requests=limit, window_seconds=window
+    )
+    if allowed:
+        return None
+    _audit_security_event(
+        "security_rate_limited",
+        tool_name=f"http:POST:{route_label}",
+        execution_status="blocked",
+        error_classification="endpoint_rate_limited",
+    )
+    msg = "Too many requests. Please wait a moment and try again."
+    return JSONResponse(
+        status_code=429,
+        content={
+            "detail": msg,
+            "response": msg,
+            "spoken_response": msg,
+            "retry_after": retry_after,
+        },
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
 @app.post("/api/tts")
 @app.post("/voice/tts", include_in_schema=False)
-async def tts_endpoint(payload: TTSRequest):
+async def tts_endpoint(payload: TTSRequest, raw_request: Request):
     """
     Synthesizes natural neural speech via Edge-TTS and streams audio/mpeg
     bytes directly from memory (zero disk writes). Exempt from LLM rate limits.
     """
+    limited = _enforce_endpoint_rate_limit(raw_request, "/api/tts")
+    if limited is not None:
+        return limited
     spoken_text = _prepare_tts_text(payload.text)
     if edge_tts is None:
         raise HTTPException(
@@ -1089,6 +1239,9 @@ async def chat_endpoint(request: ChatRequest, raw_request: Request):
     """
     Receives user input from the frontend and processes it routed via SessionManager.
     """
+    limited = _enforce_endpoint_rate_limit(raw_request, "/chat")
+    if limited is not None:
+        return limited
     sid = resolve_target_session_id(request.session_id)
     storage_token = (
         raw_request.headers.get(STORAGE_UNLOCK_HEADER_NAME, "").strip() or None
@@ -1128,6 +1281,9 @@ async def voice_endpoint(request: ChatRequest, raw_request: Request):
     """
     Receives voice transcript and processes it routed via SessionManager.
     """
+    limited = _enforce_endpoint_rate_limit(raw_request, "/voice")
+    if limited is not None:
+        return limited
     sid = resolve_target_session_id(request.session_id)
     storage_token = (
         raw_request.headers.get(STORAGE_UNLOCK_HEADER_NAME, "").strip() or None
@@ -1167,6 +1323,9 @@ async def confirm_endpoint(request: ConfirmRequest, raw_request: Request):
     """
     Handles user confirmation for pending tool executions routed via SessionManager.
     """
+    limited = _enforce_endpoint_rate_limit(raw_request, "/confirm")
+    if limited is not None:
+        return limited
     sid = resolve_target_session_id(request.session_id)
     storage_token = (
         raw_request.headers.get(STORAGE_UNLOCK_HEADER_NAME, "").strip() or None
@@ -1303,6 +1462,7 @@ def _build_usage_status_payload(raw_request: Request) -> dict[str, Any]:
             or resolve_tool_use_fallback_model(active_model)
         )
         fallback_models = list(routing.get("fallback_models") or [fallback_model])
+        routing_api_errors = int(routing.get("api_errors", 0) or 0)
     else:
         active_provider = get_configured_primary_provider()
         active_model = str(
@@ -1310,6 +1470,15 @@ def _build_usage_status_payload(raw_request: Request) -> dict[str, Any]:
         )
         fallback_model = resolve_tool_use_fallback_model(active_model)
         fallback_models = [fallback_model]
+        routing_api_errors = 0
+
+    usage_store = getattr(session_manager, "usage_store", None)
+    store_api_errors = (
+        int(usage_store.get_api_error_count())
+        if usage_store is not None and hasattr(usage_store, "get_api_error_count")
+        else 0
+    )
+    api_errors = max(store_api_errors, routing_api_errors)
 
     storage_enabled = is_passcode_configured()
     storage_token = (
@@ -1348,6 +1517,7 @@ def _build_usage_status_payload(raw_request: Request) -> dict[str, Any]:
         "tpm_remaining": max(0, tpm_limit - tok_min),
         "rpd_remaining": max(0, rpd_limit - req_day),
         "tpd_remaining": remaining_tokens,
+        "api_errors": api_errors,
         **storage_info,
     }
 
@@ -1379,6 +1549,39 @@ def usage_history_endpoint():
     Returns historical usage telemetry for the last 30 days.
     """
     return session_manager.usage_store.get_daily_history(days=30)
+
+
+_SAFE_AUDIT_EVENT_FIELDS: tuple[str, ...] = (
+    "id",
+    "timestamp",
+    "event_type",
+    "tool_name",
+    "permission_level",
+    "confirmation_status",
+    "execution_status",
+    "plan_id",
+    "step_id",
+    "correlation_id",
+    "duration_ms",
+    "error_classification",
+)
+
+
+@app.get("/api/audit")
+def list_audit_events_endpoint(limit: int = 50):
+    """
+    Returns recent metadata-only operational and security audit events without
+    exposing raw secrets or sensitive payloads.
+    """
+    capped = max(1, min(200, int(limit)))
+    store = _get_security_audit_store()
+    raw_events = store.list_recent_events(limit=capped)
+    events = [
+        {field: ev.get(field) for field in _SAFE_AUDIT_EVENT_FIELDS}
+        for ev in raw_events
+        if isinstance(ev, dict)
+    ]
+    return {"events": events, "count": len(events)}
 
 
 @app.post("/api/clear")
@@ -1762,8 +1965,41 @@ async def _extract_upload_fields(
 
 
 @app.api_route("/files/transfer/{transfer_id}", methods=["GET", "HEAD"])
-async def download_transfer_file(transfer_id: str, inline: int = 0):
+async def download_transfer_file(
+    transfer_id: str,
+    raw_request: Request,
+    inline: int = 0,
+    token: str | None = None,
+):
     """Serves a temporarily cached transferred file with proper MIME type and download disposition."""
+    expected_api_token = os.getenv("PIXIE_API_TOKEN", "").strip()
+    must_auth = bool(expected_api_token) or _is_non_loopback_hosted_env()
+    auth_header = raw_request.headers.get("Authorization", "")
+    scheme, _, provided_bearer = auth_header.partition(" ")
+    has_valid_bearer = (
+        bool(expected_api_token)
+        and scheme.lower() == "bearer"
+        and bool(provided_bearer)
+        and hmac.compare_digest(
+            provided_bearer.encode("utf-8"),
+            expected_api_token.encode("utf-8"),
+        )
+    )
+    cleaned_token = (token or "").strip() or None
+    if cleaned_token is not None:
+        if not transfer_store.verify_download_token(transfer_id, cleaned_token):
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or expired transfer token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    elif must_auth and not has_valid_bearer:
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     found = transfer_store.get(transfer_id)
     if found is None:
         raise HTTPException(
@@ -2772,8 +3008,8 @@ def set_active_session_endpoint(payload: ActiveSessionSelectRequest):
 
 class AutomationCreateRequest(BaseModel):
     automation_id: str | None = None
-    name: str
-    description: str = ""
+    name: str = Field(..., max_length=120)
+    description: str = Field(default="", max_length=1000)
     trigger_definition: dict[str, Any]
     workflow_definition: dict[str, Any]
     enabled: bool = True
